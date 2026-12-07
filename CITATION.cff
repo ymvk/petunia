@@ -1,0 +1,18 @@
+cff-version: 1.2.0
+message: If you use petunia, please cite it as below.
+type: software
+title: petunia
+abstract: Performant, self-contained whole-slide digital image I/O in Rust (and Python).
+authors:
+  - alias: ymvk
+version: 0.1.2
+date-released: 2026-12-07
+doi: 10.5281/zenodo.24953864
+license: MPL-2.0
+repository-code: https://github.com/ymvk/petunia
+keywords:
+  - histology
+  - pathology
+  - microscopy
+  - whole-slide
+  - imaging
