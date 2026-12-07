@@ -49,7 +49,7 @@ jobs:
         include:
           - { os: linux, runner: ubuntu-22.04, target: x86_64 }
           - { os: linux, runner: ubuntu-24.04-arm, target: aarch64 }
-          - { os: macos, runner: macos-14, target: aarch64 }
+          - { os: macos, runner: macos-15, target: aarch64 }
           - { os: macos, runner: macos-15-intel, target: x86_64 }
           - { os: windows, runner: windows-latest, target: x64 }
     steps:
@@ -61,8 +61,10 @@ jobs:
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           target: ${{ matrix.target }}
+          # Naming the target directory stops the action looking it up with `cargo metadata` on the
+          # runner, where that lookup failed and the action fell back to a guess.
           args: >-
-            --release --locked --out dist --manifest-path ${{ env.MANIFEST }}
+            --release --locked --out dist --target-dir target --manifest-path ${{ env.MANIFEST }}
             ${{ env.FEATURES && format('--features {0}', env.FEATURES) || '' }}
           manylinux: auto
           # A run that may upload builds without a shared compiler cache.
