@@ -1,0 +1,284 @@
+// Whole slide digital image readers, writers, and tools with petunia
+//
+// Copyright (C) 2026 ymvk
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at http://mozilla.org/MPL/2.0/.
+
+//! `petunia validate <path>`, which checks an OME-Zarr document or store
+//! against the specification and says so in the shape the specification's own
+//! conformance runner expects.
+//!
+//! # Why the output looks like this
+//!
+//! `ome/ngff-spec` ships a conformance runner that drives *other people's*
+//! validators. It calls a program with a path as its final argument and reads
+//! one JSON object from stdout.
+//!
+//! ```text
+//! {"valid": true}
+//! {"valid": false, "message": "error at /axes/1/name: duplicate `x`"}
+//! ```
+//!
+//! It calls that program a "dingus". Matching the contract means petunia's
+//! conformance can be checked by someone who does not trust petunia.
+//!
+//! ```sh
+//! python3 ./conformance/ome_zarr_conformance.py attributes -- petunia validate
+//! python3 ./conformance/ome_zarr_conformance.py zarr       -- petunia validate
+//! ```
+//!
+//! The alternative (petunia asserting its own conformance in its own test
+//! suite) is the thing a specification's test corpus exists to replace.
+//!
+//! # Valid, and sound
+//!
+//! `valid` answers the specification's question of whether this document
+//! satisfies its schema. It is *not* the same as "petunia found nothing wrong
+//! with it", because JSON Schema cannot compare the length of a `scale`
+//! to the number of axes beside it, and the specification therefore ships a
+//! document with a two-entry scale for three axes as **valid**. Reporting that
+//! as invalid would make petunia disagree with the specification about a file
+//! the specification is right about.
+//!
+//! Those findings are still worth having, so they are reported in the message
+//! alongside `valid`, and `--sound` folds them into the verdict for a caller
+//! who wants one answer.
+//!
+//! # A document, or a store
+//!
+//! A JSON file is one attributes document, judged alone, which is conformance
+//! level 2. A directory or a `.ozx` archive is a *store*, and goes through
+//! `petunia_ome_zarr::hierarchy`, which judges every group document in place
+//! and then the cross-references one document cannot see, such as a
+//! `datasets[].path` that resolves to no array. Those are all `Semantic`, so
+//! `--sound` is what picks them up. The specification's own level-3 stores hold
+//! no arrays, so a conformance run cannot exercise them and does not.
+//!
+//! # Two profiles, one of them not called `--strict`
+//!
+//! The specification uses "strict" for its `strict_*.schema` files, which are a
+//! different schema rather than a different threshold. Each is
+//! `allOf [<base schema>, <extra required fields>]`, so `--profile strict`
+//! picks the schema and `--sound` widens the verdict. One word for both would
+//! make a conformance run impossible to read, which is why `--sound` has the
+//! name it has.
+
+use std::path::{Path, PathBuf};
+
+use petunia::ome_zarr::hierarchy::{judge_document, judge_store, ome_block};
+use petunia::ome_zarr::metadata::NgffVersion;
+use petunia::ome_zarr::model::{Diagnostic, Profile, Report, Severity};
+use serde_json::Value;
+
+#[derive(clap::Args, Debug)]
+pub struct ValidateArgs {
+    /// A JSON attributes document, or an OME-Zarr store as a directory or a
+    /// `.ozx` archive.
+    ///
+    /// A store is judged at conformance level 3, meaning every group document
+    /// plus the cross-references a single document cannot see. A JSON file is
+    /// level 2.
+    input: PathBuf,
+
+    /// Treat a self-contradiction the schema cannot see as invalid too.
+    ///
+    /// Off by default so the verdict matches the specification's.
+    ///
+    /// Not called `--strict`, because the specification uses that word for
+    /// its `strict_*.schema` profile, which is a different and stricter
+    /// *schema*, not a different severity threshold. One word for two things
+    /// would make a conformance run impossible to read.
+    #[arg(long)]
+    sound: bool,
+
+    /// Judge against this revision instead of the one the document declares.
+    /// `--version` is the older name of the same flag.
+    #[arg(long = "ngff-version", alias = "version", value_name = "0.4|0.5|0.6")]
+    version: Option<String>,
+
+    /// Which schema profile to judge against.
+    ///
+    /// `base` is `image.schema` and its siblings. `strict` is the
+    /// `strict_*.schema` variants, which are `allOf [base, extra required
+    /// fields]`: `colors` on a label, `name` on a plate and on each of its
+    /// acquisitions, `name` / `type` / `metadata` on a multiscales object, and
+    /// a fixed axis-type vocabulary.
+    ///
+    /// A profile is not a severity. `--sound` widens the verdict to findings
+    /// the schema cannot express; this picks a different schema.
+    #[arg(long, value_enum, default_value = "base")]
+    profile: CliProfile,
+
+    /// Print every finding, one per line, to stderr.
+    ///
+    /// stdout stays a single JSON object whatever this is set to, because the
+    /// conformance runner parses it.
+    #[arg(long)]
+    explain: bool,
+}
+
+/// Mirrors [`Profile`], which cannot derive clap's `ValueEnum` from another
+/// crate.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum CliProfile {
+    Base,
+    Strict,
+}
+
+impl From<CliProfile> for Profile {
+    fn from(p: CliProfile) -> Self {
+        match p {
+            CliProfile::Base => Profile::Base,
+            CliProfile::Strict => Profile::Strict,
+        }
+    }
+}
+
+pub fn run(args: ValidateArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let report = match inspect(&args) {
+        Ok(Outcome::Judged(r)) => r,
+        // Nothing here this build knows how to judge. Reported as valid with
+        // the reason attached, for the argument in `Outcome::Unjudged`.
+        Ok(Outcome::Unjudged(why)) => {
+            if args.explain {
+                crate::report::explicit(&why);
+            }
+            emit(true, &why);
+            return Ok(());
+        }
+        // A file that cannot be read or parsed is a verdict, not a crash: the
+        // runner wants `{"valid": false}` for it like any other rejection, and
+        // exiting non-zero would look to it like petunia had fallen over.
+        Err(why) => {
+            emit(false, &why);
+            return Ok(());
+        }
+    };
+
+    if args.explain {
+        for d in &report.diagnostics {
+            crate::report::explicit(&explained(d));
+        }
+    }
+
+    let ok = if args.sound { report.is_sound() } else { report.is_valid() };
+    emit(ok, &report.summary());
+    Ok(())
+}
+
+/// One diagnostic as an `--explain` line, leading with its severity.
+///
+/// `Diagnostic`'s own `Display` stays lower case because it is chained into
+/// error messages and into the JSON summary. The capital belongs to this line.
+fn explained(d: &Diagnostic) -> String {
+    let level = match d.severity {
+        Severity::Error => "Error",
+        Severity::Semantic => "Semantic",
+        Severity::Warning => "Warning",
+    };
+    let at = if d.pointer.is_empty() { "the document root" } else { d.pointer.as_str() };
+    format!("{level} at {at}: {} [{}]", d.message, d.rule)
+}
+
+/// What [`inspect`] found.
+enum Outcome {
+    Judged(Report),
+    /// The document is of a kind this build does not model.
+    ///
+    /// Reported as valid, with the reason. Manufacturing a rejection would
+    /// make petunia disagree with the specification about files that are
+    /// perfectly good. The gap still shows up in a conformance run, where
+    /// every *invalid* document of an unmodelled kind is counted as a failure
+    /// because petunia will have called it valid.
+    Unjudged(String),
+}
+
+/// One JSON object on stdout, and nothing else on it.
+fn emit(valid: bool, message: &str) {
+    let mut out = serde_json::Map::new();
+    out.insert("valid".into(), Value::Bool(valid));
+    if !message.is_empty() {
+        out.insert("message".into(), Value::String(message.to_string()));
+    }
+    println!("{}", Value::Object(out));
+}
+
+/// Validate whatever `input` names, returning a human-readable reason when it
+/// could not be read at all.
+///
+/// A directory or a `.ozx` is a *store*, so it goes through the level-3 walk,
+/// which judges every group in place and then the cross-references a single
+/// document cannot see. Anything else is one attributes document, judged alone
+/// at level 2.
+fn inspect(args: &ValidateArgs) -> Result<Outcome, String> {
+    let profile = Profile::from(args.profile);
+    let override_version = args.version.as_deref().map(NgffVersion::parse);
+
+    let is_store = args.input.is_dir()
+        || args.input.to_string_lossy().to_ascii_lowercase().ends_with(".ozx");
+    if is_store {
+        let judged = judge_store(&args.input, override_version, profile)
+            .map_err(|e| e.to_string())?;
+        if judged.kinds.is_empty() {
+            return Ok(Outcome::Unjudged(format!(
+                "Not judged: {} group(s) walked, none holding a modelled \
+                 OME-Zarr document",
+                judged.groups
+            )));
+        }
+        return Ok(Outcome::Judged(judged.report));
+    }
+
+    let root = as_attributes(read_json(&args.input)?);
+    let version = override_version
+        .unwrap_or_else(|| petunia::ome_zarr::metadata::detect_version(&root));
+    // A file with no attributes object in it at all is not judged. Naming a
+    // document kind is the library's job, and a block that names none is an
+    // error it reports; an empty file is not a document to have an opinion
+    // about.
+    let Some(ome) = ome_block(&root) else {
+        return Ok(Outcome::Unjudged(
+            "Not judged: the file holds no OME attributes object".to_string(),
+        ));
+    };
+
+    let mut report = Report::default();
+    judge_document(&ome, &version, profile, "", &mut report);
+    Ok(Outcome::Judged(report))
+}
+
+/// Comment lines are stripped before parsing.
+///
+/// The specification's example documents carry `//` lines so they can be
+/// embedded in the rendered spec, and its own harness strips them line-wise
+/// before parsing. Anything needing more than that has drifted past what
+/// upstream's tooling itself reads.
+fn read_json(path: &Path) -> Result<Value, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let stripped: String = text
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    serde_json::from_str(&stripped).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Put a bare attributes object where the parser looks for one.
+///
+/// Three shapes arrive and the wrapping is not uniform. A whole `zarr.json`
+/// already has `attributes`, and a bare 0.5 / 0.6 object (`{"ome": ...}`) is
+/// the *contents* of one and needs wrapping. A bare 0.4 object
+/// (`{"multiscales": ...}`) is a whole `.zattrs` and must not be wrapped,
+/// which would bury its `multiscales` one level too deep.
+fn as_attributes(doc: Value) -> Value {
+    if doc.get("attributes").is_some() {
+        return doc;
+    }
+    if doc.get("ome").is_some() {
+        return serde_json::json!({ "attributes": doc });
+    }
+    doc
+}

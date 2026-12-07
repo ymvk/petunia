@@ -1,0 +1,6 @@
+petunia-jpeg
+
+The integer inverse DCT (src/idct.rs), chroma upsampling (src/upsample.rs), YCbCr to RGB
+arithmetic (src/color.rs) and their vector forms (src/simd/) follow zune-jpeg 0.5.15
+(https://github.com/etemesi254/zune-image), licensed MIT OR Apache-2.0 OR Zlib: LICENSE-MIT,
+LICENSE-APACHE, LICENSE-ZLIB. The rest of the crate is MPL-2.0.

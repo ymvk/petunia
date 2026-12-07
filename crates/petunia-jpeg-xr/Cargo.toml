@@ -1,0 +1,15 @@
+[package]
+name = "petunia-jpeg-xr"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure-Rust JPEG XR (ITU-T T.832) decoder focused on the subset used by whole-slide histology (CZI)."
+
+[dependencies]
+# The copy of the decode compiled for x86-64-v3, chosen at run time.
+petunia-macros = { path = "../petunia-macros", version = "0.1.2" }
+
+# Threads kept between calls, for the components a decode reconstructs side by side.
+petunia-kernels = { path = "../petunia-kernels", version = "0.1.2" }

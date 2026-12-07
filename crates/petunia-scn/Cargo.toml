@@ -1,0 +1,33 @@
+[package]
+name = "petunia-scn"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Self-contained reader for Leica SCN whole-slide images (single-file BigTIFF + Leica XML descriptor)."
+
+[dependencies]
+# `mmap` is stated explicitly: `Scan::open` reads through
+# `petunia_core::MmapSource`, so this reader does not build without it.
+petunia-core = { path = "../petunia-core", version = "0.1.2", features = ["mmap"] }
+
+# Shared codec primitives: the JPEG decoder the SVS / OME-TIFF / DICOM /
+# VMS readers use (SCN tiles are baseline JPEG, chunky RGB for brightfield
+# and MONOCHROME for fluorescence channels), plus LZW / Deflate for the
+# non-JPEG tiles Leica emits.
+petunia-codec = { path = "../petunia-codec", version = "0.1.2", features = ["jpeg", "lzw", "deflate"] }
+
+
+# Streaming XML parser for the Leica descriptor in IFD 0's
+# ImageDescription. Same dep petunia-ome-tiff uses for OME-XML;
+# the SCN schema is small (~10 element types) but the dep is
+# already in the tree so reusing it is free.
+quick-xml = "0.39.3"
+
+# Base64 decoder for the 2010/10/01 namespace's <barcode> element.
+# Per the spec, that namespace stores the barcode Base64-encoded;
+# the 2010/03/10 namespace stores it as plain text. petunia-scn
+# decodes when it can recognise the Base64 form so callers see
+# the human-readable barcode regardless of namespace.
+base64 = "0.22.1"

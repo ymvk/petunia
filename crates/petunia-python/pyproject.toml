@@ -1,0 +1,35 @@
+[build-system]
+requires = ["maturin>=1.9,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "petunia"
+# The version is the workspace's (Cargo.toml), read by maturin.
+dynamic = ["version"]
+description = "Fast, self-contained Python reader for whole-slide histology and microscopy image formats."
+readme = "README.md"
+requires-python = ">=3.8"
+dependencies = ["numpy>=1.22"]
+license = "MPL-2.0"
+authors = [{ name = "ymvk" }]
+keywords = ["histology", "pathology", "microscopy", "whole-slide", "imaging"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering :: Image Processing",
+    "Topic :: Scientific/Engineering :: Medical Science Apps.",
+]
+
+[project.urls]
+Repository = "https://github.com/ymvk/petunia"
+Issues = "https://github.com/ymvk/petunia/issues"
+
+[tool.maturin]
+manifest-path = "Cargo.toml"
+module-name = "petunia"
+# The type stub petunia.pyi, named after the module, is found by maturin itself: the wheel holds a
+# `petunia` package with the extension, the stub as `__init__.pyi`, and a `py.typed` marker.
+# stable-ABI wheel: one artefact for every CPython >= 3.8
+features = ["pyo3/extension-module"]

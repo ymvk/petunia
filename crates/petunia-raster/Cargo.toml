@@ -1,0 +1,27 @@
+[package]
+name = "petunia-raster"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Reader for standard raster images (JPEG, PNG) as one-level petunia images."
+
+[dependencies]
+# `mmap` is stated explicitly: `Scan::open` reads through
+# `petunia_core::MmapSource`, so this reader does not build without it.
+petunia-core = { path = "../petunia-core", version = "0.1.2", features = ["mmap"] }
+
+# The JPEG side is the shared decoder, with its restart-interval and reduced
+# decodes; this crate adds no JPEG code of its own. A PNG's ICC profile is a
+# zlib stream, inflated by the shared inflater.
+petunia-codec = { path = "../petunia-codec", version = "0.1.2", optional = true }
+
+# The same PNG decoder the MIRAX reader uses for its PNG tiles.
+zune-core = { version = "0.5.1", optional = true }
+zune-png = { version = "0.5.2", optional = true }
+
+[features]
+default = ["jpeg", "png"]
+jpeg = ["dep:petunia-codec", "petunia-codec/jpeg"]
+png = ["dep:zune-core", "dep:zune-png", "dep:petunia-codec", "petunia-codec/deflate"]

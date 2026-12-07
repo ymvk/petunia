@@ -1,0 +1,21 @@
+[package]
+name = "petunia-zarr"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zarr v2 and v3 arrays for petunia: metadata, chunk keys, codecs and region reads over a store, with sharding."
+
+[dependencies]
+petunia-core = { path = "../petunia-core", version = "0.1.2" }
+# The thread pool chunks decode on.
+petunia-kernels = { path = "../petunia-kernels", version = "0.1.2" }
+# The chunk codecs: blosc frames, zstd frames, and the in-house inflate for
+# gzip and zlib.
+petunia-blosc = { path = "../petunia-blosc", version = "0.1.2" }
+petunia-zstd = { path = "../petunia-zstd", version = "0.1.2" }
+petunia-codec = { path = "../petunia-codec", version = "0.1.2", features = ["deflate"] }
+# Array metadata is JSON, its keys written in the order the specification
+# lists them.
+serde_json = { version = "1.0.149", features = ["preserve_order"] }

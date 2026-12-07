@@ -1,0 +1,101 @@
+// Whole slide digital image readers, writers, and tools with petunia
+//
+// Copyright (C) 2026 ymvk
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at http://mozilla.org/MPL/2.0/.
+
+//! Remote OME-Zarr storage backend behind the `remote` feature.
+//!
+//! This module is thin by design. URL parsing, scheme dispatch, credentials
+//! and the shared runtime all live once in [`petunia_remote::operator`], the
+//! same code that backs the vendor readers' byte-range source, so there is one
+//! set of rules and one storage backend in the workspace. What stays here is
+//! the zarr-specific half, which is the sync storage adapter, whose shape the
+//! zarr layer dictates.
+//!
+//! The supported URL schemes and their per-service conventions are documented
+//! on [`petunia_remote::operator`]. The convention that matters here is
+//! rooting. This store uses
+//! [`petunia_remote::operator::directory_operator`], which roots the operator
+//! at the URL's path, so opening a level by key resolves exactly as it does on
+//! a local filesystem and no per-call key rewriting is needed downstream.
+//!
+//! ## Sync-from-async adapter
+//!
+//! Only an async store ships upstream, so rather than thread async storage
+//! traits through the reader, this module implements the sync traits directly
+//! on top of the blocking operator. Each call delegates to one or more
+//! read or stat calls, and the blocking operator is itself a thin wrapper that
+//! blocks on the shared runtime, so the adapter adds no latency.
+
+use std::sync::Arc;
+
+use petunia_core::{Error, Result};
+use petunia_remote::opendal;
+
+/// A store rooted *inside* the URL's path, so every key the reader asks for
+/// is relative to the OME-Zarr root.
+pub(crate) fn build_store_with(
+    url: &str,
+    opts: &petunia_remote::options::RemoteOptions,
+) -> Result<Arc<dyn petunia_zarr::Store>> {
+    let op = petunia_remote::operator::directory_operator_with(url, opts)?;
+    Ok(Arc::new(OpendalSyncStore { op }))
+}
+
+fn map_opendal(key: &str, e: opendal::Error) -> Error {
+    // `NotFound` is answered as no value at each call site, so reaching here
+    // means it is a real failure either way.
+    Error::Io(std::io::Error::other(format!("opendal {key}: {e}")))
+}
+
+struct OpendalSyncStore {
+    op: opendal::blocking::Operator,
+}
+
+impl petunia_zarr::Store for OpendalSyncStore {
+    fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        match self.op.read(key) {
+            Ok(buf) => Ok(Some(buf.to_vec())),
+            Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(map_opendal(key, e)),
+        }
+    }
+
+    fn size(&self, key: &str) -> Result<Option<u64>> {
+        match self.op.stat(key) {
+            Ok(meta) => Ok(Some(meta.content_length())),
+            Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(map_opendal(key, e)),
+        }
+    }
+
+    /// One request per call, for the whole value or only the range, as a read
+    /// of a shard's index or of one of its inner chunks asks for.
+    fn read(&self, key: &str, range: Option<(u64, u64)>, f: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<bool> {
+        let Some((start, len)) = range else {
+            return match self.get(key)? {
+                Some(v) => f(&v).map(|()| true),
+                None => Ok(false),
+            };
+        };
+        let opts = opendal::options::ReadOptions { range: (start..start + len).into(), ..Default::default() };
+        match self.op.read_options(key, opts) {
+            Ok(buf) => {
+                let bytes = buf.to_vec();
+                if bytes.len() as u64 != len {
+                    return Err(Error::InvalidFormat(format!(
+                        "{key}: {} bytes came back for a range of {len}",
+                        bytes.len()
+                    )));
+                }
+                f(&bytes)?;
+                Ok(true)
+            }
+            Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(map_opendal(key, e)),
+        }
+    }
+}

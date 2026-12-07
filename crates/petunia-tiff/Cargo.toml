@@ -1,0 +1,32 @@
+[package]
+name = "petunia-tiff"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Self-contained reader for generic tiled / pyramidal TIFF and BigTIFF whole-slide histology images."
+
+[dependencies]
+# `mmap` is stated explicitly: `Scan::open` reads through
+# `petunia_core::MmapSource`, so this reader does not build without it.
+# (`Scan::from_source` takes any `Source` and needs no feature.)
+petunia-core = { path = "../petunia-core", version = "0.1.2", features = ["mmap"] }
+
+# Shared codec primitives. Generic TIFF is the widest codec consumer:
+# baseline JPEG (incl. the JPEGTables prefix), JPEG 2000, LZW, Deflate,
+# PackBits, and WebP - this reader is WebP's first in-tree consumer - plus the
+# Predictor (tag 317) undo passes.
+petunia-codec = { path = "../petunia-codec", version = "0.1.2", features = [
+    "jpeg",
+    "jpeg2000",
+    "lzw",
+    "deflate",
+    "packbits",
+    "webp",
+    "predictor",
+] }
+
+[features]
+# Writing a plain, classic TIFF, for an exported region or thumbnail.
+write = []

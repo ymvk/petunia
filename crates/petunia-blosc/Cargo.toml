@@ -1,0 +1,16 @@
+[package]
+name = "petunia-blosc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure-Rust Blosc frames for Zarr chunks: byte and bit shuffles over BloscLZ, LZ4, Snappy, zlib and zstd blocks."
+
+[dependencies]
+# The byte and bit shuffles, NEON and SSE2 behind safe functions.
+petunia-kernels = { path = "../petunia-kernels", version = "0.1.2" }
+# zstd blocks.
+petunia-zstd = { path = "../petunia-zstd", version = "0.1.2" }
+# zlib blocks: the in-house inflate.
+petunia-codec = { path = "../petunia-codec", version = "0.1.2", features = ["deflate"] }

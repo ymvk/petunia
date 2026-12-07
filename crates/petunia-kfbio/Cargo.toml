@@ -1,0 +1,19 @@
+[package]
+name = "petunia-kfbio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Self-contained reader for KFBio (.kfb / .kfbf) whole-slide images."
+
+[dependencies]
+# `mmap` is stated explicitly: `Scan::open` reads through
+# `petunia_core::MmapSource`, so this reader does not build without it.
+petunia-core = { path = "../petunia-core", version = "0.1.2", features = ["mmap"] }
+
+# KFB states its tile codec in the header, in ASCII, and the corpus says
+# `JPEG` - so the whole pixel path is the shared baseline decoder and this
+# reader adds no codec of its own. A file naming a different codec is refused
+# by name rather than guessed at.
+petunia-codec = { path = "../petunia-codec", version = "0.1.2", features = ["jpeg"] }

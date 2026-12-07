@@ -1,0 +1,15 @@
+[package]
+name = "petunia-zstd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure-Rust Zstandard (RFC 8878) decoder and encoder for whole frames, as whole-slide formats and Zarr chunks store them."
+
+[dependencies]
+
+[lints.rust]
+# `--cfg petunia_force_scalar` turns the x86 BMI2 builds of the hot loops off,
+# for timing the baseline ones.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(petunia_force_scalar)"] }

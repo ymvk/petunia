@@ -1,0 +1,14 @@
+[package]
+name = "petunia-zvi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Self-contained reader for Zeiss ZVI multi-channel, Z-stack and mosaic microscopy images."
+
+[dependencies]
+petunia-core = { path = "../petunia-core", version = "0.1.2" }
+
+# Threads kept between calls, for the bands of a read.
+petunia-kernels = { path = "../petunia-kernels", version = "0.1.2" }

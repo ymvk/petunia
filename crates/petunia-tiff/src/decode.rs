@@ -1,0 +1,1355 @@
+// Whole slide digital image readers, writers, and tools with petunia
+//
+// Copyright (C) 2026 ymvk
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at http://mozilla.org/MPL/2.0/.
+
+//! Per-IFD decoder covering one resolution of one image.
+//!
+//! It unifies tiled and stripped layouts behind one grid, dispatches the
+//! byte-stream and image codecs, then applies the fix-up chain. The chain is
+//! decompress, undo predictor, endian swab, MINISWHITE invert, and running it
+//! in any other order corrupts the samples. Both predictors write host-order
+//! bytes as they undo, so a tile with a predictor skips the swab. JPEG owns
+//! its own colour transform, so it bypasses the predictor, swab and invert
+//! chain. A JPEG 2000 tile bypasses the chain too, and reads as the
+//! components its codestream holds.
+
+use std::cell::RefCell;
+use std::sync::Arc;
+
+use petunia_core::schedule::{self, copy_rect, Canvas, DstRows, Job};
+use petunia_core::source::OffsetTable;
+use petunia_core::{Array, Axes, AxisExtent, ChannelStorage, DimensionOrder, Error, LevelInfo, LevelRect, Result, SampleType, Source};
+
+use crate::layout;
+use crate::photometric;
+use crate::predictor::{self, Predictor};
+use crate::tiff::{ByteOrder, Entry, Ifd, TiffReader, tags};
+
+thread_local! {
+    /// Per-thread buffer a stored unit decodes into before its paste.
+    static UNIT_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Per-unit sample count and MINISWHITE inversion override, letting planar
+/// single-sample decodes share `InnerLevel` without cloning `Arc`/`Vec` fields.
+#[derive(Clone, Copy)]
+struct UnitSpec {
+    spp: u8,
+    invert: bool,
+}
+
+/// The largest unit that decodes into [`UNIT_SCRATCH`]. A larger one, such as
+/// a strip holding a whole level, gets a buffer of its own, so that the thread
+/// does not keep it.
+const SCRATCH_MAX: usize = 8 << 20;
+
+/// Decoder for one TIFF IFD (one resolution level of one image).
+///
+/// Cheap to clone, since it shares `Arc<dyn Source>` and clones the `Vec<u64>`
+/// offset tables and `Vec<u8>` JPEG prefix. `info` is the finished
+/// [`LevelInfo`] the outer `Level` exposes. `downsample` starts at 1.0 and the
+/// pyramid layer rewrites it once the base width is known.
+/// The decoder is `pub` so dialect crates (e.g. `petunia-philips`) can reuse
+/// the tile/strip decode + region stitcher instead of re-parsing TIFF. The
+/// `background` fill and the dimension/downsample setters are the hooks those
+/// dialects need (Philips uses sparse tiles + XML-declared true dimensions).
+/// How a page stores its pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stored {
+    /// A grid of tiles of the level's tile size.
+    Tiles,
+    /// Strips the level's width across, each of `rows` rows but the last,
+    /// which holds what is left.
+    Strips { rows: u32 },
+}
+
+#[derive(Clone)]
+pub struct InnerLevel {
+    source: Arc<dyn Source>,
+    pub info: LevelInfo,
+    stored: Stored,
+    /// Each stored unit's offset and byte count, read from the file as they
+    /// are needed.
+    offsets: OffsetTable,
+    byte_counts: OffsetTable,
+    compression: u16,
+    predictor: Predictor,
+    samples_per_pixel: u8,
+    bits_per_sample: u8,
+    invert: bool,
+    jpeg_prefix: Vec<u8>,
+    planar_config: u16,
+    big_endian: bool,
+    /// When set, a tile whose `TileByteCount` is 0 (an omitted / sparse tile)
+    /// decodes to a solid tile of this byte value instead of erroring.
+    ///
+    /// Philips TIFF uses this for background-only regions (fill = 255 = white).
+    background: Option<u8>,
+}
+
+impl InnerLevel {
+    pub fn tiled(&self) -> bool {
+        self.stored == Stored::Tiles
+    }
+
+    /// Fill omitted (`TileByteCount == 0`) tiles with `Some(byte)` instead of
+    /// erroring.
+    ///
+    /// Off by default; dialect readers opt in (Philips -> white).
+    pub fn set_background(&mut self, fill: Option<u8>) {
+        self.background = fill;
+    }
+
+    /// Override the level's logical dimensions.
+    ///
+    /// TIFF `ImageWidth`/`Length` can be tile-padded (Philips); the true
+    /// dimensions come from a metadata dialect, and the tile grid is unchanged
+    /// (the last tile just crops).
+    pub fn set_dimensions(&mut self, width: u32, height: u32) {
+        self.info.width = width;
+        self.info.height = height;
+    }
+
+    /// Set the level's downsample relative to the pyramid base.
+    pub fn set_downsample(&mut self, downsample: f64) {
+        self.info.downsample = downsample;
+    }
+
+    pub fn from_ifd(source: Arc<dyn Source>, reader: &TiffReader, ifd: &Ifd) -> Result<Self> {
+        Self::build(source, reader, ifd, false)
+    }
+
+    /// [`InnerLevel::from_ifd`] for a dialect whose own metadata says what the
+    /// samples mean, where a palette page reads as the indices it stores.
+    ///
+    /// An OME-TIFF channel can carry a colour map as its display table while
+    /// its samples stay the measurement. Such a page decodes as any other
+    /// page of its sample count does, and [`InnerLevel::from_ifd`] refuses it.
+    pub fn from_ifd_unmapped(source: Arc<dyn Source>, reader: &TiffReader, ifd: &Ifd) -> Result<Self> {
+        Self::build(source, reader, ifd, true)
+    }
+
+    /// The decoder of `ifd`. A palette page is refused unless `unmapped`.
+    fn build(source: Arc<dyn Source>, reader: &TiffReader, ifd: &Ifd, unmapped: bool) -> Result<Self> {
+        let width = reader.entry_scalar_u32(require(ifd, tags::IMAGE_WIDTH)?)?;
+        let height = reader.entry_scalar_u32(require(ifd, tags::IMAGE_LENGTH)?)?;
+        let compression = optional_scalar(reader, ifd, tags::COMPRESSION, 1)? as u16;
+        let samples = optional_scalar(reader, ifd, tags::SAMPLES_PER_PIXEL, 1)? as u8;
+        // One width and one format for every sample. The whole tile is keyed
+        // on one dtype, so mixed widths such as 8, 8 and 16 would mis-stride.
+        let bits = uniform(reader, ifd, tags::BITS_PER_SAMPLE, 8)? as u8;
+        let sample_format = uniform(reader, ifd, tags::SAMPLE_FORMAT, 1)? as u16;
+        let photometric_default = if samples >= 3 {
+            tags::PHOTO_RGB
+        } else {
+            tags::PHOTO_MINISBLACK
+        };
+        let photometric = optional_scalar(reader, ifd, tags::PHOTOMETRIC, photometric_default as u32)? as u16;
+        let planar_config = optional_scalar(reader, ifd, tags::PLANAR_CONFIG, 1)? as u16;
+        let predictor = Predictor::from_tag(optional_scalar(
+            reader,
+            ifd,
+            tags::PREDICTOR,
+            tags::PRED_NONE,
+        )?)?;
+        let big_endian = reader.byte_order() == ByteOrder::Big;
+
+        let (sample_type, channels) = layout::sample_layout(sample_format, bits, samples)?;
+        let (photo, invert) = if unmapped && photometric == tags::PHOTO_PALETTE {
+            (petunia_core::Photometric::from_samples(channels), false)
+        } else {
+            layout::derive_photometric(photometric, channels)?
+        };
+        // A level stores its channels apart when each sample is its own plane
+        // (`PlanarConfiguration` 2), and that is the layout it serves without
+        // a transpose. Planar colour is the exception: an RGB or YCbCr image
+        // is read as pixels, as every other colour image is.
+        let colour = matches!(photometric, tags::PHOTO_RGB | tags::PHOTO_YCBCR);
+        let channel_storage = if planar_config == 2 && samples > 1 && !colour {
+            ChannelStorage::Planar
+        } else {
+            ChannelStorage::Interleaved
+        };
+        let axes = Axes {
+            z: AxisExtent::ABSENT,
+            c: petunia_core::AxisExtent::of(channels),
+            t: AxisExtent::ABSENT,
+            dimension_order: DimensionOrder::default(),
+        };
+
+        // A strip is a tile the level's width across, so a level of strips
+        // gives that as its tile size.
+        let (tile_width, tile_height, offsets, byte_counts, stored) = if ifd.get(tags::TILE_WIDTH).is_some() {
+            let tw = reader.entry_scalar_u32(require(ifd, tags::TILE_WIDTH)?)?;
+            let th = reader.entry_scalar_u32(require(ifd, tags::TILE_LENGTH)?)?;
+            let offs = reader.entry_table(require(ifd, tags::TILE_OFFSETS)?)?;
+            let cts = reader.entry_table(require(ifd, tags::TILE_BYTE_COUNTS)?)?;
+            (tw, th, offs, cts, Stored::Tiles)
+        } else {
+            let rows = optional_scalar(reader, ifd, tags::ROWS_PER_STRIP, height)?;
+            let none = || OffsetTable::held(Vec::new());
+            let offs = reader.entry_table(require(ifd, tags::STRIP_OFFSETS)?).unwrap_or_else(|_| none());
+            let cts = reader.entry_table(require(ifd, tags::STRIP_BYTE_COUNTS)?).unwrap_or_else(|_| none());
+            (width, rows, offs, cts, Stored::Strips { rows })
+        };
+        // A grid of tiles or strips of no size would divide by zero.
+        if tile_width == 0 || tile_height == 0 {
+            return Err(Error::InvalidFormat(format!("tiff: {stored:?} of {tile_width}x{tile_height}")));
+        }
+
+        let jpeg_prefix = ifd
+            .get(tags::JPEG_TABLES)
+            .map(|e| reader.entry_bytes(e))
+            .transpose()?
+            .map(|mut t| {
+                if t.len() >= 2 && t[t.len() - 2..] == [0xff, 0xd9] {
+                    t.truncate(t.len() - 2);
+                }
+                t
+            })
+            .unwrap_or_default();
+
+        Ok(InnerLevel {
+            source,
+            info: LevelInfo {
+                width,
+                height,
+                tile_width,
+                tile_height,
+                downsample: 1.0,
+                sample_type,
+                channel_storage,
+                photometric: photo,
+                axes,
+            },
+            stored,
+            offsets,
+            byte_counts,
+            compression,
+            predictor,
+            samples_per_pixel: samples,
+            bits_per_sample: bits,
+            invert,
+            jpeg_prefix,
+            planar_config,
+            big_endian,
+            background: None,
+        })
+    }
+
+    /// Where this page's samples start and how many bytes they take, when its
+    /// strips are uncompressed and stored back to back, so that a stack whose
+    /// pages follow each other puts the next page that far on. `None` for any
+    /// other page.
+    pub(crate) fn contiguous_span(&self) -> Option<(u64, u64)> {
+        if self.tiled() || self.compression != tags::COMP_NONE || self.planar_separate() || self.offsets.is_empty() {
+            return None;
+        }
+        let start = self.offsets.get(0)?;
+        let mut end = start;
+        for (offset, count) in self.offsets.iter().zip(self.byte_counts.iter()) {
+            if offset != end {
+                return None;
+            }
+            end = end.checked_add(count)?;
+        }
+        let pixels = u64::from(self.info.width) * u64::from(self.info.height);
+        let page = pixels * u64::from(self.samples_per_pixel) * self.info.sample_type.bytes() as u64;
+        (end - start == page).then_some((start, page))
+    }
+
+    /// This page with every stored unit `by` bytes further into the file.
+    pub(crate) fn shifted(&self, by: u64) -> Result<InnerLevel> {
+        let offsets = self
+            .offsets
+            .iter()
+            .map(|offset| offset.checked_add(by))
+            .collect::<Option<Vec<u64>>>()
+            .ok_or_else(|| Error::InvalidFormat(format!("a page {by} bytes on overflows the file offsets")))?;
+        Ok(InnerLevel { offsets: OffsetTable::held(offsets), ..self.clone() })
+    }
+
+    fn byte_order(&self) -> ByteOrder {
+        if self.big_endian {
+            ByteOrder::Big
+        } else {
+            ByteOrder::Little
+        }
+    }
+
+    fn grid(&self) -> (u32, u32) {
+        let cols = self.info.width.div_ceil(self.info.tile_width);
+        let rows = self.info.height.div_ceil(self.cell().1);
+        (cols, rows)
+    }
+
+    /// Turn upcoming `(col, row)` tiles into byte ranges and hand them to the
+    /// source, so a remote read can overlap round trips with the current
+    /// tile's decode.
+    ///
+    /// This is two table lookups per tile. A local file would ignore the hint,
+    /// so none is made. Sparse tiles, whose byte count
+    /// is zero, are skipped, since they decode to a fill without reading
+    /// anything.
+    pub fn prefetch_tiles(&self, tiles: &[(u32, u32)]) {
+        let (cols, rows) = self.grid();
+        if cols == 0 || rows == 0 || self.source.is_local() {
+            return;
+        }
+        let planar = self.planar_config == 2 && self.samples_per_pixel > 1;
+        let per_plane = cols as usize * rows as usize;
+        let planes = if planar {
+            self.samples_per_pixel as usize
+        } else {
+            1
+        };
+        let mut ranges: Vec<std::ops::Range<u64>> = Vec::with_capacity(tiles.len() * planes);
+        for (col, row) in tiles {
+            if *col >= cols || *row >= rows {
+                continue;
+            }
+            let base = *row as usize * cols as usize + *col as usize;
+            for plane in 0..planes {
+                let idx = plane * per_plane + base;
+                let (Some(offset), Some(count)) =
+                    (self.offsets.get(idx), self.byte_counts.get(idx))
+                else {
+                    continue;
+                };
+                if count > 0 {
+                    ranges.push(offset..offset + count);
+                }
+            }
+        }
+        if !ranges.is_empty() {
+            self.source.prefetch(&ranges);
+        }
+    }
+
+    /// The file offset of stored unit `idx`.
+    fn unit_offset(&self, idx: usize) -> Result<u64> {
+        self.offsets
+            .get(idx)
+            .ok_or_else(|| Error::InvalidFormat(format!("unit {idx} is past the {} stored offsets", self.offsets.len())))
+    }
+
+    /// The stored byte count of unit `idx`.
+    fn unit_len(&self, idx: usize) -> Result<usize> {
+        let n = self.byte_counts.get(idx).ok_or_else(|| {
+            Error::InvalidFormat(format!("unit {idx} is past the {} stored byte counts", self.byte_counts.len()))
+        })?;
+        usize::try_from(n).map_err(|_| Error::InvalidFormat(format!("unit {idx} holds {n} bytes")))
+    }
+
+    /// Whether each sample is stored as its own plane (`PlanarConfiguration` 2).
+    pub(crate) fn planar_separate(&self) -> bool {
+        self.planar_config == 2 && self.samples_per_pixel > 1
+    }
+
+    /// The pitch of the stored grid, which is the tile size, or the full width
+    /// and the rows per strip.
+    fn cell(&self) -> (u32, u32) {
+        match self.stored {
+            Stored::Tiles => (self.info.tile_width, self.info.tile_height),
+            Stored::Strips { rows } => (self.info.width, rows),
+        }
+    }
+
+    /// The grid position `(col, row)` checked against the grid, and the
+    /// stored size of the unit there. The last strip holds only the rows left.
+    fn unit_size(&self, col: u32, row: u32) -> Result<(u32, u32, u32, u32)> {
+        let (cols, rows) = self.grid();
+        if col >= cols {
+            return Err(Error::OutOfBounds { axis: "tile_col", index: col, bound: cols });
+        }
+        if row >= rows {
+            return Err(Error::OutOfBounds { axis: "tile_row", index: row, bound: rows });
+        }
+        let (tw, th) = match self.stored {
+            Stored::Tiles => (self.info.tile_width, self.info.tile_height),
+            Stored::Strips { rows: per } => (self.info.width, (self.info.height - row * per).min(per)),
+        };
+        Ok((cols, rows, tw, th))
+    }
+
+    fn full_spec(&self) -> UnitSpec {
+        UnitSpec { spp: self.samples_per_pixel, invert: self.invert }
+    }
+
+    /// Single-sample spec for one plane of a planar-separate level.
+    /// MINISWHITE is a single-sample grayscale convention; a planar colour
+    /// image never carries it, so never invert per plane.
+    fn plane_spec(&self) -> UnitSpec {
+        UnitSpec { spp: 1, invert: false }
+    }
+
+    pub fn decode_tile(&self, col: u32, row: u32) -> Result<Array> {
+        let (cols, rows, tw, th) = self.unit_size(col, row)?;
+
+        if self.planar_separate() {
+            return self.decode_tile_planar(col, row, cols, rows, tw, th);
+        }
+
+        let idx = row as usize * cols as usize + col as usize;
+        // An omitted (sparse) tile has a zero byte-count. With a background
+        // fill configured it decodes to a solid tile; otherwise it is an error.
+        if self.unit_len(idx)? == 0 {
+            return self.blank_tile(tw, th);
+        }
+        self.decode_unit(self.full_spec(), idx, tw, th)
+    }
+
+    /// Decode unit `idx` of this level, a `tw x th` tile or strip, with
+    /// `spec`, this level or one plane of it. An uncompressed unit is read
+    /// straight into the buffer that becomes its pixels; any other is read
+    /// where the source keeps it or into the thread's scratch.
+    fn decode_unit(&self, spec: UnitSpec, idx: usize, tw: u32, th: u32) -> Result<Array> {
+        if self.compression == tags::COMP_NONE {
+            let mut raw = Vec::new();
+            self.source.read_append(self.unit_offset(idx)?, self.unit_len(idx)?, &mut raw)?;
+            return self.finish_raw(spec, raw, tw, th);
+        }
+        self.with_unit(idx, |bytes| self.decode_compressed(spec, bytes, tw, th))
+    }
+
+    /// [`InnerLevel::decode_unit`] into `out`, which holds exactly the decoded
+    /// unit.
+    fn decode_unit_into(&self, spec: UnitSpec, idx: usize, tw: u32, th: u32, out: &mut [u8]) -> Result<()> {
+        if self.compression == tags::COMP_NONE
+            && out.len() == self.raw_tile_len_spec(spec.spp, tw, th)
+            && self.unit_len(idx)? >= out.len()
+        {
+            self.source.read_at(self.unit_offset(idx)?, out)?;
+            return self.fix_up(spec, out, tw, th);
+        }
+        self.with_unit(idx, |bytes| self.decode_compressed_into(spec, bytes, tw, th, out))
+    }
+
+    /// Call `f` with the stored bytes of unit `idx`
+    /// ([`petunia_core::source::with_range`]).
+    fn with_unit<R>(&self, idx: usize, f: impl FnOnce(&[u8]) -> Result<R>) -> Result<R> {
+        petunia_core::source::with_range(&*self.source, self.unit_offset(idx)?, self.unit_len(idx)?, f)
+    }
+
+    /// Background fill byte for a sparse (`unit_len == 0`) tile, or error if
+    /// no background fill is configured.
+    fn sparse_fill(&self) -> Result<u8> {
+        self.background.ok_or_else(|| {
+            Error::InvalidFormat(
+                "TIFF tile has zero byte-count (sparse) but no background fill is configured".into(),
+            )
+        })
+    }
+
+    /// A solid tile for an omitted / sparse tile position.
+    fn blank_tile(&self, tw: u32, th: u32) -> Result<Array> {
+        let spp = self.samples_per_pixel as u32;
+        let fill = self.sparse_fill()?;
+        let len = tw as usize * th as usize * self.info.sample_type.bytes() * spp as usize;
+        Array::from_raw(
+            vec![fill; len],
+            [1, 1, th, tw, spp],
+            ChannelStorage::Interleaved,
+            self.info.sample_type,
+        )
+    }
+
+    /// Fill `out` directly with the configured sparse background byte without
+    /// allocating an intermediate tile buffer.
+    fn fill_blank_into(&self, tw: u32, th: u32, out: &mut [u8]) -> Result<()> {
+        let fill = self.sparse_fill()?;
+        let expected = self.raw_tile_len(tw, th);
+        if out.len() != expected {
+            return Err(Error::InvalidOperation {
+                operation: "LevelBackend::decode_into",
+                reason: format!("output buffer is {} bytes, expected {expected}", out.len()),
+            });
+        }
+        out.fill(fill);
+        Ok(())
+    }
+
+    /// The stored index and size of sample plane `sample` of the
+    /// planar-separate tile at `(col, row)`.
+    fn plane_unit(&self, col: u32, row: u32, sample: u32) -> Result<(usize, u32, u32)> {
+        let (cols, rows, tw, th) = self.unit_size(col, row)?;
+        let tiles_per_plane = cols as usize * rows as usize;
+        let chans = self.samples_per_pixel as usize;
+        if self.offsets.len() < tiles_per_plane * chans {
+            return Err(Error::InvalidFormat(format!(
+                "planar=2 expects {} tile offsets, got {}",
+                tiles_per_plane * chans,
+                self.offsets.len()
+            )));
+        }
+        let idx = sample as usize * tiles_per_plane + row as usize * cols as usize + col as usize;
+        Ok((idx, tw, th))
+    }
+
+    /// Sample plane `sample` of the planar-separate tile at `(col, row)`, one
+    /// channel wide.
+    fn decode_tile_plane(&self, col: u32, row: u32, sample: u32) -> Result<Array> {
+        let (idx, tw, th) = self.plane_unit(col, row, sample)?;
+        self.decode_unit(self.plane_spec(), idx, tw, th)
+    }
+
+    /// [`InnerLevel::decode_tile_plane`] into `out`, which holds exactly the
+    /// plane's samples.
+    fn decode_tile_plane_into(&self, col: u32, row: u32, sample: u32, out: &mut [u8]) -> Result<()> {
+        let (idx, tw, th) = self.plane_unit(col, row, sample)?;
+        self.decode_unit_into(self.plane_spec(), idx, tw, th, out)
+    }
+
+    /// [`InnerLevel::decode_tile`] into `out`, which holds exactly the tile's
+    /// samples, for a level that is not planar-separate.
+    fn decode_tile_into(&self, col: u32, row: u32, out: &mut [u8]) -> Result<()> {
+        let (cols, _, tw, th) = self.unit_size(col, row)?;
+        let idx = row as usize * cols as usize + col as usize;
+        if self.unit_len(idx)? == 0 {
+            return self.fill_blank_into(tw, th, out);
+        }
+        self.decode_unit_into(self.full_spec(), idx, tw, th, out)
+    }
+
+    fn decode_tile_planar(
+        &self,
+        col: u32,
+        row: u32,
+        cols: u32,
+        rows: u32,
+        tw: u32,
+        th: u32,
+    ) -> Result<Array> {
+        let chans = self.samples_per_pixel as usize;
+        if chans == 0 {
+            return Err(Error::InvalidFormat("planar=2 with samples=0".into()));
+        }
+        let tiles_per_plane = cols as usize * rows as usize;
+        if self.offsets.len() < tiles_per_plane * chans {
+            return Err(Error::InvalidFormat(format!(
+                "planar=2 expects {} tile offsets, got {}",
+                tiles_per_plane * chans,
+                self.offsets.len()
+            )));
+        }
+        let plane_byte_per_pixel = (self.bits_per_sample as usize / 8).max(1);
+        let mut out = vec![0u8; tw as usize * th as usize * chans * plane_byte_per_pixel];
+        for c in 0..chans {
+            let plane = self.decode_tile_plane(col, row, c as u32)?;
+            let plane_stride = plane.channels() as usize * plane.sample_type().bytes();
+            let n_pix = tw as usize * th as usize;
+            let expected_pixels = plane.as_slice().len() / plane_stride;
+            if expected_pixels < n_pix {
+                return Err(Error::InvalidFormat(format!(
+                    "planar tile decode produced {expected_pixels} pixels, expected {n_pix}"
+                )));
+            }
+            let sample_bytes = plane_byte_per_pixel.min(plane_stride);
+            for i in 0..n_pix {
+                let dst = (i * chans + c) * plane_byte_per_pixel;
+                let src = i * plane_stride;
+                out[dst..dst + sample_bytes]
+                    .copy_from_slice(&plane.as_slice()[src..src + sample_bytes]);
+                if sample_bytes < plane_byte_per_pixel {
+                    for j in sample_bytes..plane_byte_per_pixel {
+                        out[dst + j] = 0;
+                    }
+                }
+            }
+        }
+        Array::from_raw(
+            out,
+            [1, 1, th, tw, self.samples_per_pixel as u32],
+            ChannelStorage::Interleaved,
+            self.info.sample_type,
+        )
+    }
+
+    /// Every sample of the region, interleaved.
+    pub fn decode_region(&self, y0: u32, y1: u32, x0: u32, x1: u32) -> Result<Array> {
+        self.info.check_region((y0, y1), (x0, x1))?;
+        let all = (0, self.samples_per_pixel as u32);
+        self.read_region(LevelRect::new(x0, y0, x1, y1), all, ChannelStorage::Interleaved)
+    }
+
+    /// Samples `c0..c1` of `rect` in `layout`.
+    ///
+    /// A planar-separate level decodes only the requested planes. Read
+    /// planar, each plane of each tile is its own job. Read interleaved, each
+    /// tile is one job that decodes its planes concurrently on its share of
+    /// the budget and interleaves them as it pastes, so no pass over the whole
+    /// region converts the layout afterwards.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::OutOfBounds`] when `rect` leaves the level, and
+    /// [`Error::InvalidOperation`] when `c0..c1` is not within the samples.
+    pub fn read_region(&self, rect: LevelRect, (c0, c1): (u32, u32), layout: ChannelStorage) -> Result<Array> {
+        let spp = self.samples_per_pixel as u32;
+        if c0 > c1 || c1 > spp {
+            return Err(Error::InvalidOperation {
+                operation: "read",
+                reason: format!("samples {c0}..{c1} are outside 0..{spp}"),
+            });
+        }
+        // One whole stored tile: the decoded tile is the region, with no
+        // canvas to fill and no copy into it.
+        if let Some((col, row)) = self.whole_tile(rect) {
+            if !self.planar_separate() {
+                return Ok(self.decode_tile(col, row)?.select_channels(c0, c1)?.to_layout(layout));
+            }
+            if layout == ChannelStorage::Planar {
+                return self.decode_tile_planes(col, row, (c0, c1));
+            }
+        }
+        let (w, h) = (rect.width(), rect.height());
+        let st = self.info.sample_type;
+        if self.pastes_as(c0, c1, layout) {
+            let n = c1 - c0;
+            let mut out = petunia_core::array::zeroed(w as usize * h as usize * n as usize * st.bytes());
+            self.paste_into(rect, (c0, c1), layout, &mut out)?;
+            return Array::from_raw(out, [1, 1, h, w, n], layout, st);
+        }
+        // A chunky level asked for some of its samples, or for planes: stitch
+        // every sample interleaved, then take what was asked.
+        let bpp = st.bytes() * spp as usize;
+        let mut out = petunia_core::array::zeroed(w as usize * h as usize * bpp);
+        self.paste_into(rect, (0, spp), ChannelStorage::Interleaved, &mut out)?;
+        Ok(Array::from_raw(out, [1, 1, h, w, spp], ChannelStorage::Interleaved, st)?
+            .select_channels(c0, c1)?
+            .to_layout(layout))
+    }
+
+    /// [`InnerLevel::read_region`] into `out`, which is exactly
+    /// `[1, 1, height, width, c1 - c0]` in `layout`.
+    ///
+    /// Where the stitch produces that layout it pastes straight into `out`;
+    /// otherwise it reads and copies.
+    ///
+    /// # Errors
+    ///
+    /// As [`InnerLevel::read_region`], plus [`Error::InvalidOperation`] when
+    /// `out` is not the region's size.
+    pub fn read_region_into(&self, rect: LevelRect, (c0, c1): (u32, u32), layout: ChannelStorage, out: &mut [u8]) -> Result<()> {
+        let spp = self.samples_per_pixel as u32;
+        if c0 > c1 || c1 > spp {
+            return Err(Error::InvalidOperation {
+                operation: "read",
+                reason: format!("samples {c0}..{c1} are outside 0..{spp}"),
+            });
+        }
+        if self.pastes_as(c0, c1, layout) {
+            return self.paste_into(rect, (c0, c1), layout, out);
+        }
+        petunia_core::backend::fill_from(out, self.read_region(rect, (c0, c1), layout)?.as_slice())
+    }
+
+    /// Whether the stitch itself produces samples `c0..c1` in `layout`. A
+    /// planar-separate level does for any samples and either layout. A chunky
+    /// level does for all its samples interleaved, or for a single sample.
+    fn pastes_as(&self, c0: u32, c1: u32, layout: ChannelStorage) -> bool {
+        let spp = self.samples_per_pixel as u32;
+        self.planar_separate() || ((c0, c1) == (0, spp) && (layout == ChannelStorage::Interleaved || spp == 1))
+    }
+
+    /// Stitch samples `c0..c1` of `rect` into `out`, laid out as the stitch
+    /// lays them. A planar-separate level read planar stacks its planes as
+    /// rows, and any other read puts the samples side by side.
+    fn paste_into(&self, rect: LevelRect, (c0, c1): (u32, u32), layout: ChannelStorage, out: &mut [u8]) -> Result<()> {
+        let (w, h) = (rect.width(), rect.height());
+        let bytes = self.info.sample_type.bytes();
+        let jobs = self.region_jobs(rect, (c0, c1), 0, layout)?;
+        if self.planar_separate() && layout == ChannelStorage::Planar {
+            let n = c1 - c0;
+            let rows = n.checked_mul(h).ok_or_else(|| Error::InvalidOperation {
+                operation: "read",
+                reason: format!("{n} planes of {h} rows overflow u32"),
+            })?;
+            return stitch(Canvas::new(out, w, rows, bytes)?, &jobs, bytes);
+        }
+        let bpp = (c1 - c0) as usize * bytes;
+        stitch(Canvas::new(out, w, h, bpp)?, &jobs, bpp)
+    }
+
+    /// The tile `rect` covers exactly, when it is one whole stored tile inside
+    /// the level.
+    fn whole_tile(&self, rect: LevelRect) -> Option<(u32, u32)> {
+        let (tw, th) = (self.info.tile_width, self.info.tile_height);
+        let whole = self.tiled()
+            && tw > 0
+            && th > 0
+            && rect.x0.is_multiple_of(tw)
+            && rect.y0.is_multiple_of(th)
+            && (rect.width(), rect.height()) == (tw, th)
+            && rect.x1 <= self.info.width
+            && rect.y1 <= self.info.height;
+        whole.then(|| (rect.x0 / tw, rect.y0 / th))
+    }
+
+    /// The jobs that read samples `c0..c1` of `rect`, filling canvas rows
+    /// from `top`.
+    ///
+    /// A chunky level gets one job per tile carrying every sample, because its
+    /// samples share one stored unit, and ignores the range and `layout`. A
+    /// planar-separate level read into a planar canvas gets one job per tile
+    /// and sample, and sample `c0 + k` fills the rows from
+    /// `top + k * rect.height()`, so the planes stack as rows. Read into an
+    /// interleaved canvas, it gets one job per tile holding samples `c0..c1`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::OutOfBounds`] when `rect` leaves the level.
+    pub fn region_jobs(
+        &self,
+        rect: LevelRect,
+        (c0, c1): (u32, u32),
+        top: u32,
+        layout: ChannelStorage,
+    ) -> Result<Vec<Job<Unit<'_>>>> {
+        self.info.check_region((rect.y0, rect.y1), (rect.x0, rect.x1))?;
+        if rect.is_empty() {
+            return Ok(Vec::new());
+        }
+        let whats: Vec<What> = match (self.planar_separate(), layout) {
+            (false, _) => vec![What::Tile(self)],
+            (true, ChannelStorage::Interleaved) => vec![What::Planes(self, c0, c1)],
+            (true, ChannelStorage::Planar) => (c0..c1).map(|sample| What::Plane(self, sample)).collect(),
+        };
+        Ok(grid_jobs(self.cell(), rect, top, &whats))
+    }
+
+    /// Sample planes `c0..c1` of the planar-separate tile at `(col, row)` as
+    /// one planar tile. The planes decode concurrently on the calling thread's
+    /// budget.
+    fn decode_tile_planes(&self, col: u32, row: u32, (c0, c1): (u32, u32)) -> Result<Array> {
+        let (_, _, tw, th) = self.unit_size(col, row)?;
+        stack_tile(tw, th, self.info.sample_type, c1 - c0, |k, out| self.decode_tile_plane_into(col, row, c0 + k, out))
+    }
+
+    fn decode_compressed(&self, spec: UnitSpec, bytes: &[u8], tw: u32, th: u32) -> Result<Array> {
+        let len = self.raw_tile_len_spec(spec.spp, tw, th);
+        match self.compression {
+            tags::COMP_NONE => self.finish_raw(spec, bytes.to_vec(), tw, th),
+            tags::COMP_JPEG => self.finish_jpeg(spec, bytes, tw, th),
+            tags::COMP_LZW => {
+                let raw = petunia_codec::lzw::decode_tiff_sized(bytes, len)?;
+                self.finish_raw(spec, raw, tw, th)
+            }
+            tags::COMP_DEFLATE | tags::COMP_DEFLATE_OLD => {
+                // Most producers wrap Deflate in a zlib header; a few emit a
+                // raw stream, so fall back before failing.
+                let raw = petunia_codec::deflate::inflate_zlib_sized(bytes, len)
+                    .or_else(|_| petunia_codec::deflate::inflate_raw_sized(bytes, len))?;
+                self.finish_raw(spec, raw, tw, th)
+            }
+            tags::COMP_PACKBITS => {
+                let raw = petunia_codec::packbits::decode(bytes, len)?;
+                self.finish_raw(spec, raw, tw, th)
+            }
+            tags::COMP_WEBP => self.finish_webp(spec, bytes, tw, th),
+            tags::COMP_JPEG_2000 | tags::COMP_JPEG_2000_RGB | tags::COMP_JPEG_2000_STANDARD => {
+                self.finish_jpeg2000(spec, bytes, tw, th)
+            }
+            c => Err(Error::UnsupportedFormat(format!(
+                "compression code {c} not supported"
+            ))),
+        }
+    }
+
+    /// [`InnerLevel::decode_compressed`] into `out`, which holds exactly the
+    /// decoded `tw x th` unit.
+    ///
+    /// Uncompressed, Deflate (zlib or raw), PackBits, and LZW units decode
+    /// without per-tile output allocations. Any other unit, or a stream that
+    /// does not fill `out` exactly, falls back to [`Self::decode_compressed`]
+    /// so malformed streams keep their usual error.
+    fn decode_compressed_into(
+        &self,
+        spec: UnitSpec,
+        bytes: &[u8],
+        tw: u32,
+        th: u32,
+        out: &mut [u8],
+    ) -> Result<()> {
+        let len = self.raw_tile_len_spec(spec.spp, tw, th);
+        let direct = out.len() == len
+            && match self.compression {
+                tags::COMP_NONE if bytes.len() >= len => {
+                    out.copy_from_slice(&bytes[..len]);
+                    true
+                }
+                tags::COMP_DEFLATE | tags::COMP_DEFLATE_OLD => {
+                    petunia_codec::deflate::inflate_zlib_into(bytes, out)
+                        .or_else(|_| petunia_codec::deflate::inflate_raw_into(bytes, out))
+                        .is_ok_and(|n| n == len)
+                }
+                tags::COMP_PACKBITS => petunia_codec::packbits::decode_into(bytes, out).is_ok(),
+                tags::COMP_LZW => petunia_codec::lzw::decode_tiff_into(bytes, out).is_ok_and(|n| n == len),
+                _ => false,
+            };
+        if direct {
+            return self.fix_up(spec, out, tw, th);
+        }
+        petunia_core::backend::fill_from(out, self.decode_compressed(spec, bytes, tw, th)?.as_slice())
+    }
+
+    /// Whether [`InnerLevel::decode_compressed_into`] decodes this level's
+    /// units in place rather than allocating a fresh buffer per unit.
+    fn decodes_in_place(&self) -> bool {
+        matches!(
+            self.compression,
+            tags::COMP_NONE
+                | tags::COMP_DEFLATE
+                | tags::COMP_DEFLATE_OLD
+                | tags::COMP_LZW
+                | tags::COMP_PACKBITS
+        )
+    }
+
+    /// The decoded byte length of a `tw x th` tile or strip.
+    fn raw_tile_len(&self, tw: u32, th: u32) -> usize {
+        self.raw_tile_len_spec(self.samples_per_pixel, tw, th)
+    }
+
+    fn raw_tile_len_spec(&self, spp: u8, tw: u32, th: u32) -> usize {
+        tw as usize * th as usize * self.info.sample_type.bytes() * spp as usize
+    }
+
+    /// Byte-stream tile finish, running predictor, endian swab, then invert.
+    fn finish_raw(&self, spec: UnitSpec, mut raw: Vec<u8>, tw: u32, th: u32) -> Result<Array> {
+        let expected = self.raw_tile_len_spec(spec.spp, tw, th);
+        if raw.len() < expected {
+            return Err(Error::InvalidFormat(format!(
+                "decoded tile has {} bytes, expected at least {expected}",
+                raw.len()
+            )));
+        }
+        raw.truncate(expected);
+        self.fix_up(spec, &mut raw, tw, th)?;
+        Array::from_raw(
+            raw,
+            [1, 1, th, tw, spec.spp as u32],
+            ChannelStorage::Interleaved,
+            self.info.sample_type,
+        )
+    }
+
+    /// The fix-up chain after decompression, in place on a decoded `tw x th`
+    /// unit. It undoes the predictor, swabs, then inverts.
+    fn fix_up(&self, spec: UnitSpec, raw: &mut [u8], tw: u32, th: u32) -> Result<()> {
+        let spp = spec.spp;
+        match self.predictor {
+            Predictor::Horizontal => {
+                // The undo writes host byte order, so there is no swab.
+                predictor::undo_horizontal_to_host(raw, tw, th, spp, self.info.sample_type, self.byte_order())?;
+            }
+            Predictor::FloatingPoint => {
+                predictor::undo_float(raw, tw, th, spp, self.info.sample_type.bytes())?;
+                // Float predictor already emits host byte order - do NOT swab.
+            }
+            Predictor::None => {
+                self.swab_if_big_endian(raw);
+            }
+        }
+
+        if spec.invert {
+            photometric::invert_miniswhite(raw, self.info.sample_type);
+        }
+        Ok(())
+    }
+
+    fn swab_if_big_endian(&self, raw: &mut [u8]) {
+        if self.big_endian && cfg!(target_endian = "little") {
+            match self.info.sample_type.bytes() {
+                2 => {
+                    for chunk in raw.as_chunks_mut::<2>().0 {
+                        chunk.swap(0, 1);
+                    }
+                }
+                4 => {
+                    for chunk in raw.as_chunks_mut::<4>().0 {
+                        chunk.swap(0, 3);
+                        chunk.swap(1, 2);
+                    }
+                }
+                8 => {
+                    for chunk in raw.as_chunks_mut::<8>().0 {
+                        chunk.swap(0, 7);
+                        chunk.swap(1, 6);
+                        chunk.swap(2, 5);
+                        chunk.swap(3, 4);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn finish_webp(&self, spec: UnitSpec, bytes: &[u8], tw: u32, th: u32) -> Result<Array> {
+        let img = petunia_codec::webp::decode(bytes)?;
+        if img.sample_type() != SampleType::U8 {
+            return Err(Error::UnsupportedFormat("WebP tile is not 8-bit".into()));
+        }
+        if img.width() != tw || img.height() != th {
+            return Err(Error::InvalidFormat(format!(
+                "webp tile {}x{} doesn't match declared {tw}x{th}",
+                img.width(),
+                img.height()
+            )));
+        }
+        if img.channels() != spec.spp as u32 {
+            return Err(Error::InvalidFormat(format!(
+                "webp tile has {} channels, IFD declares {}",
+                img.channels(),
+                spec.spp
+            )));
+        }
+        Ok(img)
+    }
+
+    /// Whether [`stitch`] decodes this level's tiles, every sample of them,
+    /// straight into the read's rows, decoding only the part of each tile a
+    /// job takes, rather than decoding the tile whole and copying the part.
+    pub fn decodes_jpeg_into(&self) -> bool {
+        self.jpeg_into(self.samples_per_pixel as usize)
+    }
+
+    /// Whether a tile of this level decodes straight into canvas rows of
+    /// `bpp` bytes per pixel. That takes chunky 8-bit JPEG of one or three
+    /// samples, which the decoder makes as luma or RGB.
+    fn jpeg_into(&self, bpp: usize) -> bool {
+        self.compression == tags::COMP_JPEG
+            && !self.planar_separate()
+            && self.info.sample_type == SampleType::U8
+            && matches!(self.samples_per_pixel, 1 | 3)
+            && bpp == self.samples_per_pixel as usize
+    }
+
+    /// Decode `src` of the JPEG tile at `(col, row)` straight into `dst`, as
+    /// [`InnerLevel::decode_tile`] and a paste would, for a level that
+    /// [`InnerLevel::jpeg_into`] accepts.
+    fn fill_jpeg_tile(&self, col: u32, row: u32, src: LevelRect, dst: &mut DstRows) -> Result<()> {
+        let (cols, _, tw, th) = self.unit_size(col, row)?;
+        let idx = row as usize * cols as usize + col as usize;
+        if self.unit_len(idx)? == 0 {
+            let fill = self.sparse_fill()?;
+            let w = src.x1.min(tw).saturating_sub(src.x0) as usize * self.samples_per_pixel as usize;
+            let h = src.y1.min(th).saturating_sub(src.y0) as usize;
+            for row in dst.rows_mut().take(h) {
+                let n = w.min(row.len());
+                row[..n].fill(fill);
+            }
+            return Ok(());
+        }
+        let channels = if self.samples_per_pixel == 3 {
+            petunia_codec::jpeg::Channels::Rgb
+        } else {
+            petunia_codec::jpeg::Channels::Luma
+        };
+        // The threads a read's tiles leave over go to the tile's own bands.
+        let spare = petunia_core::concurrency::inner_parallelism();
+        let (w, h) = self.with_unit(idx, |bytes| {
+            petunia_codec::jpeg::Jpeg::new(bytes, channels, 1 << 20).tables(&self.jpeg_prefix).threads(spare).decode_rect(src, dst)
+        })?;
+        if (w, h) != (tw, th) {
+            return Err(Error::InvalidFormat(format!("jpeg tile {w}x{h} doesn't match declared {tw}x{th}")));
+        }
+        Ok(())
+    }
+
+    fn finish_jpeg(&self, spec: UnitSpec, bytes: &[u8], tw: u32, th: u32) -> Result<Array> {
+        // The decoder makes one or three 8-bit samples a pixel. A level that
+        // declares another shape would have its tiles pasted by that shape,
+        // over the end of what was decoded.
+        if !matches!(spec.spp, 1 | 3) || self.info.sample_type != SampleType::U8 {
+            return Err(Error::UnsupportedFormat(format!(
+                "JPEG tiles of {} samples of {:?}: one or three 8-bit samples are read",
+                spec.spp, self.info.sample_type
+            )));
+        }
+        // Decode straight to the channel count the IFD declares. A YCbCr /
+        // baseline JPEG converts to RGB; a single-component JPEG stays luma.
+        let channels = if spec.spp >= 3 {
+            petunia_codec::jpeg::Channels::Rgb
+        } else {
+            petunia_codec::jpeg::Channels::Luma
+        };
+        let spare = petunia_core::concurrency::inner_parallelism();
+        let img = petunia_codec::jpeg::Jpeg::new(bytes, channels, 1 << 20)
+            .tables(&self.jpeg_prefix)
+            .threads(spare)
+            .decode()?;
+        if tw != img.width() || th != img.height() {
+            return Err(Error::InvalidFormat(format!(
+                "jpeg tile {}x{} doesn't match declared {tw}x{th}",
+                img.width(),
+                img.height()
+            )));
+        }
+        Ok(img)
+    }
+
+    /// A JPEG 2000 tile, as the components its codestream holds, with no
+    /// inverse colour transform applied on top of the decoder's. Samples
+    /// wider than 8 bits decode to 16.
+    fn finish_jpeg2000(&self, spec: UnitSpec, bytes: &[u8], tw: u32, th: u32) -> Result<Array> {
+        let tile = petunia_codec::jpeg2000::decode_tile(bytes, self.bits_per_sample > 8, tw, th)?;
+        Array::from_raw(tile.data, [1, 1, th, tw, spec.spp as u32], ChannelStorage::Interleaved, self.info.sample_type)
+    }
+}
+
+/// One stored unit a region read decodes, which is the tile or strip at
+/// `(col, row)` of a level, some of its sample planes when the level is
+/// planar-separate, or the same tile of several levels stacked as channels.
+#[derive(Clone, Copy)]
+pub struct Unit<'a> {
+    col: u32,
+    row: u32,
+    what: What<'a>,
+}
+
+/// What a [`Unit`] decodes at its grid position.
+#[derive(Clone, Copy)]
+enum What<'a> {
+    /// Every sample of a chunky tile.
+    Tile(&'a InnerLevel),
+    /// One sample plane of a planar-separate tile.
+    Plane(&'a InnerLevel, u32),
+    /// Sample planes `c0..c1` of a planar-separate tile, as one planar tile.
+    Planes(&'a InnerLevel, u32, u32),
+    /// One plane from each of several levels, as one planar tile.
+    Stack(&'a [TilePlane<'a>]),
+}
+
+impl<'a> Unit<'a> {
+    /// Every sample of the chunky tile at `(col, row)` of `level`, for a
+    /// reader that plans its own jobs over a level's tiles and runs them
+    /// through [`stitch`].
+    pub fn tile(level: &'a InnerLevel, col: u32, row: u32) -> Self {
+        Unit { col, row, what: What::Tile(level) }
+    }
+}
+
+impl Unit<'_> {
+    fn decode(&self) -> Result<Array> {
+        let (col, row) = (self.col, self.row);
+        match self.what {
+            What::Tile(level) => level.decode_tile(col, row),
+            What::Plane(level, sample) => level.decode_tile_plane(col, row, sample),
+            What::Planes(level, c0, c1) => level.decode_tile_planes(col, row, (c0, c1)),
+            What::Stack(planes) => {
+                let first = planes[0].level;
+                let (_, _, tw, th) = first.unit_size(col, row)?;
+                stack_tile(tw, th, first.info.sample_type, planes.len() as u32, |k, out| {
+                    let plane = planes[k as usize];
+                    match plane.sample {
+                        Some(sample) => plane.level.decode_tile_plane_into(col, row, sample, out),
+                        None => plane.level.decode_tile_into(col, row, out),
+                    }
+                })
+            }
+        }
+    }
+}
+
+/// One channel of a stacked read, which is a single-sample level or one
+/// sample of a planar-separate level.
+#[derive(Clone, Copy)]
+pub struct TilePlane<'a> {
+    level: &'a InnerLevel,
+    sample: Option<u32>,
+}
+
+impl<'a> TilePlane<'a> {
+    /// Sample `sample` of `level`, or its only sample when `None`.
+    pub fn new(level: &'a InnerLevel, sample: Option<u32>) -> Self {
+        TilePlane { level, sample }
+    }
+
+    /// Whether the plane is one channel wide.
+    fn single(&self) -> bool {
+        match self.sample {
+            Some(sample) => self.level.planar_separate() && sample < self.level.samples_per_pixel as u32,
+            None => self.level.samples_per_pixel == 1,
+        }
+    }
+}
+
+/// The jobs that read `rect` of `planes`, one channel each, into an
+/// interleaved canvas whose pixels hold every plane's sample side by side.
+///
+/// Each job is one tile of every plane, so the planes decode together on
+/// the job's share of the budget and interleave as they paste, and no pass
+/// over the whole region converts the layout afterwards. `None` when the
+/// planes do not share one grid and sample type, or one is not one channel.
+///
+/// # Errors
+///
+/// [`Error::OutOfBounds`] when `rect` leaves the levels.
+pub fn stack_jobs<'a>(planes: &'a [TilePlane<'a>], rect: LevelRect) -> Result<Option<Vec<Job<Unit<'a>>>>> {
+    let Some(first) = planes.first() else {
+        return Ok(Some(Vec::new()));
+    };
+    let base = first.level;
+    let shared = planes.iter().all(|p| {
+        let level = p.level;
+        p.single()
+            && level.tiled() == base.tiled()
+            && level.cell() == base.cell()
+            && (level.info.width, level.info.height) == (base.info.width, base.info.height)
+            && level.info.sample_type == base.info.sample_type
+    });
+    if !shared {
+        return Ok(None);
+    }
+    base.info.check_region((rect.y0, rect.y1), (rect.x0, rect.x1))?;
+    Ok(Some(grid_jobs(base.cell(), rect, 0, &[What::Stack(planes)])))
+}
+
+/// One job per grid cell of pitch `(tw, th)` under `rect` and per entry of
+/// `whats`, where entry `k` fills the canvas rows from
+/// `top + k * rect.height()`.
+fn grid_jobs<'a>((tw, th): (u32, u32), rect: LevelRect, top: u32, whats: &[What<'a>]) -> Vec<Job<Unit<'a>>> {
+    let mut jobs = Vec::new();
+    for cell in schedule::grid_jobs(rect, (tw, th)) {
+        let (col, row) = cell.unit;
+        for (k, &what) in (0u32..).zip(whats) {
+            jobs.push(cell.map(|_| Unit { col, row, what }).lowered(top + k * rect.height()));
+        }
+    }
+    jobs
+}
+
+/// `n` single-channel planes of one `tw x th` tile as one planar tile. The
+/// planes decode concurrently on the calling thread's budget, each straight
+/// into its slot, and `fill(k, slot)` decodes plane `k`.
+fn stack_tile(tw: u32, th: u32, st: SampleType, n: u32, fill: impl Fn(u32, &mut [u8]) -> Result<()> + Sync) -> Result<Array> {
+    let mut out = vec![0u8; tw as usize * th as usize * n as usize * st.bytes()];
+    fill_planes(&mut out, tw, th, st.bytes(), n, fill)?;
+    Array::from_raw(out, [1, 1, th, tw, n], ChannelStorage::Planar, st)
+}
+
+/// Fill `out` with `n` planes of `tw x th` samples, `bytes` wide, one plane
+/// after another, as [`stack_tile`] does.
+fn fill_planes(
+    out: &mut [u8],
+    tw: u32,
+    th: u32,
+    bytes: usize,
+    n: u32,
+    fill: impl Fn(u32, &mut [u8]) -> Result<()> + Sync,
+) -> Result<()> {
+    // A canvas row per plane, so that each job's destination is one whole slot.
+    let width = tw.checked_mul(th).ok_or_else(|| Error::InvalidOperation {
+        operation: "read",
+        reason: format!("a {tw} x {th} tile overflows u32"),
+    })?;
+    let jobs: Vec<Job<u32>> = (0..n)
+        .map(|k| Job { unit: k, src: LevelRect::new(0, 0, width, 1), dst: LevelRect::new(0, k, width, k + 1) })
+        .collect();
+    schedule::run_into(Canvas::new(out, width, n, bytes)?, &jobs, |job, dst| fill(job.unit, &mut *dst.as_mut_slices()[0]))
+}
+
+/// Decode `jobs` and paste each into `canvas`, whose pixels are `bpp` bytes.
+///
+/// The jobs may come from several levels, such as one per channel, as long as
+/// their pixels are `bpp` bytes once pasted. A unit of several planes pastes
+/// interleaved. Their cells never overlap, so they decode concurrently and
+/// paste as they finish.
+pub fn stitch(canvas: Canvas, jobs: &[Job<Unit<'_>>], bpp: usize) -> Result<()> {
+    schedule::run_into(canvas, jobs, |job, dst| {
+        let Unit { col, row, what } = job.unit;
+        match what {
+            What::Tile(level) if level.jpeg_into(bpp) => return level.fill_jpeg_tile(col, row, job.src, dst),
+            What::Tile(level) if level.decodes_in_place() && !level.planar_separate() && level.raw_tile_len(1, 1) == bpp => {
+                let (_, _, tw, th) = level.unit_size(col, row)?;
+                if let Some(pasted) = paste_scratch(tw, th, bpp, job.src, dst, |out| level.decode_tile_into(col, row, out)) {
+                    return pasted;
+                }
+            }
+            What::Planes(level, c0, c1) if level.info.sample_type.bytes() * (c1 - c0) as usize == bpp => {
+                let (_, _, tw, th) = level.unit_size(col, row)?;
+                let (n, bytes) = (c1 - c0, level.info.sample_type.bytes());
+                let len = tw as usize * th as usize * bpp;
+                if len <= SCRATCH_MAX {
+                    return UNIT_SCRATCH.with(|cell| {
+                        let mut buf = cell.borrow_mut();
+                        if buf.len() < len {
+                            buf.resize(len, 0);
+                        }
+                        let planes = &mut buf[..len];
+                        fill_planes(planes, tw, th, bytes, n, |k, out| level.decode_tile_plane_into(col, row, c0 + k, out))?;
+                        let src = LevelRect::new(job.src.x0, job.src.y0, job.src.x1.min(tw), job.src.y1.min(th));
+                        interleave_planes(planes, (tw as usize, th as usize, n as usize), bytes, src, dst);
+                        Ok(())
+                    });
+                }
+            }
+            What::Plane(level, sample) if level.decodes_in_place() && level.info.sample_type.bytes() == bpp => {
+                let (_, tw, th) = level.plane_unit(col, row, sample)?;
+                if let Some(pasted) =
+                    paste_scratch(tw, th, bpp, job.src, dst, |out| level.decode_tile_plane_into(col, row, sample, out))
+                {
+                    return pasted;
+                }
+            }
+            What::Stack(planes)
+                if !planes.is_empty()
+                    && planes[0].level.info.sample_type.bytes() * planes.len() == bpp =>
+            {
+                let first = planes[0].level;
+                let (_, _, tw, th) = first.unit_size(col, row)?;
+                let (n, bytes) = (planes.len() as u32, first.info.sample_type.bytes());
+                let len = tw as usize * th as usize * bpp;
+                if len <= SCRATCH_MAX {
+                    return UNIT_SCRATCH.with(|cell| {
+                        let mut buf = cell.borrow_mut();
+                        if buf.len() < len {
+                            buf.resize(len, 0);
+                        }
+                        let stack = &mut buf[..len];
+                        fill_planes(stack, tw, th, bytes, n, |k, out| {
+                            let plane = planes[k as usize];
+                            match plane.sample {
+                                Some(sample) => plane.level.decode_tile_plane_into(col, row, sample, out),
+                                None => plane.level.decode_tile_into(col, row, out),
+                            }
+                        })?;
+                        let src = LevelRect::new(job.src.x0, job.src.y0, job.src.x1.min(tw), job.src.y1.min(th));
+                        interleave_planes(stack, (tw as usize, th as usize, n as usize), bytes, src, dst);
+                        Ok(())
+                    });
+                }
+            }
+            _ => {}
+        }
+        paste(&job.unit.decode()?, job.src, bpp, dst);
+        Ok(())
+    })
+}
+
+/// Decode a `tw x th` unit of `bpp`-byte pixels with `fill` into the thread's
+/// scratch buffer and copy `src` of it into `dst`, or `None` when the unit is
+/// too large for the scratch buffer.
+fn paste_scratch(
+    tw: u32,
+    th: u32,
+    bpp: usize,
+    src: LevelRect,
+    dst: &mut DstRows,
+    fill: impl FnOnce(&mut [u8]) -> Result<()>,
+) -> Option<Result<()>> {
+    let len = tw as usize * th as usize * bpp;
+    if len > SCRATCH_MAX {
+        return None;
+    }
+    Some(UNIT_SCRATCH.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if buf.len() < len {
+            buf.resize(len, 0);
+        }
+        let unit = &mut buf[..len];
+        fill(unit)?;
+        let src = LevelRect::new(src.x0, src.y0, src.x1.min(tw), src.y1.min(th));
+        copy_rect(unit, tw as usize * bpp, src, bpp, dst);
+        Ok(())
+    }))
+}
+
+/// Copy `src` of a decoded tile into `dst`. A tile that decodes smaller than
+/// its cell, such as the last strip, fills only the pixels it has.
+fn paste(tile: &Array, src: LevelRect, bpp: usize, dst: &mut DstRows) {
+    let src = LevelRect::new(src.x0, src.y0, src.x1.min(tile.width()), src.y1.min(tile.height()));
+    if tile.layout() == ChannelStorage::Planar && tile.channels() > 1 {
+        interleave(tile, src, dst);
+    } else {
+        copy_rect(tile.as_slice(), tile.width() as usize * bpp, src, bpp, dst);
+    }
+}
+
+/// Copy `src` of the planar `tile` into `dst`, with each pixel's samples side
+/// by side.
+fn interleave(tile: &Array, src: LevelRect, dst: &mut DstRows) {
+    let size = (tile.width() as usize, tile.height() as usize, tile.channels() as usize);
+    interleave_planes(tile.as_slice(), size, tile.sample_type().bytes(), src, dst);
+}
+
+/// Copy `src` of a planar tile of `n` planes of `tw x th` samples, `bytes`
+/// wide, one plane after another in `planes`, into `dst` with each pixel's
+/// samples side by side.
+fn interleave_planes(planes: &[u8], size: (usize, usize, usize), bytes: usize, src: LevelRect, dst: &mut DstRows) {
+    match bytes {
+        1 => interleave_as::<1>(planes, size, src, dst),
+        2 => interleave_as::<2>(planes, size, src, dst),
+        4 => interleave_as::<4>(planes, size, src, dst),
+        8 => interleave_as::<8>(planes, size, src, dst),
+        other => unreachable!("sample width {other} bytes"),
+    }
+}
+
+/// [`interleave_planes`] for samples of `B` bytes, moved as whole samples.
+fn interleave_as<const B: usize>(planes: &[u8], (tw, th, n): (usize, usize, usize), src: LevelRect, dst: &mut DstRows) {
+    let (samples, _) = planes.as_chunks::<B>();
+    let (x0, w) = (src.x0 as usize, src.width() as usize);
+    for (i, row) in dst.rows_mut().take(src.height() as usize).enumerate() {
+        let (pixels, _) = row.as_chunks_mut::<B>();
+        let y = src.y0 as usize + i;
+        let plane_row = |k: usize| &samples[(k * th + y) * tw + x0..][..w];
+        match n {
+            2 => merge_row::<B, 2>(pixels, std::array::from_fn(plane_row)),
+            3 => merge_row::<B, 3>(pixels, std::array::from_fn(plane_row)),
+            4 => merge_row::<B, 4>(pixels, std::array::from_fn(plane_row)),
+            8 => merge_row::<B, 8>(pixels, std::array::from_fn(plane_row)),
+            _ => {
+                for k in 0..n {
+                    for (d, s) in pixels.iter_mut().skip(k).step_by(n).zip(plane_row(k)) {
+                        *d = *s;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Fill `pixels`, `N` samples of `B` bytes each, from `N` rows of one sample
+/// per pixel, a whole pixel at a time.
+#[inline(always)]
+fn merge_row<const B: usize, const N: usize>(pixels: &mut [[u8; B]], rows: [&[[u8; B]]; N]) {
+    let (pixels, _) = pixels.as_chunks_mut::<N>();
+    let w = pixels.len().min(rows[0].len());
+    let rows = rows.map(|r| &r[..w]);
+    for (i, px) in pixels[..w].iter_mut().enumerate() {
+        *px = std::array::from_fn(|k| rows[k][i]);
+    }
+}
+
+fn require(ifd: &Ifd, tag: u16) -> Result<&Entry> {
+    ifd.get(tag)
+        .ok_or_else(|| Error::MissingField(format!("tiff tag {tag}")))
+}
+
+fn optional_scalar(reader: &TiffReader, ifd: &Ifd, tag: u16, default: u32) -> Result<u32> {
+    match ifd.get(tag) {
+        Some(e) => reader.entry_scalar_u32(e),
+        None => Ok(default),
+    }
+}
+
+/// The value every sample shares in a per-sample tag such as `BitsPerSample`
+/// or `SampleFormat`, or `default` for a page without the tag. The tag is read
+/// once, which for three samples in a classic TIFF is one read of the file.
+fn uniform(reader: &TiffReader, ifd: &Ifd, tag: u16, default: u32) -> Result<u32> {
+    let Some(e) = ifd.get(tag) else { return Ok(default) };
+    let vals = reader.entry_u32(e)?;
+    let first = *vals.first().ok_or_else(|| Error::Parse(format!("tag {tag} has no value")))?;
+    if vals.iter().any(|&v| v != first) {
+        return Err(Error::UnsupportedFormat(format!(
+            "TIFF tag {tag}: heterogeneous per-sample values {vals:?} not supported"
+        )));
+    }
+    Ok(first)
+}

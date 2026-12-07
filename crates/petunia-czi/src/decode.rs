@@ -1,0 +1,573 @@
+// Whole slide digital image readers, writers, and tools with petunia
+//
+// Copyright (C) 2026 ymvk
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at http://mozilla.org/MPL/2.0/.
+
+//! CZI pixel types + per-subblock decode (compression dispatch).
+//!
+//! A subblock's stored bytes are decoded to a chunky [`Array`] of its stored
+//! `X x Y` tile. Channel-interleaved CZI `Bgr` is reordered to petunia's RGB.
+
+use std::cell::RefCell;
+
+use petunia_core::schedule::{DstRows, copy_rect};
+use petunia_core::{Array, ChannelStorage, Error, LevelRect, Result, SampleType};
+
+/// Largest decoded subblock retained in thread-local scratch across calls.
+const SCRATCH_MAX: usize = 8 << 20;
+
+thread_local! {
+    /// Thread-local scratch buffer for Zstd subblock decodes, kept separate
+    /// from `petunia_core::source`'s read scratch so both can nest safely.
+    static SUBBLOCK_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+fn with_subblock_scratch<R>(f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
+    SUBBLOCK_SCRATCH.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        buf.clear();
+        let out = f(&mut buf);
+        if buf.capacity() > SCRATCH_MAX {
+            *buf = Vec::new();
+        }
+        out
+    })
+}
+
+/// CZI `PixelType` (metadata + directory entry).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PixelType {
+    Gray8,
+    Gray16,
+    Gray32Float,
+    Bgr24,
+    Bgr48,
+    Bgr96Float,
+    Bgra32,
+    Gray32,
+    Gray64,
+}
+
+impl PixelType {
+    pub fn from_i32(v: i32) -> Result<Self> {
+        Ok(match v {
+            0 => Self::Gray8,
+            1 => Self::Gray16,
+            2 => Self::Gray32Float,
+            3 => Self::Bgr24,
+            4 => Self::Bgr48,
+            8 => Self::Bgr96Float,
+            9 => Self::Bgra32,
+            12 => Self::Gray32,
+            13 => Self::Gray64,
+            other => {
+                return Err(Error::UnsupportedFormat(format!("CZI PixelType {other}")));
+            }
+        })
+    }
+
+    /// petunia sample type + channel count.
+    pub fn layout(self) -> Result<(SampleType, u32)> {
+        Ok(match self {
+            Self::Gray8 => (SampleType::U8, 1),
+            Self::Gray16 => (SampleType::U16, 1),
+            Self::Gray32 => (SampleType::U32, 1),
+            Self::Gray32Float => (SampleType::F32, 1),
+            Self::Bgr24 => (SampleType::U8, 3),
+            Self::Bgr48 => (SampleType::U16, 3),
+            Self::Bgr96Float => (SampleType::F32, 3),
+            Self::Bgra32 => (SampleType::U8, 4),
+            other => {
+                return Err(Error::UnsupportedFormat(format!(
+                    "CZI PixelType {other:?} decode"
+                )));
+            }
+        })
+    }
+
+    /// True when the channels are stored B,G,R(,A) and need reordering to RGB.
+    fn is_bgr(self) -> bool {
+        matches!(
+            self,
+            Self::Bgr24 | Self::Bgr48 | Self::Bgr96Float | Self::Bgra32
+        )
+    }
+
+    fn bytes_per_sample(self) -> usize {
+        self.layout().map(|(st, _)| st.bytes()).unwrap_or(1)
+    }
+}
+
+/// CZI subblock compression (directory entry).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Compression {
+    Uncompressed,
+    Jpeg,
+    Lzw,
+    JpegXr,
+    Zstd0,
+    Zstd1,
+    Other(i32),
+}
+
+impl Compression {
+    pub fn from_i32(v: i32) -> Self {
+        match v {
+            0 => Self::Uncompressed,
+            1 => Self::Jpeg,
+            2 => Self::Lzw,
+            4 => Self::JpegXr,
+            5 => Self::Zstd0,
+            6 => Self::Zstd1,
+            other => Self::Other(other),
+        }
+    }
+}
+
+/// Decode one subblock's stored bytes into a chunky `w x h` [`Array`].
+pub fn decode_subblock(
+    data: &[u8],
+    compression: Compression,
+    pixel_type: PixelType,
+    w: u32,
+    h: u32,
+) -> Result<Array> {
+    let (st, ch) = pixel_type.layout()?;
+    let expected = w as usize * h as usize * ch as usize * st.bytes();
+    let raw = match compression {
+        Compression::Uncompressed => {
+            let stored = data.get(..expected).unwrap_or(data);
+            finish_uncompressed(stored.to_vec(), pixel_type, w, h)?
+        }
+        Compression::Zstd0 => finish_uncompressed(zstd_decode(data, expected)?, pixel_type, w, h)?,
+        Compression::Jpeg => decode_jpeg(data, pixel_type, w, h)?,
+        Compression::JpegXr => decode_jpeg_xr(data, pixel_type, w, h, LevelRect::new(0, 0, w, h))?,
+        Compression::Zstd1 => {
+            let (stream, hilo) = zstd1_header(data)?;
+            if hilo && st.bytes() == 2 {
+                // The packed bytes are read once, by the unpack, so they decode
+                // into the thread's scratch buffer and the unpacked ones are the
+                // subblock's only allocation. A packed buffer allocated and
+                // freed per subblock was faulted in again on every read on Linux.
+                let unpacked = with_subblock_scratch(|packed| {
+                    zstd_decode_into(stream, expected, packed).map(|()| hilo_unpack16(packed))
+                })?;
+                finish_uncompressed(unpacked, pixel_type, w, h)?
+            } else {
+                finish_uncompressed(zstd_decode(stream, expected)?, pixel_type, w, h)?
+            }
+        }
+        other => {
+            return Err(Error::UnsupportedFormat(format!(
+                "CZI compression {other:?}"
+            )));
+        }
+    };
+    Array::from_raw(raw, [1, 1, h, w, ch], ChannelStorage::Interleaved, st)
+}
+
+/// An uncompressed `w x h` subblock of `pixel_type` samples from its stored
+/// bytes, as [`decode_subblock`] makes it.
+pub fn uncompressed(stored: Vec<u8>, pixel_type: PixelType, w: u32, h: u32) -> Result<Array> {
+    let (st, ch) = pixel_type.layout()?;
+    Array::from_raw(finish_uncompressed(stored, pixel_type, w, h)?, [1, 1, h, w, ch], ChannelStorage::Interleaved, st)
+}
+
+/// A subblock decoded for pasting into a canvas.
+///
+/// A zstd subblock stays as the decoder wrote it, possibly hi/lo packed and in
+/// BGR order, and becomes pixels row by row as it is pasted, so a region read
+/// makes one pass over it rather than three. Other compressions arrive as
+/// finished pixels.
+pub enum ForPaste {
+    /// Finished RGB-ordered chunky pixels.
+    Pixels(Array),
+    /// Finished pixels of the part of the subblock from `(x0, y0)`, decoded
+    /// alone, as a JPEG XR subblock's part is.
+    Part { pixels: Array, x0: u32, y0: u32 },
+    /// The zstd output of a `width x height` subblock, hi/lo packed when
+    /// `hilo` is set, channels in stored order.
+    Raw { bytes: Vec<u8>, pixel_type: PixelType, width: u32, height: u32, hilo: bool },
+}
+
+impl ForPaste {
+    /// The subblock column the pixels reach to, its width but for a part.
+    pub fn width(&self) -> u32 {
+        match self {
+            ForPaste::Pixels(a) => a.width(),
+            ForPaste::Part { pixels, x0, .. } => x0 + pixels.width(),
+            ForPaste::Raw { width, .. } => *width,
+        }
+    }
+
+    /// The subblock row the pixels reach to, its height but for a part.
+    pub fn height(&self) -> u32 {
+        match self {
+            ForPaste::Pixels(a) => a.height(),
+            ForPaste::Part { pixels, y0, .. } => y0 + pixels.height(),
+            ForPaste::Raw { height, .. } => *height,
+        }
+    }
+
+    /// Paste subblock pixels `src` into the rows of `dst`, as
+    /// [`petunia_core::schedule::copy_rect`] does for finished pixels.
+    pub fn paste(&self, src: LevelRect, bpp: usize, dst: &mut DstRows) {
+        let (bytes, pixel_type, width, hilo) = match self {
+            ForPaste::Pixels(a) => return copy_rect(a.as_slice(), a.width() as usize * bpp, src, bpp, dst),
+            ForPaste::Part { pixels, x0, y0 } => {
+                let src = LevelRect::new(src.x0 - x0, src.y0 - y0, src.x1 - x0, src.y1 - y0);
+                return copy_rect(pixels.as_slice(), pixels.width() as usize * bpp, src, bpp, dst);
+            }
+            ForPaste::Raw { bytes, pixel_type, width, hilo, .. } => (bytes, *pixel_type, *width, *hilo),
+        };
+        paste_raw_bytes(bytes, pixel_type, width, hilo, src, bpp, dst);
+    }
+}
+
+/// Paste `src` from raw subblock `bytes` (optionally hi/lo packed and/or BGR)
+/// into `dst`, using SIMD hi/lo unpack and BGR->RGB swap per row.
+fn paste_raw_bytes(
+    bytes: &[u8],
+    pixel_type: PixelType,
+    width: u32,
+    hilo: bool,
+    src: LevelRect,
+    bpp: usize,
+    dst: &mut DstRows,
+) {
+    let bps = pixel_type.bytes_per_sample();
+    let ch = bpp / bps;
+    let bgr = pixel_type.is_bgr() && ch >= 3;
+    let stride = width as usize * bpp;
+    let half = bytes.len() / 2;
+    for (i, row) in dst.rows_mut().take(src.height() as usize).enumerate() {
+        let n = (src.width() as usize * bpp).min(row.len());
+        let at = (src.y0 as usize + i) * stride + src.x0 as usize * bpp;
+        let out = &mut row[..n];
+        if hilo {
+            let s0 = at / 2;
+            let pairs = n / 2;
+            petunia_kernels::planar::interleave_u8_2(
+                &bytes[s0..s0 + pairs],
+                &bytes[half + s0..half + s0 + pairs],
+                &mut out[..pairs * 2],
+            );
+        } else {
+            out.copy_from_slice(&bytes[at..at + n]);
+        }
+        if bgr {
+            bgr_to_rgb(out, ch, bps);
+        }
+    }
+}
+
+/// Decode one subblock and paste `src` directly into `dst`, reusing
+/// thread-local scratch for Zstd subblocks and avoiding full-subblock copies
+/// and BGR swaps on uncompressed subblocks.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paste_subblock_into(
+    data: &[u8],
+    compression: Compression,
+    pixel_type: PixelType,
+    w: u32,
+    h: u32,
+    src: LevelRect,
+    bpp: usize,
+    dst: &mut DstRows,
+) -> Result<()> {
+    let (st, ch) = pixel_type.layout()?;
+    let expected = w as usize * h as usize * ch as usize * st.bytes();
+    let clipped = LevelRect::new(src.x0.min(w), src.y0.min(h), src.x1.min(w), src.y1.min(h));
+    if clipped.is_empty() {
+        return Ok(());
+    }
+    match compression {
+        Compression::Uncompressed => {
+            if data.len() < expected {
+                return Err(Error::InvalidFormat(format!(
+                    "CZI subblock has {} bytes, expected {expected} ({w}x{h}x{ch}@{})",
+                    data.len(),
+                    st.bytes()
+                )));
+            }
+            paste_raw_bytes(&data[..expected], pixel_type, w, false, clipped, bpp, dst);
+            Ok(())
+        }
+        Compression::Zstd0 | Compression::Zstd1 => {
+            let (stream, hilo) = match compression {
+                Compression::Zstd0 => (data, false),
+                Compression::Zstd1 => {
+                    let (stream, hilo) = zstd1_header(data)?;
+                    (stream, hilo && st.bytes() == 2)
+                }
+                _ => unreachable!(),
+            };
+            with_subblock_scratch(|buf| {
+                zstd_decode_into(stream, expected, buf)?;
+                if buf.len() < expected {
+                    return Err(Error::InvalidFormat(format!(
+                        "CZI subblock has {} bytes, expected {expected} ({w}x{h}x{ch}@{})",
+                        buf.len(),
+                        st.bytes()
+                    )));
+                }
+                paste_raw_bytes(&buf[..expected], pixel_type, w, hilo, clipped, bpp, dst);
+                Ok(())
+            })
+        }
+        _ => {
+            let img = decode_subblock_for_paste(data, compression, pixel_type, w, h, clipped)?;
+            let clamped = LevelRect::new(
+                src.x0,
+                src.y0,
+                src.x1.min(img.width()),
+                src.y1.min(img.height()),
+            );
+            img.paste(clamped, bpp, dst);
+            Ok(())
+        }
+    }
+}
+
+/// Decode one subblock for pasting `part` of it, leaving zstd output raw (see
+/// [`ForPaste`]). A JPEG XR subblock decodes only the tiles under `part`; any
+/// other decodes whole.
+pub fn decode_subblock_for_paste(
+    data: &[u8],
+    compression: Compression,
+    pixel_type: PixelType,
+    w: u32,
+    h: u32,
+    part: LevelRect,
+) -> Result<ForPaste> {
+    let (st, ch) = pixel_type.layout()?;
+    let expected = w as usize * h as usize * ch as usize * st.bytes();
+    let part = LevelRect::new(part.x0.min(w), part.y0.min(h), part.x1.min(w), part.y1.min(h));
+    let (stream, hilo) = match compression {
+        Compression::JpegXr if part != LevelRect::new(0, 0, w, h) && !part.is_empty() => {
+            let pixels = decode_jpeg_xr(data, pixel_type, w, h, part)?;
+            let shape = [1, 1, part.height(), part.width(), ch];
+            let pixels = Array::from_raw(pixels, shape, ChannelStorage::Interleaved, st)?;
+            return Ok(ForPaste::Part { pixels, x0: part.x0, y0: part.y0 });
+        }
+        Compression::Zstd0 => (data, false),
+        Compression::Zstd1 => {
+            let (stream, hilo) = zstd1_header(data)?;
+            (stream, hilo && st.bytes() == 2)
+        }
+        _ => return decode_subblock(data, compression, pixel_type, w, h).map(ForPaste::Pixels),
+    };
+    let bytes = zstd_decode(stream, expected)?;
+    if bytes.len() < expected {
+        return Err(Error::InvalidFormat(format!(
+            "CZI subblock has {} bytes, expected {expected} ({w}x{h}x{ch}@{})",
+            bytes.len(),
+            st.bytes()
+        )));
+    }
+    Ok(ForPaste::Raw { bytes, pixel_type, width: w, height: h, hilo })
+}
+
+/// Decode a JPEG subblock into an RGB-ordered chunky buffer.
+///
+/// The stored bytes are a complete JPEG stream holding RGB or gray samples, so
+/// they decode straight to the output order and skip the BGR swap that
+/// [`finish_uncompressed`] applies to raw subblocks. JPEG samples are 8-bit, so
+/// only `Gray8` and `Bgr24` subblocks can hold one.
+fn decode_jpeg(data: &[u8], pixel_type: PixelType, w: u32, h: u32) -> Result<Vec<u8>> {
+    let channels = match pixel_type {
+        PixelType::Gray8 => petunia_codec::jpeg::Channels::Luma,
+        PixelType::Bgr24 => petunia_codec::jpeg::Channels::Rgb,
+        other => {
+            return Err(Error::UnsupportedFormat(format!(
+                "CZI JPEG subblock with pixel type {other:?}"
+            )));
+        }
+    };
+    let max_dim = w.max(h) as usize;
+    let img = petunia_codec::jpeg::Jpeg::new(data, channels, max_dim).decode()?;
+    if img.width() != w || img.height() != h {
+        return Err(Error::InvalidFormat(format!(
+            "CZI JPEG subblock decodes to {}x{}, but the directory says {w}x{h}",
+            img.width(),
+            img.height()
+        )));
+    }
+    Ok(img.into_vec())
+}
+
+/// Decode a JPEG XR subblock into an RGB-ordered chunky buffer.
+///
+/// The codestream's components come out red, green, blue whatever the CZI
+/// pixel type or the JPEG XR container's pixel format says. Zeiss labels its
+/// 8-bit mosaics `Bgr24` and `24bppBGR` and its 16-bit previews `Bgr48` and
+/// `48bppRGB`, and both decode to RGB, so the BGR swap [`finish_uncompressed`]
+/// applies to stored bytes is not applied here. The vendor's own library and
+/// the uncompressed copy of the same slide agree.
+///
+/// Only `part` of the `w x h` subblock is decoded, and only the codestream's
+/// tiles under it are, unless it is the whole subblock.
+fn decode_jpeg_xr(data: &[u8], pixel_type: PixelType, w: u32, h: u32, part: LevelRect) -> Result<Vec<u8>> {
+    let (st, ch) = pixel_type.layout()?;
+    let map = |e: petunia_jpeg_xr::DecodeError| Error::InvalidFormat(format!("CZI JPEG-XR: {e}"));
+    let whole = part == LevelRect::new(0, 0, w, h);
+    if !whole {
+        // The directory's size, which places the part, must be the image's.
+        let (ci, _) = petunia_jpeg_xr::decode_headers(data).map_err(map)?;
+        if (ci.image.width, ci.image.height) != (w, h) {
+            return Err(Error::InvalidFormat(format!(
+                "CZI JPEG-XR subblock is {}x{}, directory says {w}x{h}",
+                ci.image.width, ci.image.height
+            )));
+        }
+    }
+    let rect = petunia_jpeg_xr::Rect { x: part.x0, y: part.y0, width: part.width(), height: part.height() };
+
+    // Reconstruction is component-parallel; `inner_parallelism()` is every core
+    // for a stand-alone subblock read and 1 inside a `par_tiles` worker, so the
+    // two levels compose instead of oversubscribing.
+    let threads = petunia_core::concurrency::inner_parallelism();
+    let (got_w, got_h, got_ch, buf) = petunia_jpeg_xr::reconstruct::with_threads(threads, || {
+        use petunia_jpeg_xr::{decode_region_u16, decode_region_u8, decode_tile_u16, decode_tile_u8};
+        match (st.bytes(), whole) {
+            (2, true) => decode_tile_u16(data).map(|t| (t.width, t.height, t.components, t.data)),
+            (2, false) => decode_region_u16(data, rect).map(|t| (t.width, t.height, t.components, t.data)),
+            (_, true) => decode_tile_u8(data).map(|t| (t.width, t.height, t.components, t.data)),
+            (_, false) => decode_region_u8(data, rect).map(|t| (t.width, t.height, t.components, t.data)),
+        }
+    })
+    .map_err(map)?;
+
+    if got_w != part.width() || got_h != part.height() || u32::from(got_ch) != ch {
+        return Err(Error::InvalidFormat(format!(
+            "CZI JPEG-XR subblock decoded {got_w}x{got_h}x{got_ch}, directory says {w}x{h}x{ch}"
+        )));
+    }
+    Ok(buf)
+}
+
+/// Uncompressed chunky bytes, in place, to an RGB-ordered buffer of exactly
+/// the subblock's size.
+fn finish_uncompressed(
+    mut buf: Vec<u8>,
+    pixel_type: PixelType,
+    w: u32,
+    h: u32,
+) -> Result<Vec<u8>> {
+    let (_, ch) = pixel_type.layout()?;
+    let bps = pixel_type.bytes_per_sample();
+    let expected = w as usize * h as usize * ch as usize * bps;
+    if buf.len() < expected {
+        return Err(Error::InvalidFormat(format!(
+            "CZI subblock has {} bytes, expected {expected} ({w}x{h}x{ch}@{bps})",
+            buf.len()
+        )));
+    }
+    buf.truncate(expected);
+    // CZI stores channel-interleaved B,G,R(,A); reorder to R,G,B(,A) by swapping
+    // channel 0 (B) with channel 2 (R), each `bps` bytes wide. G / A stay put.
+    if pixel_type.is_bgr() && ch >= 3 {
+        bgr_to_rgb(&mut buf, ch as usize, bps);
+    }
+    Ok(buf)
+}
+
+/// Swap channels 0 and 2 of every pixel, each `bps` bytes wide, through the
+/// platform kernel where there is one.
+fn bgr_to_rgb(buf: &mut [u8], ch: usize, bps: usize) {
+    petunia_kernels::swap::swap_rb(buf, ch, bps);
+}
+
+/// Parse the CZI Zstd1 (`ZSTD1`) chunk header, which is a size byte followed by
+/// `[chunk-id][value]` pairs, then the raw zstd stream.
+///
+/// Chunk id 1 is the hi/lo byte-packing flag. Returns `(zstd_stream,
+/// hilo_packed)`.
+fn zstd1_header(data: &[u8]) -> Result<(&[u8], bool)> {
+    if data.is_empty() {
+        return Err(Error::InvalidFormat("CZI Zstd1: empty payload".into()));
+    }
+    let hsz = data[0] as usize;
+    if hsz == 0 || hsz > data.len() {
+        return Err(Error::InvalidFormat(format!(
+            "CZI Zstd1: bad header size {hsz}"
+        )));
+    }
+    let mut hilo = false;
+    let mut pos = 1;
+    while pos + 1 < hsz {
+        let chunk_id = data[pos];
+        let value = data[pos + 1];
+        if chunk_id == 1 {
+            hilo = value & 1 != 0;
+        }
+        pos += 2;
+    }
+    Ok((&data[hsz..], hilo))
+}
+
+/// Undo CZI hi/lo byte-packing for 16-bit samples. The encoder wrote all low
+/// bytes then all high bytes, so this re-interleaves to little-endian `u16`
+/// through the platform SIMD interleave kernel.
+fn hilo_unpack16(packed: &[u8]) -> Vec<u8> {
+    let n = packed.len() / 2;
+    let lo = &packed[..n];
+    let hi = &packed[n..2 * n];
+    let mut out = vec![0u8; n * 2];
+    petunia_kernels::planar::interleave_u8_2(lo, hi, &mut out);
+    out
+}
+
+/// Decode the zstd frame at the start of `data` into a buffer of `size` bytes,
+/// the subblock's expected size.
+///
+/// A frame that declares its size decodes straight into that buffer. A frame
+/// that holds more than `size` bytes is decoded whole, up to twice `size` plus
+/// 1 MiB, and the caller keeps the first `size`.
+fn zstd_decode(data: &[u8], size: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    zstd_decode_into(data, size, &mut out)?;
+    Ok(out)
+}
+
+/// [`zstd_decode`] into the end of `out`.
+fn zstd_decode_into(data: &[u8], size: usize, out: &mut Vec<u8>) -> Result<()> {
+    let limit = size.saturating_mul(2).saturating_add(1 << 20);
+    out.reserve(size);
+    petunia_zstd::decode_frame_to_vec(data, out, limit)
+        .map_err(|e| Error::InvalidFormat(format!("CZI {e}")))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bgr_fast_paths_match_the_general_swap() {
+        for (ch, bps) in [(3usize, 1usize), (4, 1), (3, 2), (4, 2), (3, 4)] {
+            // Fewer pixels than one block, and several blocks plus a tail.
+            for pixels in [7, 101] {
+                let data: Vec<u8> = (0..ch * bps * pixels).map(|i| (i * 37 + 11) as u8).collect();
+                let mut fast = data.clone();
+                bgr_to_rgb(&mut fast, ch, bps);
+                let mut slow = data.clone();
+                for pixel in slow.chunks_exact_mut(ch * bps) {
+                    for k in 0..bps {
+                        pixel.swap(k, 2 * bps + k);
+                    }
+                }
+                assert_eq!(fast, slow, "ch={ch} bps={bps} pixels={pixels}");
+            }
+        }
+    }
+
+    #[test]
+    fn hilo_unpack_interleaves_low_then_high() {
+        assert_eq!(hilo_unpack16(&[1, 2, 3, 10, 20, 30]), vec![1, 10, 2, 20, 3, 30]);
+        assert_eq!(hilo_unpack16(&[1, 2, 10, 20, 99]), vec![1, 10, 2, 20]);
+    }
+}

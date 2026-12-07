@@ -1,0 +1,890 @@
+// Whole slide digital image readers, writers, and tools with petunia
+//
+// Copyright (C) 2026 ymvk
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at http://mozilla.org/MPL/2.0/.
+
+//! The ZVI scan, its series and its levels.
+//!
+//! # The plane table
+//!
+//! A ZVI is a flat list of `Image/Item(n)` planes with no ordering guarantee
+//! worth relying on. Each plane's `Tags` stream carries its own coordinates in
+//! [`tags::INDEX_Z`], [`tags::INDEX_C`] and [`tags::INDEX_TILE`], so the axes
+//! are built from the tags rather than from the item numbering.
+//!
+//! # Mosaics
+//!
+//! A mosaic ZVI stores one full-size plane per tile and channel, and places
+//! them by stage position, taking [`tags::STAGE_X`] and [`tags::STAGE_Y`] in
+//! microns and dividing by the pixel size. That model reproduces the
+//! file's own declared [`tags::WIDTH`] and height to the pixel.
+//!
+//! Adjacent tiles overlap by around a hundred pixels. This reader paints whole
+//! tiles in ascending tile index and lets later tiles win the shared pixels. It
+//! does not derive a per-tile slot and crop to it. A slot that rounds wider
+//! than its source tile leaves the tail unpainted, giving a white lattice that
+//! is easy to ship unnoticed. Painting the full tile makes that
+//! unrepresentable, since a pixel inside any tile's rectangle is always
+//! written, and the only way to leave a gap is for the tiles themselves not to
+//! cover the plane.
+//!
+//! They nearly always do. The exception is a one-pixel ragged edge. The level's
+//! origin is the minimum stage position over every tile, and the stage jitters
+//! by a fraction of a pixel, so a row's leftmost tile may begin one pixel in.
+//! Those
+//! pixels were never imaged, and this reader leaves them zero rather than
+//! extending a neighbouring tile over them, because ZVI declares no fill colour
+//! and shifting tiles off their measured positions would trade a true edge for
+//! a false interior. The invariant that any such hole is one pixel wide and
+//! touches an edge is tested, so an interior hole fails loudly.
+//!
+//! Tile brightness is not equalised either. Adjacent fields can differ by
+//! several percent where no shading correction was applied, and that banding is
+//! in the file; blending it away would be inventing pixels.
+//!
+//! # Axes
+//!
+//! Z and C come from the index tags, and T is declared absent. Three more
+//! per-plane index tags exist and are zero in every file seen; one is plausibly
+//! time, but guessing which would put an axis in the public API on no evidence.
+//! Instead the plane table is keyed by `(z, c, tile)` and a duplicate key is a
+//! hard error, so a file that does carry a fourth axis fails loudly rather than
+//! dropping planes into the same slot.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use petunia_core::concurrency::{inner_parallelism, pin};
+
+use petunia_core::{Array, Axes, AxisExtent, ChannelDesc, ChannelStorage, DimensionOrder, Error, ImageDesc, ImageRole, LevelBackend, LevelInfo, Photometric, Metadata, Result, SampleType, Source, metadata};
+
+use petunia_core::ImageParts;
+use crate::cfb::{Cfb, Plan};
+use crate::plane::{PixelFormat, PlaneHeader};
+use crate::tags::{self, UNIT_MICRON};
+use crate::{thumbnail, variant::TagTable};
+
+
+/// One placed plane, holding where its pixels live and where they go.
+struct Placement {
+    plan: Plan,
+    header: PlaneHeader,
+    z: u32,
+    c: u32,
+    /// Top-left in level pixels.
+    px: u32,
+    py: u32,
+}
+
+/// An opened ZVI file.
+pub struct Scan {
+    series: Vec<Series>,
+    properties: Metadata,
+}
+
+impl Scan {
+    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let source: Arc<dyn Source> = petunia_core::source::open_file(path.as_ref())?;
+        Self::from_source(source)
+    }
+
+    /// Parse a ZVI over an already-open [`Source`].
+    ///
+    /// ZVI is a single self-contained file with no sidecars and no tile
+    /// directory, so unlike MIRAX or VMS this reader works unchanged over a
+    /// remote or in-memory source.
+    pub fn from_source(source: Arc<dyn Source>) -> Result<Self> {
+        let cfb = Arc::new(Cfb::open(source)?);
+        build(cfb)
+    }
+}
+
+/// The place one plane sits in the level, in level pixels.
+///
+/// See [`Scan::tile_layout`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TileRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub z: u32,
+    pub c: u32,
+}
+
+impl Scan {
+    /// The placement of every stored plane in the main image.
+    ///
+    /// A mosaic ZVI is a set of overlapping camera fields positioned by stage
+    /// coordinate, and that geometry is not recoverable from the stitched
+    /// pixels afterwards. Exposing it lets a caller reason about the
+    /// acquisition, meaning which fields exist, where they overlap and which
+    /// part of a region came from one exposure. It also lets the test suite
+    /// check coverage *exactly* rather than by looking for holes in the output.
+    ///
+    /// The order is the paint order, ascending by tile index, so later entries
+    /// win the pixels they share with earlier ones. A non-mosaic file returns
+    /// one rect per (z, c) at the origin.
+    pub fn tile_layout(&self) -> Vec<TileRect> {
+        let Some(Series { levels, .. }) = self.series.first() else {
+            return Vec::new();
+        };
+        match levels.first().map(|l| l.as_ref()) {
+            Some(ZviLevel::Planes { placements, .. }) => placements
+                .iter()
+                .map(|p| TileRect {
+                    x: p.px,
+                    y: p.py,
+                    width: p.header.width,
+                    height: p.header.height,
+                    z: p.z,
+                    c: p.c,
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+impl Scan {
+    /// This parse, as the user-facing [`petunia_core::Scan`].
+    ///
+    /// This borrows rather than consumes. Every level is an `Arc`, so the call
+    /// is a handful of refcount bumps and the reader's own accessors stay
+    /// usable.
+    pub fn to_scan(&self) -> petunia_core::Scan {
+        let images = self
+            .series
+            .iter()
+            .map(|p| ImageParts {
+                desc: p.desc.clone(),
+                levels: p
+                    .levels
+                    .iter()
+                    .map(|l| Arc::clone(l) as Arc<dyn petunia_core::LevelBackend>)
+                    .collect(),
+                channels: p.channels.clone(),
+                icc_profile: None,
+                default_plane: p.desc.middle_plane(),
+            })
+            .collect();
+        petunia_core::Scan::from_parts(images, self.properties.clone(), 0)
+    }
+}
+
+/// One addressable image, either the plane stack or the saved thumbnail.
+pub struct Series {
+    desc: ImageDesc,
+    levels: Vec<std::sync::Arc<ZviLevel>>,
+    channels: Vec<ChannelDesc>,
+}
+
+/// ZVI stores exactly one resolution, so a "level" is either the placed plane
+/// stack or the already-decoded thumbnail bitmap.
+enum ZviLevel {
+    Planes {
+        cfb: Arc<Cfb>,
+        info: LevelInfo,
+        placements: Vec<Placement>,
+    },
+    /// A decoded image held in memory, which is the thumbnail at tens of KB.
+    Static { info: LevelInfo, image: Array },
+}
+
+impl ZviLevel {
+    fn bounds(&self, y: (u32, u32), x: (u32, u32)) -> Result<()> {
+        let info = self.level_info();
+        info.check_region((y.0, y.1), (x.0, x.1))
+    }
+
+    /// Paint every placement of `(z, c)` that intersects the region into
+    /// `dst`, which is one `Y*X` planar slab.
+    fn paint(
+        &self,
+        z: u32,
+        c: u32,
+        y: (u32, u32),
+        x: (u32, u32),
+        dst: &mut [u8],
+    ) -> Result<()> {
+        let (cfb, placements) = match self {
+            ZviLevel::Planes { cfb, placements, .. } => (cfb, placements),
+            ZviLevel::Static { .. } => unreachable!("static levels do not paint"),
+        };
+        petunia_core::source::with_scratch(|span| self.paint_with(cfb, placements, z, c, y, x, dst, span))
+    }
+
+    /// [`ZviLevel::paint`] with `span`, a band buffer the thread keeps, so
+    /// region after region allocates it only when it grows.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_with(
+        &self,
+        cfb: &Cfb,
+        placements: &[Placement],
+        z: u32,
+        c: u32,
+        y: (u32, u32),
+        x: (u32, u32),
+        dst: &mut [u8],
+        span: &mut Vec<u8>,
+    ) -> Result<()> {
+        let out_w = (x.1 - x.0) as usize;
+        // Placements are stored in ascending tile index, so a later tile
+        // overwrites the overlap it shares with an earlier one.
+        for p in placements.iter().filter(|p| p.z == z && p.c == c) {
+            let bpp = p.header.bytes_per_pixel() as usize;
+            let tx1 = p.px.saturating_add(p.header.width);
+            let ty1 = p.py.saturating_add(p.header.height);
+            let ix0 = x.0.max(p.px);
+            let iy0 = y.0.max(p.py);
+            let ix1 = x.1.min(tx1);
+            let iy1 = y.1.min(ty1);
+            if ix1 <= ix0 || iy1 <= iy0 {
+                continue;
+            }
+            let src_row_bytes = p.header.row_bytes();
+            let copy_w = (ix1 - ix0) as usize;
+            let copy_h = (iy1 - iy0) as usize;
+            let src_x = (ix0 - p.px) as usize;
+            let src_y = (iy0 - p.py) as usize;
+            let dst_x = (ix0 - x.0) as usize;
+            let dst_y = (iy0 - y.0) as usize;
+
+            if copy_w == p.header.width as usize && copy_w == out_w {
+                // Full-width slice of both source and destination: the rows
+                // are contiguous on each side, so this is one read.
+                let off = p.header.data_offset + (src_y * src_row_bytes) as u64;
+                let start = dst_y * out_w * bpp;
+                cfb.read_plan(&p.plan, off, &mut dst[start..start + copy_h * src_row_bytes])?;
+                continue;
+            }
+            let row_bytes = copy_w * bpp;
+            if src_row_bytes <= SPAN_RATIO * row_bytes {
+                // Rows not much wider than the region: read bands of whole
+                // spans, from the region's first byte in a row to its last in
+                // a later one, in one call each, since a call per row costs
+                // more than the bytes between them.
+                let band = (SPAN_BYTES / src_row_bytes).max(1);
+                for r0 in (0..copy_h).step_by(band) {
+                    let rows = band.min(copy_h - r0);
+                    let off = p.header.data_offset + ((src_y + r0) * src_row_bytes + src_x * bpp) as u64;
+                    span.resize((rows - 1) * src_row_bytes + row_bytes, 0);
+                    cfb.read_plan(&p.plan, off, span)?;
+                    for r in 0..rows {
+                        let start = ((dst_y + r0 + r) * out_w + dst_x) * bpp;
+                        dst[start..start + row_bytes].copy_from_slice(&span[r * src_row_bytes..r * src_row_bytes + row_bytes]);
+                    }
+                }
+                continue;
+            }
+            // One read per row of a region much narrower than its rows,
+            // straight into the destination.
+            for r in 0..copy_h {
+                let off = p.header.data_offset
+                    + ((src_y + r) * src_row_bytes + src_x * bpp) as u64;
+                let start = ((dst_y + r) * out_w + dst_x) * bpp;
+                cfb.read_plan(&p.plan, off, &mut dst[start..start + row_bytes])?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// How much wider than a region its stored rows may be for a read to take the
+/// bytes between the region's rows too, rather than call once per row.
+///
+/// The bar is high because a call per row is the dearer side even for narrow
+/// regions. A tile that overlaps a mosaic field by a few dozen pixels takes
+/// rows of a hundred bytes, and small reads of one file do not run in
+/// parallel, so ten workers each reading hundreds of rows a field went no
+/// faster than one. Copying the bytes between them costs only bandwidth.
+const SPAN_RATIO: usize = 64;
+
+/// The most bytes such a read takes at once.
+const SPAN_BYTES: usize = 1 << 20;
+
+/// The fewest bytes a band of a read holds, so a small read stays on one
+/// thread, where handing work to others would cost more than it saves.
+const BAND_BYTES: usize = 1 << 20;
+
+/// The rows of each band that a read of `planes` planes of `rows` rows of
+/// `row_bytes` bytes is cut into, so the bands about fill `budget` threads
+/// and each holds at least [`BAND_BYTES`].
+fn band_rows(rows: usize, row_bytes: usize, planes: usize, budget: usize) -> usize {
+    let per_plane = budget.div_ceil(planes.max(1)).max(1);
+    let least = BAND_BYTES.div_ceil(row_bytes.max(1));
+    rows.div_ceil(per_plane).max(least).clamp(1, rows.max(1))
+}
+
+/// Run `f` on each of `items` on up to `budget` threads, and return an error
+/// one of them returned, after which no further item starts.
+fn each<T: Send>(items: Vec<T>, budget: usize, f: impl Fn(T) -> Result<()> + Sync) -> Result<()> {
+    let workers = budget.min(items.len());
+    if workers <= 1 {
+        return items.into_iter().try_for_each(f);
+    }
+    // The items are the pool's units, each taken out of its place by the
+    // thread that claims it.
+    let items: Vec<Mutex<Option<T>>> = items.into_iter().map(|item| Mutex::new(Some(item))).collect();
+    let stop = AtomicBool::new(false);
+    let failed: Mutex<Option<Error>> = Mutex::new(None);
+    petunia_kernels::pool::for_units(items.len(), workers, |i| {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(item) = items[i].lock().unwrap().take() else {
+            return;
+        };
+        if let Err(e) = pin(1, || f(item)) {
+            stop.store(true, Ordering::Relaxed);
+            failed.lock().unwrap().get_or_insert(e);
+        }
+    });
+    failed.into_inner().unwrap().map_or(Ok(()), Err)
+}
+
+/// Native `LevelBackend`.
+///
+/// `decode` *is* this reader's decode, and it carries no axis checks. Core runs
+/// those once against `LevelInfo::axes` above the trait. The level is an
+/// owned, shareable `Arc<dyn LevelBackend>`, so `Scan` holds it directly
+/// instead of re-resolving it on every decode.
+impl LevelBackend for ZviLevel {
+    fn info(&self) -> &LevelInfo {
+        self.level_info()
+    }
+
+    fn decode(
+        &self,
+        rect: petunia_core::LevelRect,
+        sel: petunia_core::Selection,
+        layout: petunia_core::ChannelStorage,
+    ) -> petunia_core::Result<petunia_core::Array> {
+        let (plane, c) = (sel.plane, sel.c);
+        let (y, x) = ((rect.y0, rect.y1), (rect.x0, rect.x1));
+        // The thumbnail is already interleaved; routing it through the planar
+        // path and back cost two transposes for the common full-RGB read.
+        if let ZviLevel::Static { image, .. } = self {
+            self.bounds(y, x)?;
+            return Ok(image
+                .crop(x.0, y.0, x.1 - x.0, y.1 - y.0)?
+                .select_channels(c.0, c.1)?
+                .to_layout(layout));
+        }
+        Ok(self
+            .read((plane.t, plane.t + 1), c, (plane.z, plane.z + 1), y, x)?
+            .to_layout(layout))
+    }
+
+    fn decode_into(
+        &self,
+        rect: petunia_core::LevelRect,
+        sel: petunia_core::Selection,
+        layout: petunia_core::ChannelStorage,
+        out: &mut [u8],
+    ) -> petunia_core::Result<()> {
+        let info = self.level_info();
+        let n_c = (sel.c.1 - sel.c.0) as usize;
+        let expected = rect.width() as usize * rect.height() as usize * n_c * info.sample_type.bytes();
+        if matches!(self, ZviLevel::Planes { .. })
+            && (layout == ChannelStorage::Planar || n_c == 1)
+            && out.len() == expected
+        {
+            let (y, x) = ((rect.y0, rect.y1), (rect.x0, rect.x1));
+            self.bounds(y, x)?;
+            if !rect.is_empty() && n_c > 0 {
+                self.paint_bands(sel.c, (sel.plane.z, sel.plane.z + 1), y, x, out, true)?;
+            }
+            return Ok(());
+        }
+        petunia_core::backend::fill_from(out, self.decode(rect, sel, layout)?.as_slice())
+    }
+}
+
+impl ZviLevel {
+    pub(crate) fn level_info(&self) -> &LevelInfo {
+        match self {
+            ZviLevel::Planes { info, .. } | ZviLevel::Static { info, .. } => info,
+        }
+    }
+
+    /// Paint `[C, Z, Y, X]` planar slabs directly into `data` in parallel bands.
+    fn paint_bands(
+        &self,
+        c: (u32, u32),
+        z: (u32, u32),
+        y: (u32, u32),
+        x: (u32, u32),
+        data: &mut [u8],
+        zero_bands: bool,
+    ) -> Result<()> {
+        let info = self.level_info();
+        let out_h = y.1 - y.0;
+        let out_w = x.1 - x.0;
+        let (n_c, n_z) = (c.1 - c.0, z.1 - z.0);
+        if out_h == 0 || out_w == 0 || n_c == 0 || n_z == 0 {
+            return Ok(());
+        }
+        let bps = info.sample_type.bytes();
+        let plane_bytes = out_h as usize * out_w as usize * bps;
+        let row_bytes = out_w as usize * bps;
+        let budget = inner_parallelism();
+        let band = band_rows(out_h as usize, row_bytes, (n_c * n_z) as usize, budget);
+        let mut bands = Vec::new();
+        for (slab, rows) in data.chunks_exact_mut(plane_bytes.max(1)).enumerate() {
+            let (ci, zi) = (slab as u32 / n_z, slab as u32 % n_z);
+            for (k, part) in rows.chunks_mut(band * row_bytes.max(1)).enumerate() {
+                let y0 = y.0 + (k * band) as u32;
+                let y1 = y0 + (part.len() / row_bytes.max(1)) as u32;
+                bands.push((z.0 + zi, c.0 + ci, (y0, y1), part));
+            }
+        }
+        each(bands, budget, |(zz, cc, yy, part)| {
+            if zero_bands {
+                part.fill(0);
+            }
+            self.paint(zz, cc, yy, x, part)
+        })
+    }
+
+    pub(crate) fn read(
+        &self,
+        t: (u32, u32),
+        c: (u32, u32),
+        z: (u32, u32),
+        y: (u32, u32),
+        x: (u32, u32),
+    ) -> Result<Array> {
+        let info = self.level_info();
+        self.bounds(y, x)?;
+
+        let out_h = y.1 - y.0;
+        let out_w = x.1 - x.0;
+        let (n_t, n_c, n_z) = (t.1 - t.0, c.1 - c.0, z.1 - z.0);
+        let bps = info.sample_type.bytes();
+        let plane_bytes = out_h as usize * out_w as usize * bps;
+        let mut data = petunia_core::array::zeroed(n_t as usize * n_c as usize * n_z as usize * plane_bytes);
+
+        match self {
+            ZviLevel::Static { image, .. } => {
+                // One in-memory HWC image; de-interleave the requested
+                // channels into planar slabs. T and Z are absent here, so the
+                // axis checks above have already pinned them to 0..1.
+                let vol = image
+                    .crop(x.0, y.0, out_w, out_h)?
+                    .select_channels(c.0, c.1)?
+                    .to_layout(ChannelStorage::Planar);
+                data.copy_from_slice(vol.as_slice());
+            }
+            ZviLevel::Planes { .. } => {
+                // [T, C, Z, Y, X] with T pinned to one entry, so plane
+                // (c, z) is slab c * n_z + z, and a band of a slab's rows is
+                // one run of it.
+                self.paint_bands(c, z, y, x, &mut data, false)?;
+            }
+        }
+        let _ = n_t;
+        Array::from_raw(
+            data,
+            [t.1 - t.0, n_z, out_h, out_w, n_c],
+            ChannelStorage::Planar,
+            info.sample_type,
+        )
+    }
+
+}
+
+// ---------------------------------------------------------------------------
+// Construction
+// ---------------------------------------------------------------------------
+
+/// A plane's coordinates, read from its own tag table.
+struct PlaneEntry {
+    stream: String,
+    z: u32,
+    c: u32,
+    tile: u32,
+    stage_x: Option<f64>,
+    stage_y: Option<f64>,
+    name: Option<String>,
+    color: Option<u32>,
+}
+
+fn build(cfb: Arc<Cfb>) -> Result<Scan> {
+    let global = TagTable::parse(&cfb.read_all("/Image/Tags/Contents")?)?;
+
+    // ---- gather the planes -------------------------------------------
+    let mut entries = Vec::new();
+    for n in 0.. {
+        let stream = format!("/Image/Item({n})/Contents");
+        if !cfb.exists(&stream) {
+            break;
+        }
+        let tag_path = format!("/Image/Item({n})/Tags/Contents");
+        let t = if cfb.exists(&tag_path) {
+            TagTable::parse(&cfb.read_all(&tag_path)?)?
+        } else {
+            TagTable::default()
+        };
+        entries.push(PlaneEntry {
+            stream,
+            z: t.u32(tags::INDEX_Z).unwrap_or(0),
+            c: t.u32(tags::INDEX_C).unwrap_or(0),
+            tile: t.u32(tags::INDEX_TILE).unwrap_or(0),
+            stage_x: t.float(tags::STAGE_X),
+            stage_y: t.float(tags::STAGE_Y),
+            name: t.text(tags::CHANNEL_NAME).map(str::to_string),
+            color: t.u32(tags::CHANNEL_COLOR),
+        });
+    }
+    if entries.is_empty() {
+        return Err(Error::InvalidFormat(
+            "ZVI has no /Image/Item(n) planes".into(),
+        ));
+    }
+
+    // A (z, c, tile) key must identify exactly one plane. If it doesn't, the
+    // file carries an axis this reader doesn't model, and quietly keeping one
+    // of the two planes would be the silent-data-loss version of that bug.
+    let mut seen: HashMap<(u32, u32, u32), &str> = HashMap::new();
+    for e in &entries {
+        if let Some(prev) = seen.insert((e.z, e.c, e.tile), &e.stream) {
+            return Err(Error::UnsupportedFormat(format!(
+                "ZVI planes {prev} and {} share (z={}, c={}, tile={}). The file has a \
+                 dimension this reader does not model (petunia-zvi exposes Z, C and \
+                 mosaic tiles); refusing rather than dropping a plane.",
+                e.stream, e.z, e.c, e.tile
+            )));
+        }
+    }
+
+    let n_z = entries.iter().map(|e| e.z).max().unwrap_or(0) + 1;
+    let n_c = entries.iter().map(|e| e.c).max().unwrap_or(0) + 1;
+    let n_tiles = entries.iter().map(|e| e.tile).max().unwrap_or(0) + 1;
+
+    // ---- physical scaling ---------------------------------------------
+    // Every value is gated on its own unit tag: the mosaic ships a Z spacing
+    // of 1.0 with unit 0, which is "unset", and reporting it would be exactly
+    // the fabricated mpp the read contracts forbid.
+    let micron = |value: i32, unit: i32| -> Option<f64> {
+        let v = global.float(value)?;
+        (global.int(unit) == Some(UNIT_MICRON) && v.is_finite() && v > 0.0).then_some(v)
+    };
+    let mpp_x = micron(tags::MPP_X, tags::UNIT_X);
+    let mpp_y = micron(tags::MPP_Y, tags::UNIT_Y);
+    let mpp_z = micron(tags::SPACING_Z, tags::UNIT_Z);
+
+    // ---- placement ------------------------------------------------------
+    let mut headers = Vec::with_capacity(entries.len());
+    for e in &entries {
+        let plan = cfb.plan(&e.stream)?;
+        // The header sits at the end of a variable-length preamble; 4 KiB is
+        // far more than any observed preamble (the corpus uses 0x128 bytes)
+        // and is bounded by the stream itself for tiny planes.
+        let head_len = plan.size.min(4096) as usize;
+        let mut head = vec![0u8; head_len];
+        cfb.read_plan(&plan, 0, &mut head)?;
+        let header = PlaneHeader::parse(&head, plan.size)?;
+        headers.push((plan, header));
+    }
+    let format = headers[0].1.format;
+    if let Some((_, h)) = headers.iter().find(|(_, h)| h.format != format) {
+        return Err(Error::UnsupportedFormat(format!(
+            "ZVI mixes pixel formats ({:?} and {:?}) across planes",
+            format, h.format
+        )));
+    }
+
+    // Tiles are placed by stage position. With one tile there is nothing to
+    // place, so the offsets are zero and no mpp is needed - which matters,
+    // because a plain ZVI with no scaling tags must still open.
+    let mosaic = n_tiles > 1;
+    let (origin_x, origin_y) = if mosaic {
+        let min_of = |f: fn(&PlaneEntry) -> Option<f64>| {
+            entries.iter().filter_map(f).fold(f64::INFINITY, f64::min)
+        };
+        (min_of(|e| e.stage_x), min_of(|e| e.stage_y))
+    } else {
+        (0.0, 0.0)
+    };
+    if mosaic && !(origin_x.is_finite() && origin_y.is_finite() && mpp_x.is_some() && mpp_y.is_some())
+    {
+        return Err(Error::InvalidFormat(format!(
+            "ZVI mosaic has {n_tiles} tiles but no stage positions and/or no \
+             microns-per-pixel to place them with"
+        )));
+    }
+
+    let mut placements = Vec::with_capacity(entries.len());
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    // Ascending tile index is the paint order: later tiles win the overlap.
+    order.sort_by_key(|&i| entries[i].tile);
+    for i in order {
+        let e = &entries[i];
+        let (plan, header) = headers[i].clone_pair();
+        let (px, py) = if mosaic {
+            let sx = e.stage_x.unwrap_or(origin_x);
+            let sy = e.stage_y.unwrap_or(origin_y);
+            (
+                stage_to_pixel(sx - origin_x, mpp_x.unwrap()),
+                stage_to_pixel(sy - origin_y, mpp_y.unwrap()),
+            )
+        } else {
+            (0, 0)
+        };
+        placements.push(Placement { plan, header, z: e.z, c: e.c, px, py });
+    }
+
+    // ---- level geometry ---------------------------------------------
+    // The declared size is authoritative. On the corpus mosaic it agrees with
+    // the placements to the pixel; painting clips to it either way, so a file
+    // that disagreed would be cropped rather than scribbled outside its buffer.
+    let width = global
+        .u32(tags::WIDTH)
+        .filter(|&w| w > 0)
+        .unwrap_or_else(|| placements.iter().map(|p| p.px + p.header.width).max().unwrap_or(1));
+    let height = global
+        .u32(tags::HEIGHT)
+        .filter(|&h| h > 0)
+        .unwrap_or_else(|| placements.iter().map(|p| p.py + p.header.height).max().unwrap_or(1));
+
+    let total_c = n_c * format.channels();
+    let (channel_storage, photometric) = if total_c == 1 {
+        (ChannelStorage::Planar, Photometric::Grayscale)
+    } else if n_c == 1 {
+        (ChannelStorage::Interleaved, Photometric::from_samples(total_c))
+    } else {
+        // One stream per channel: a single-channel read decodes only that
+        // channel's bytes, which is what `Planar` promises.
+        (ChannelStorage::Planar, Photometric::Multichannel)
+    };
+    let axes = Axes {
+        z: AxisExtent::of(n_z),
+        c: AxisExtent::of(total_c),
+        // Deliberately absent - see the module docs.
+        t: AxisExtent::ABSENT,
+        dimension_order: DimensionOrder::default(),
+    };
+    let tile_w = placements[0].header.width.min(width);
+    let tile_h = placements[0].header.height.min(height);
+    let info = LevelInfo {
+        width,
+        height,
+        tile_width: tile_w,
+        tile_height: tile_h,
+        downsample: 1.0,
+        sample_type: format.sample_type(),
+        channel_storage,
+        photometric,
+        axes,
+    };
+    let desc = ImageDesc {
+        role: ImageRole::Pyramid,
+        name: None,
+        base_dimensions: (width, height),
+        level_count: 1,
+        sample_type: format.sample_type(),
+        channel_storage,
+        photometric,
+        axes,
+    };
+
+    // ---- channel metadata -----------------------------------------------
+    let mut channels = vec![
+        ChannelDesc { label: None, color: None, window: None, active: true };
+        total_c as usize
+    ];
+    if format.channels() == 1 {
+        for e in &entries {
+            if let Some(ch) = channels.get_mut(e.c as usize) {
+                if ch.label.is_none() {
+                    ch.label = e.name.clone();
+                }
+                if ch.color.is_none() {
+                    ch.color = e.color.map(colorref_to_rgb);
+                }
+            }
+        }
+    }
+
+    let mut series = vec![Series {
+        desc: desc.clone(),
+        levels: vec![std::sync::Arc::new(ZviLevel::Planes { cfb: Arc::clone(&cfb), info, placements })],
+        channels: channels.clone(),
+    }];
+    let mut image_descs = vec![desc];
+
+    // ---- the saved thumbnail, when there is one -------------------------
+    if cfb.exists("/Thumbnail")
+        && let Ok(bytes) = cfb.read_all("/Thumbnail")
+        && let Ok(image) = thumbnail::decode(&bytes)
+    {
+        let taxes = Axes {
+            c: AxisExtent::full(image.channels()),
+            ..Default::default()
+        };
+        let tdesc = ImageDesc {
+            role: ImageRole::Thumbnail,
+            name: Some("thumbnail".into()),
+            base_dimensions: (image.width(), image.height()),
+            level_count: 1,
+            sample_type: SampleType::U8,
+            channel_storage: ChannelStorage::Interleaved,
+            photometric: Photometric::Rgb,
+            axes: taxes,
+        };
+        let tinfo = LevelInfo {
+            width: image.width(),
+            height: image.height(),
+            tile_width: image.width(),
+            tile_height: image.height(),
+            downsample: 1.0,
+            sample_type: SampleType::U8,
+            channel_storage: ChannelStorage::Interleaved,
+            photometric: Photometric::Rgb,
+            axes: taxes,
+        };
+        image_descs.push(tdesc.clone());
+        series.push(Series {
+            desc: tdesc,
+            levels: vec![std::sync::Arc::new(ZviLevel::Static { info: tinfo, image })],
+            channels: Vec::new(),
+        });
+    }
+
+    let properties = build_properties(&global, &entries, format, n_tiles, mpp_x, mpp_y, mpp_z, n_z);
+    Ok(Scan { series, properties })
+}
+
+/// `Plan` is cheap to clone (a `Vec<u32>` of sector numbers) and `PlaneHeader`
+/// is `Copy`; this only exists to keep the move out of the loop readable.
+trait ClonePair {
+    fn clone_pair(&self) -> (Plan, PlaneHeader);
+}
+impl ClonePair for (Plan, PlaneHeader) {
+    fn clone_pair(&self) -> (Plan, PlaneHeader) {
+        (self.0.clone(), self.1)
+    }
+}
+
+/// Stage offset in microns to a level pixel column/row.
+///
+/// Stage positions carry sub-pixel jitter, with the corpus mosaic's columns
+/// landing on x.62 offsets, so this rounds rather than truncates. Truncating
+/// would bias every tile up and left by up to a pixel and open a one-pixel seam
+/// wherever the jitter crossed an integer.
+fn stage_to_pixel(offset_microns: f64, mpp: f64) -> u32 {
+    let px = (offset_microns / mpp).round();
+    if px.is_finite() && px > 0.0 { px as u32 } else { 0 }
+}
+
+/// Windows `COLORREF` (`0x00BBGGRR`) to `[R, G, B]`.
+fn colorref_to_rgb(v: u32) -> [u8; 3] {
+    [(v & 0xFF) as u8, ((v >> 8) & 0xFF) as u8, ((v >> 16) & 0xFF) as u8]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_properties(
+    global: &TagTable,
+    entries: &[PlaneEntry],
+    format: PixelFormat,
+    n_tiles: u32,
+    mpp_x: Option<f64>,
+    mpp_y: Option<f64>,
+    mpp_z: Option<f64>,
+    n_z: u32,
+) -> Metadata {
+    let mut p = Metadata::new();
+    p.insert(metadata::VENDOR, "zeiss-zvi");
+    if let Some(v) = mpp_x {
+        p.insert(metadata::MPP_X, v.to_string());
+    }
+    if let Some(v) = mpp_y {
+        p.insert(metadata::MPP_Y, v.to_string());
+    }
+    // A focus step is not a Z pitch unless there is more than one Z. Every
+    // corpus file states a spacing; only the stacks have planes for it to be
+    // the spacing *of*, and the single-plane files would otherwise advertise a
+    // Z resolution for an axis they don't have.
+    if let Some(v) = mpp_z
+        && n_z > 1
+    {
+        p.insert(metadata::MPP_Z, v.to_string());
+    }
+    if let Some(name) = global.text(tags::FILE_NAME) {
+        p.insert("zvi.file_name", name);
+    }
+    p.insert("zvi.pixel_format", format.code().to_string());
+    p.insert("zvi.plane_count", entries.len().to_string());
+    p.insert("zvi.tile_count", n_tiles.to_string());
+    // Channel names in channel order, one key each, matching how the CZI
+    // reader surfaces its own.
+    let mut named: Vec<(u32, &str)> = entries
+        .iter()
+        .filter_map(|e| e.name.as_deref().map(|n| (e.c, n)))
+        .collect();
+    named.sort_by_key(|&(c, _)| c);
+    named.dedup_by_key(|&mut (c, _)| c);
+    for (c, name) in named {
+        p.insert(format!("zvi.channel_{c}"), name);
+    }
+    p
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Bands cover the rows, fill the budget where the rows allow, and hold
+    /// at least [`BAND_BYTES`] unless the rows hold less.
+    #[test]
+    fn bands_fill_the_budget_but_stay_large() {
+        // 4096 rows of 8 KiB in one plane on 8 threads: 8 bands of 512.
+        assert_eq!(band_rows(4096, 8192, 1, 8), 512);
+        // 8 planes on 8 threads: one band a plane.
+        assert_eq!(band_rows(4096, 8192, 8, 8), 4096);
+        // A band of 1 MiB is 128 rows of 8 KiB, so 512 rows make 4 bands.
+        assert_eq!(band_rows(512, 8192, 1, 8), 128);
+        // Rows holding less than a band are one band.
+        assert_eq!(band_rows(100, 1024, 1, 8), 100);
+        assert_eq!(band_rows(0, 1024, 1, 8), 1);
+        // One thread reads one band a plane.
+        assert_eq!(band_rows(4096, 8192, 3, 1), 4096);
+    }
+
+    /// Verified against the corpus, where Hoechst is stored as 16711680 and
+    /// must come out blue, and Cy3 as 255 and must come out red.
+    ///
+    /// Reading the COLORREF in the other byte order swaps exactly those two.
+    #[test]
+    fn colorref_decodes_bgr_order() {
+        assert_eq!(colorref_to_rgb(16_711_680), [0, 0, 255]); // Hoechst -> blue
+        assert_eq!(colorref_to_rgb(255), [255, 0, 0]); // Cy3 -> red
+        assert_eq!(colorref_to_rgb(65_280), [0, 255, 0]); // FITC -> green
+    }
+
+    #[test]
+    fn stage_offsets_round_to_the_nearest_pixel() {
+        // 0.2 um at 0.3225 um/px is 0.62 px -> 1, not 0.
+        assert_eq!(stage_to_pixel(0.2, 0.3225), 1);
+        assert_eq!(stage_to_pixel(0.0, 0.3225), 0);
+        // 402.8 um at 0.3225 -> 1249.0
+        assert_eq!(stage_to_pixel(402.8, 0.3225), 1249);
+        // Negative or non-finite offsets clamp rather than wrapping to a huge
+        // u32, which would place a tile off the end of the level.
+        assert_eq!(stage_to_pixel(-5.0, 0.3225), 0);
+        assert_eq!(stage_to_pixel(f64::NAN, 0.3225), 0);
+    }
+
+    #[test]
+    fn absent_axes_collapse_to_one() {
+        assert!(AxisExtent::of(1).is_absent());
+        assert!(AxisExtent::of(0).is_absent());
+        assert_eq!(AxisExtent::of(13).size, 13);
+    }
+}

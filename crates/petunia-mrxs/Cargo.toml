@@ -1,0 +1,25 @@
+[package]
+name = "petunia-mrxs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Self-contained reader for 3DHistech MIRAX (.mrxs) whole-slide images."
+
+[dependencies]
+# `mmap` is stated explicitly: each MIRAX Data file is opened through
+# `petunia_core::MmapSource`, so this reader needs the feature.
+petunia-core = { path = "../petunia-core", version = "0.1.2", features = ["mmap"] }
+petunia-kernels = { path = "../petunia-kernels", version = "0.1.2" }
+
+# Shared codec primitives: baseline JPEG (tile pixel decode) + Deflate (the
+# v2.2+ position buffer), and the JPEG tiles' ICC profiles.
+petunia-codec = { path = "../petunia-codec", version = "0.1.2", features = ["jpeg", "deflate", "png"] }
+
+# PNG tiles: the 8-bit RGB / RGBA subset MIRAX scanners write.
+zune-core = "0.5.1"
+zune-png = "0.5.2"
+
+
+# BMP24 is decoded inline (~30 lines) - no external dependency.

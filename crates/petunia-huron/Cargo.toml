@@ -1,0 +1,18 @@
+[package]
+name = "petunia-huron"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Self-contained reader for Huron TissueScope / MACROscan whole-slide histology images."
+
+[dependencies]
+petunia-core = { path = "../petunia-core", version = "0.1.2" }
+
+# Huron is a BigTIFF whose levels are ordinary tiled IFDs with no overlap, so
+# the generic reader supplies the whole pixel path (parser, tile/strip decode,
+# JPEG + YCbCr, region stitch) and this crate adds only the dialect: which IFD
+# is which, and what the `ImageDescription` says. No codec dependency of its
+# own - unlike Trestle there is no sidecar to decode.
+petunia-tiff = { path = "../petunia-tiff", version = "0.1.2" }

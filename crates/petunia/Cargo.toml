@@ -1,0 +1,163 @@
+[package]
+name = "petunia"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Read and write whole-slide histology and microscopy images, in every format petunia supports, through one API."
+
+[dependencies]
+# Traits + primitive types. Every reader crate already depends on this;
+# the facade pulls it in unconditionally so `use petunia::*` gives users
+# the `Slide` / `Level` / `Image` / `Metadata` surface regardless of
+# which backends they enabled.
+petunia-core = { path = "../petunia-core", version = "0.1.2" }
+
+# The reader backends, each behind the feature of its name. The default
+# features turn on every one.
+petunia-svs = { path = "../petunia-svs", version = "0.1.2", optional = true }
+petunia-ndpi = { path = "../petunia-ndpi", version = "0.1.2", optional = true }
+petunia-ome-tiff = { path = "../petunia-ome-tiff", version = "0.1.2", optional = true }
+petunia-tiff = { path = "../petunia-tiff", version = "0.1.2", optional = true }
+petunia-philips = { path = "../petunia-philips", version = "0.1.2", optional = true }
+petunia-trestle = { path = "../petunia-trestle", version = "0.1.2", optional = true }
+petunia-huron = { path = "../petunia-huron", version = "0.1.2", optional = true }
+petunia-ventana = { path = "../petunia-ventana", version = "0.1.2", optional = true }
+petunia-qptiff = { path = "../petunia-qptiff", version = "0.1.2", optional = true }
+petunia-czi = { path = "../petunia-czi", version = "0.1.2", optional = true }
+petunia-zvi = { path = "../petunia-zvi", version = "0.1.2", optional = true }
+petunia-vsi = { path = "../petunia-vsi", version = "0.1.2", optional = true }
+petunia-kfbio = { path = "../petunia-kfbio", version = "0.1.2", optional = true }
+petunia-isyntax = { path = "../petunia-isyntax", version = "0.1.2", optional = true }
+petunia-ome-zarr = { path = "../petunia-ome-zarr", version = "0.1.2", optional = true }
+petunia-dicom = { path = "../petunia-dicom", version = "0.1.2", optional = true }
+petunia-vms = { path = "../petunia-vms", version = "0.1.2", optional = true }
+petunia-scn = { path = "../petunia-scn", version = "0.1.2", optional = true }
+petunia-mrxs = { path = "../petunia-mrxs", version = "0.1.2", optional = true }
+# Plain JPEG and PNG, one crate with a feature per format.
+petunia-raster = { path = "../petunia-raster", version = "0.1.2", optional = true, default-features = false }
+
+# Encoders for single-picture outputs: PNG and JPEG here, and a plain TIFF in
+# `petunia-tiff`. Pulled in by `image-write`.
+petunia-codec = { path = "../petunia-codec", version = "0.1.2", optional = true }
+
+# Ranged byte-range `Source` over http(s)/s3/gcs/azure/webdav, so the
+# single-file vendor readers open by URL. Pulled in by `remote`.
+petunia-remote = { path = "../petunia-remote", version = "0.1.2", optional = true }
+
+[features]
+# Every format read and written, and colour management: what most callers
+# want. A build that needs less turns this off with
+# `default-features = false` and names the formats it reads.
+default = [
+    "svs",
+    "ndpi",
+    "ome-tiff",
+    "tiff",
+    "philips",
+    "trestle",
+    "huron",
+    "ventana",
+    "qptiff",
+    "czi",
+    "zvi",
+    "vsi",
+    "kfbio",
+    "isyntax",
+    "ome-zarr",
+    "ome-zarr-write",
+    "ome-tiff-write",
+    "image-write",
+    "dicom",
+    "vms",
+    "scn",
+    "mrxs",
+    "jpeg",
+    "png",
+    "icc",
+]
+# The default set by another name, for manifests that ask for it.
+all = ["default"]
+# ICC->sRGB colour management. Re-exports `petunia_core::SrgbTransform`
+# (built on qcms, a zero-dep pure-Rust MPL-2.0 CMM).
+icc = ["petunia-core/icc"]
+svs = ["dep:petunia-svs"]
+ndpi = ["dep:petunia-ndpi"]
+ome-tiff = ["dep:petunia-ome-tiff"]
+tiff = ["dep:petunia-tiff"]
+# Philips single-file TIFF. Depends on the generic `tiff` reader it builds on.
+philips = ["dep:petunia-philips", "tiff"]
+# Trestle / MedScan multi-file TIFF. Also builds on the generic `tiff` reader.
+trestle = ["dep:petunia-trestle", "tiff"]
+# Huron TissueScope / MACROscan single-file BigTIFF. Third `tiff` dialect.
+huron = ["dep:petunia-huron", "tiff"]
+# Ventana / Roche BIF. Also a generic-TIFF dialect.
+ventana = ["dep:petunia-ventana", "tiff"]
+# Akoya / PerkinElmer qptiff. Fifth `tiff` dialect, and the first that is
+# natively multiplex fluorescence.
+qptiff = ["dep:petunia-qptiff", "tiff"]
+# Zeiss CZI (segmented container, not TIFF): fluorescence + histology WSI.
+czi = ["dep:petunia-czi"]
+# Zeiss ZVI (legacy AxioVision, OLE2 compound file). Shares no code with
+# `czi` despite the vendor, so it is its own feature and pulls in nothing else.
+zvi = ["dep:petunia-zvi"]
+# Olympus VSI: a `.vsi` header plus a sibling directory of `.ets` tile files.
+# Not a TIFF dialect despite the `.vsi`'s TIFF header - the pyramids are in a
+# container of their own - so it pulls in the JPEG 2000 decoder, not `tiff`.
+vsi = ["dep:petunia-vsi"]
+# KFBio: a single-file container of JPEG tiles. The header names its codec in
+# ASCII, so this pulls in the shared JPEG decoder and nothing else.
+kfbio = ["dep:petunia-kfbio"]
+# Philips iSyntax. Metadata, macro and label read; the WSI's own wavelet codec
+# is not built yet, so a WSI pixel read returns a typed error naming it.
+isyntax = ["dep:petunia-isyntax"]
+ome-zarr = ["dep:petunia-ome-zarr"]
+dicom = ["dep:petunia-dicom"]
+vms = ["dep:petunia-vms"]
+scn = ["dep:petunia-scn"]
+mrxs = ["dep:petunia-mrxs"]
+# Plain JPEG and PNG files, read as one-level images.
+jpeg = ["dep:petunia-raster", "petunia-raster/jpeg"]
+png = ["dep:petunia-raster", "petunia-raster/png"]
+# Enables the OME-Zarr `write` module: produces `.zarr`,
+# `.ome.zarr`, and `.ozx` outputs (single-scale + multiscale).
+# Implies `ome-zarr` since the writer lives in that crate. Separate from
+# `ome-zarr` so a reader-only build skips the encoders.
+ome-zarr-write = ["ome-zarr", "petunia-ome-zarr/write"]
+
+# Single-picture outputs: one image at one level written as a `.png`, `.jpg` /
+# `.jpeg`, or a plain `.tif` / `.tiff`, for an exported region or thumbnail.
+image-write = ["dep:petunia-codec", "petunia-codec/png", "petunia-codec/jpeg", "tiff", "petunia-tiff/write"]
+
+# Enables the OME-TIFF writer: `convert` / `petunia::write` can target
+# `.ome.tif` / `.ome.tiff`. Implies `ome-tiff` since the writer lives in that
+# crate, and is separate for the same reason as `ome-zarr-write`.
+ome-tiff-write = ["ome-tiff", "petunia-ome-tiff/write"]
+
+# Opt-in remote reads (http(s) / s3 / gs / azure / webdav via opendal),
+# exposing `petunia::open_remote(url)`.
+#
+# `remote` is *additive*: it composes with the default set or with any single
+# backend feature and never turns a backend on. `petunia-ome-zarr?/remote` is
+# Cargo's weak-dependency syntax - it enables that crate's `remote` feature
+# only if `ome-zarr` was already selected, so `default-features = false,
+# features = ["svs", "remote"]` gets ranged SVS reads without compiling the
+# zarr stack.
+#
+# Deliberately NOT in the default set: it pulls a heavy async / object-store
+# dependency tree (tokio, opendal, cloud SDKs) that a local-only reader should
+# never pay for. Opt in explicitly - `features = ["remote"]` for everything.
+remote = ["dep:petunia-remote", "petunia-ome-zarr?/remote"]
+
+# The sRGB example needs the `icc` feature (and an SVS backend to open the
+# demo fixture); skipped otherwise so `cargo build --examples` stays green.
+[[example]]
+name = "icc_srgb"
+required-features = ["icc", "svs"]
+
+[[example]]
+name = "icc_roundtrip"
+required-features = ["svs", "ome-zarr-write"]

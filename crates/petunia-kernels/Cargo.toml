@@ -1,0 +1,15 @@
+[package]
+name = "petunia-kernels"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Platform kernels for petunia behind safe functions: vector byte swaps, byte and bit shuffles, Adler-32, reads into uninitialised buffers, each with a portable fallback, and the body of an LZ4 block."
+
+[dependencies]
+
+[lints.rust]
+# `--cfg petunia_force_scalar` turns every vector kernel off, for Miri and for
+# timing the fallbacks.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(petunia_force_scalar)", "cfg(petunia_pool_counts)"] }

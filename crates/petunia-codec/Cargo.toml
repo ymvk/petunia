@@ -1,0 +1,49 @@
+[package]
+name = "petunia-codec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Shared, stateless image-codec primitives (JPEG, JPEG 2000, LZW, Deflate, PackBits, WebP, TIFF predictors) for the petunia whole-slide readers."
+
+[dependencies]
+petunia-core = { path = "../petunia-core", version = "0.1.2" }
+# Platform kernels (Adler-32) behind safe functions.
+petunia-kernels = { path = "../petunia-kernels", version = "0.1.2" }
+# Runtime-dispatched copies of the inflate loop for x86-64 processors with BMI2.
+multiversion = "0.8.0"
+
+# JPEG (feature `jpeg`): the in-house decoder shared with the readers, incl.
+# the column window the NDPI/VMS partial paths need.
+petunia-jpeg = { path = "../petunia-jpeg", version = "0.1.2", optional = true }
+
+# LZW (feature `lzw`): pure-Rust TIFF-variant LZW, shared by svs / ome-tiff / scn.
+weezl = { version = "0.1.12", optional = true }
+
+# DEFLATE / zlib (feature `deflate`): the in-house inflate needs no
+# dependency; miniz_oxide is the deflate behind the PNG writer's
+# `compress_zlib`. Shared by tiff / ome-tiff / mrxs / scn.
+miniz_oxide = { version = "0.9.1", optional = true }
+
+# JPEG 2000 (feature `jpeg2000`): the in-house decoder, behind the one tile
+# adapter the readers that store such tiles share.
+petunia-jpeg2000 = { path = "../petunia-jpeg2000", version = "0.1.2", optional = true }
+
+# WebP (feature `webp`): pure-Rust decoder, for TIFF compression 50001. Used by
+# the generic TIFF reader and, through it, the dialects that build on it.
+image-webp = { version = "0.2.4", optional = true }
+
+[features]
+default = []
+# `packbits` needs no external dependency (TIFF 32773 / DICOM RLE segments).
+packbits = []
+# `predictor` needs no external dependency (TIFF Predictor tag 317 undo).
+predictor = []
+lzw = ["dep:weezl"]
+deflate = ["dep:miniz_oxide"]
+# PNG encoding, for exporting an image; its pixel data is a zlib stream.
+png = ["deflate"]
+jpeg = ["dep:petunia-jpeg"]
+jpeg2000 = ["dep:petunia-jpeg2000"]
+webp = ["dep:image-webp"]

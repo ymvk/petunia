@@ -1,0 +1,22 @@
+[package]
+name = "petunia-czi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Self-contained reader for Zeiss CZI whole-slide and multi-dimensional microscopy images."
+
+[dependencies]
+petunia-core = { path = "../petunia-core", version = "0.1.2" }
+# Platform kernels (the BGR to RGB swap) behind safe functions.
+petunia-kernels = { path = "../petunia-kernels", version = "0.1.2" }
+
+# CZI subblock codecs: JPEG (JpgFile) in petunia-codec, JPEG-XR in
+# petunia-jpeg-xr, and Zstd (Zstd0 / Zstd1) in petunia-zstd, which decodes a
+# frame straight into the subblock's buffer. LZW subblocks are refused, since
+# the format names no LZW variant.
+petunia-codec = { path = "../petunia-codec", version = "0.1.2", features = ["jpeg"] }
+petunia-jpeg-xr = { path = "../petunia-jpeg-xr", version = "0.1.2" }
+petunia-zstd = { path = "../petunia-zstd", version = "0.1.2" }
+

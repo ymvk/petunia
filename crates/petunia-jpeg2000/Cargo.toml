@@ -1,0 +1,37 @@
+[package]
+name = "petunia-jpeg2000"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure-Rust JPEG 2000 decoder focused on the subset used by whole-slide histology (SVS, OME-TIFF)."
+
+[dependencies]
+# Portable SIMD vectors (f32x8, i32x8, ...). No C dependency, no caller
+# unsafe. Compiles to AVX/SSE on x86_64, NEON on aarch64, scalar
+# elsewhere - which instructions get emitted depends on the target
+# features the crate is compiled with, supplied by `multiversion`.
+wide = "1.4.0"
+
+# Compile a function body multiple times with different target-feature
+# sets and runtime-dispatch based on CPU feature detection. Used on
+# x86_64 to pick AVX2 over SSE2 at startup; on aarch64 NEON is baseline
+# so dispatch is a no-op. Keeps a single source for each hot routine.
+multiversion = "0.8.0"
+
+# The copy of the decode compiled for x86-64-v3, chosen at run time.
+petunia-macros = { path = "../petunia-macros", version = "0.1.2" }
+
+# Threads kept between calls, for the code-blocks a tile decodes side by side.
+petunia-kernels = { path = "../petunia-kernels", version = "0.1.2" }
+
+# Inline storage for small vectors. Used to hold per-segment packet body
+# ranges without a separate heap allocation in the common 1-part case,
+# avoiding a copy of the raw tier-1 bytes.
+smallvec = "1.15.1"
+
+[lints.rust]
+# `--cfg petunia_poison_reuse` fills every reused sample buffer with a value
+# that changes per call (src/recycle.rs), so a read before a write shows.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(petunia_poison_reuse)"] }

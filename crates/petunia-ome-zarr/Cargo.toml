@@ -1,0 +1,89 @@
+[package]
+name = "petunia-ome-zarr"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Self-contained reader for OME-Zarr (NGFF) histology images."
+
+[dependencies]
+petunia-core = { path = "../petunia-core", version = "0.1.2" }
+petunia-kernels = { path = "../petunia-kernels", version = "0.1.2" }
+
+# The in-house Zarr layer: metadata, codecs, region reads and writes.
+petunia-zarr = { path = "../petunia-zarr", version = "0.1.2" }
+
+# JSON for NGFF `.zattrs` / `zarr.json` metadata. `preserve_order` keeps
+# a written document's keys in the order the writer puts them, the
+# specification's, rather than sorting them.
+serde_json = { version = "1.0.149", features = ["preserve_order"] }
+
+# Derives for the typed NGFF model in `src/model/`, so a document is
+# read and written through one set of definitions rather than a parser
+# and an unrelated `json!` tree.
+serde = { version = "1.0", features = ["derive"] }
+
+# Base64-encode the preserved ICC colour profile so it round-trips through
+# the JSON group attributes (`attributes.petunia.icc_profile`).
+base64 = "0.22"
+
+# Inflate DEFLATE'd `.ozx` entries. RFC-9 says a ZIP-of-OME-Zarr SHOULD
+# store its members uncompressed and petunia's writer always does, but
+# an archive repacked by ordinary zip tooling deflates them, and this
+# is the workspace's one inflate implementation.
+petunia-codec = { path = "../petunia-codec", version = "0.1.2", features = [
+    "deflate",
+] }
+
+# Zero-copy reinterpretation between byte buffers and typed slices.
+# Used by the `write` feature's pyramid downsampler so each
+# SampleType variant can run on a native typed accumulator without
+# duplicate decode passes.
+bytemuck = "1.25"
+
+# Remote storage backends (HTTP / S3 / GCS / Azure / WebDAV) for
+# OME-Zarr stores hosted off-disk, gated behind the `remote`
+# feature so the default build stays tiny.
+#
+# The URL -> operator layer (scheme dispatch, credentials, the
+# shared tokio runtime) lives in `petunia-remote` and is shared
+# with the vendor readers' `HttpRangeSource`; this crate adds only
+# the zarrs `ReadableStorageTraits` adapter over the blocking
+# operator it hands back. OpenDAL is reached through
+# `petunia_remote::opendal` rather than declared again here, which
+# is what guarantees one OpenDAL version and one service-feature
+# set across the workspace.
+petunia-remote = { path = "../petunia-remote", version = "0.1.2", optional = true }
+
+[dev-dependencies]
+# The oracle the tests check petunia-zarr's reads against, a general Zarr
+# implementation. Without its `blosc` and `zstd` features, which link C
+# libraries: src/codec.rs registers petunia's own under those names through
+# `inventory`.
+zarrs = { version = "0.23.14", default-features = false, features = [
+    "filesystem", "ndarray", "crc32c", "gzip", "zlib", "sharding", "transpose",
+] }
+inventory = "0.3.21"
+petunia-blosc = { path = "../petunia-blosc", version = "0.1.2" }
+petunia-zstd = { path = "../petunia-zstd", version = "0.1.2" }
+
+[features]
+# Off by default. Enable for `s3://`, `https://`, `gs://`,
+# `azure://`, `webdav://`, `file://` URL routing on
+# `petunia_ome_zarr::Scan::open_remote`.
+remote = ["dep:petunia-remote"]
+
+# Off by default. Enables the `write` module, which produces
+# `.zarr` (raw Zarr v3 single arrays), `.ome.zarr` (NGFF v0.5
+# directory hierarchies with multiscales metadata), and `.ozx`
+# (NGFF RFC-9 ZIP-of-OME-Zarr). The reader path stays unaware of
+# this feature - disabling it means encoder code paths and the
+# multiscale downsampler don't compile in.
+write = []
+
+# The write example needs the encoder, so gate it behind the feature.
+# All other examples are auto-discovered and compile with default features.
+[[example]]
+name = "ome_zarr_write"
+required-features = ["write"]

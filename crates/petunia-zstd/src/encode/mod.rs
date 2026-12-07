@@ -1,0 +1,206 @@
+// Whole slide digital image readers, writers, and tools with petunia
+//
+// Copyright (C) 2026 ymvk
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at http://mozilla.org/MPL/2.0/.
+
+//! The encoder, writing one frame from a buffer in memory.
+//!
+//! The frame declares its content size and, up to 8 MiB, is a single
+//! segment, which needs no window descriptor. The input goes out in blocks of
+//! up to 128 KiB. A block is compressed when that saves a 64th of it and 2
+//! bytes more, as the reference encoder requires, and stored, or run-length
+//! coded when all its bytes are one, otherwise. Matches reach back across
+//! blocks, up to the window.
+
+mod bits;
+mod block;
+mod fse;
+mod huffman;
+mod matcher;
+mod xxh64;
+
+use matcher::{Matcher, Params, Seq};
+use std::cell::Cell;
+
+/// The frame magic number.
+const MAGIC: u32 = 0xFD2F_B528;
+
+/// The largest block the format allows, 128 KiB.
+const BLOCK: usize = crate::frame::MAX_BLOCK;
+
+/// The largest window, as a log, 8 MiB, which every decoder accepts.
+const WINDOW_LOG: u32 = 23;
+
+/// The levels [`encode`] accepts, as the format's reference encoder numbers
+/// them.
+pub const LEVELS: std::ops::RangeInclusive<i32> = -7..=22;
+
+thread_local! {
+    /// A thread's sequence and literal buffers, kept from frame to frame
+    /// rather than allocated for each.
+    static BUFFERS: Cell<(Vec<Seq>, Vec<u8>)> = const { Cell::new((Vec::new(), Vec::new())) };
+}
+
+/// Compress `input` into one zstd frame at `level` ([`LEVELS`]; 0 is the
+/// default, 3, and a level out of range is clamped), with a content checksum
+/// when `checksum`.
+pub fn encode(input: &[u8], level: i32, checksum: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len() / 2 + 64);
+    encode_into(input, level, checksum, &mut out);
+    out
+}
+
+/// [`encode`], appending the frame to `out`.
+pub fn encode_into(input: &[u8], level: i32, checksum: bool, out: &mut Vec<u8>) {
+    let level = level.clamp(*LEVELS.start(), *LEVELS.end());
+    let n = input.len();
+    let window_log = (usize::BITS - n.saturating_sub(1).leading_zeros()).clamp(10, WINDOW_LOG);
+    let single = n <= 1 << WINDOW_LOG;
+    // Frame header: the descriptor, a window descriptor unless single
+    // segment, and the content size in the fewest bytes that hold it.
+    let (fcs_flag, fcs): (u8, Vec<u8>) = if single && n < 256 {
+        (0, vec![n as u8])
+    } else if (256..256 + 65536).contains(&n) {
+        (1, ((n - 256) as u16).to_le_bytes().to_vec())
+    } else if u32::try_from(n).is_ok() {
+        (2, (n as u32).to_le_bytes().to_vec())
+    } else {
+        (3, (n as u64).to_le_bytes().to_vec())
+    };
+    out.extend_from_slice(&MAGIC.to_le_bytes());
+    out.push(fcs_flag << 6 | u8::from(single) << 5 | u8::from(checksum) << 2);
+    if !single {
+        // Exponent only: a power-of-two window.
+        out.push(((WINDOW_LOG - 10) << 3) as u8);
+    }
+    out.extend_from_slice(&fcs);
+    let window = if single { n } else { 1 << window_log };
+    let mut m = Matcher::new(Params::of(level), window, n);
+    let (mut seqs, mut lits) = BUFFERS.try_with(Cell::take).unwrap_or_default();
+    let mut start = 0;
+    loop {
+        let end = (start + BLOCK).min(n);
+        let last = end == n;
+        let src = &input[start..end];
+        let rep = m.rep;
+        let header = |kind: u32, size: usize| (u32::from(last) | kind << 1 | (size as u32) << 3).to_le_bytes();
+        seqs.clear();
+        lits.clear();
+        if !src.is_empty() {
+            // Matched even when run-length coded, so later blocks find it.
+            m.block(input, start, end, &mut seqs, &mut lits);
+        }
+        if src.len() > 1 && src.iter().all(|&b| b == src[0]) {
+            m.rep = rep;
+            out.extend_from_slice(&header(1, src.len())[..3]);
+            out.push(src[0]);
+        } else {
+            // The block goes straight after its header, and is stored
+            // instead unless it saves what the reference encoder requires.
+            let at = out.len();
+            out.extend_from_slice(&[0; 3]);
+            let coded = !src.is_empty() && block::compress(&seqs, &lits, out);
+            let size = out.len() - at - 3;
+            if coded && size + block::min_gain(src.len()) < src.len() {
+                out[at..at + 3].copy_from_slice(&header(2, size)[..3]);
+            } else {
+                // Stored, so the decoder sees none of its sequences and
+                // keeps the repeat offsets it had.
+                m.rep = rep;
+                out.truncate(at);
+                out.extend_from_slice(&header(0, src.len())[..3]);
+                out.extend_from_slice(src);
+            }
+        }
+        if last {
+            break;
+        }
+        start = end;
+    }
+    let _ = BUFFERS.try_with(|b| b.set((seqs, lits)));
+    if checksum {
+        out.extend_from_slice(&(xxh64::xxh64(input) as u32).to_le_bytes());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A reproducible byte stream.
+    fn noise(seed: u64, n: usize) -> Vec<u8> {
+        let mut s = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        (0..n)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                (s >> 24) as u8
+            })
+            .collect()
+    }
+
+    /// Buffers that compress the ways image data does, and some that do not.
+    fn shapes(n: usize, seed: u64) -> Vec<Vec<u8>> {
+        let j = noise(seed, n);
+        vec![
+            (0..n).map(|k| ((k / 3) as u32 * 7 / 5) as u8 ^ (j[k] & 3)).collect(),
+            (0..n).map(|k| ((k / 37) % 5) as u8 * 50 + (k % (1 + k / 1000 % 17)) as u8).collect(),
+            (0..n).map(|k| if (k / 300).is_multiple_of(3) { 0 } else { j[k % 700] }).collect(),
+            (0..n).map(|k| j[k] & 0x0F).collect(),
+            j,
+            vec![9; n],
+        ]
+    }
+
+    #[test]
+    fn frames_decode_to_their_input() {
+        for n in [0, 1, 7, 64, 255, 256, 300, 4096, 70_000, 131_072, 131_073, 400_001] {
+            for (k, data) in shapes(n, n as u64).into_iter().enumerate() {
+                for level in [-3, 1, 2, 3, 5, 6, 9, 15] {
+                    for checksum in [false, true] {
+                        let f = encode(&data, level, checksum);
+                        let back = crate::decode_to_vec(&f, usize::MAX).unwrap_or_else(|e| panic!("n {n} shape {k} level {level}: {e:?}"));
+                        assert!(back == data, "n {n} shape {k} level {level}: decoded differs");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compressible_data_shrinks() {
+        let data = &shapes(200_000, 3)[1];
+        let f = encode(data, 3, false);
+        assert!(f.len() < data.len() / 10, "{} of {}", f.len(), data.len());
+        assert!(encode(&vec![0; 100_000], 1, false).len() < 100);
+    }
+
+    #[test]
+    fn frames_in_turn_decode_through_tables_kept() {
+        // The single-probe levels keep a thread's tables from frame to frame,
+        // so each frame here meets the slots of those before it, larger and
+        // smaller, at other levels.
+        for n in [3000, 300, 5000, 64] {
+            for (k, data) in shapes(n, 11).into_iter().enumerate() {
+                for level in [1, 4, 2] {
+                    let f = encode(&data, level, false);
+                    let back = crate::decode_to_vec(&f, usize::MAX).unwrap();
+                    assert!(back == data, "n {n} shape {k} level {level}: decoded differs");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tables_start_over_before_their_slots_overflow() {
+        let data = &shapes(4000, 5)[0];
+        let want = encode(data, 1, false);
+        matcher::set_kept_base(u32::MAX - 1000);
+        assert!(encode(data, 1, false) == want);
+        assert!(encode(data, 1, false) == want);
+    }
+}

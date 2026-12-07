@@ -1,0 +1,57 @@
+[package]
+name = "petunia-remote"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Remote (http/s3/gcs/azure/webdav) byte-range Source for the petunia readers."
+
+[dependencies]
+# The `Source` trait this crate implements. `default-features = false`
+# drops `mmap`: a remote source has no use for a local mapping, and
+# leaving it off keeps this crate buildable on targets without one.
+petunia-core = { path = "../petunia-core", version = "0.1.2", default-features = false }
+
+# Object storage over http(s) / s3 / gcs / azblob / webdav / fs. Same
+# version, same service set, and the same blocking-operator strategy as
+# `petunia-ome-zarr`'s remote store, so a workspace build resolves one
+# copy of OpenDAL. The blocking operator keeps `Source` synchronous -
+# readers stay free of `async`.
+opendal = { version = "0.56.0", features = [
+    "blocking",
+    "internal-tokio-rt",
+    # Transient 5xx / connection resets / stalled ranges are the normal
+    # weather over a network, and failing a whole slide read on one is not
+    # acceptable. Both layers are opt-in per open - see `RemoteOptions`.
+    "layers-retry",
+    "layers-timeout",
+    # Bounds the requests one open keeps in flight, which is on by default.
+    "layers-concurrent-limit",
+    "services-http",
+    "services-s3",
+    "services-gcs",
+    "services-azblob",
+    "services-webdav",
+    "services-fs",
+    # Not because a slide store uses FTP, but because it is one flag and one
+    # match arm, and being asked for it later would cost more than this.
+    "services-ftp",
+] }
+
+# The storage layer's own HTTP client, named here only to build one that
+# sends a `User-Agent`. Same version and features as the storage layer's, so
+# the build resolves one copy.
+reqwest = { version = "0.13", default-features = false }
+
+# Drives the async core of `opendal::blocking::Operator`.
+tokio = { version = "1", features = ["rt-multi-thread"] }
+
+# URL parsing for the scheme -> service dispatch.
+url = "2"
+
+# Percent-decode a URL path before it becomes an OpenDAL key. Already in the
+# graph (`url` depends on it, same authors), and the alternative is
+# hand-rolling escape decoding - a small job that is easy to get subtly wrong
+# on multi-byte sequences.
+percent-encoding = "2"

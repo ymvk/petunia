@@ -1,0 +1,847 @@
+// Whole slide digital image readers, writers, and tools with petunia
+//
+// Copyright (C) 2026 ymvk
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at http://mozilla.org/MPL/2.0/.
+
+//! [`HttpRangeSource`], a [`Source`] that satisfies byte ranges with HTTP range
+//! requests, or the S3 / GCS / Azure / WebDAV equivalent.
+//!
+//! Every petunia reader reads through [`petunia_core::Source`], so a slide
+//! served over the network opens with the same code path as one on disk.
+//!
+//! ```no_run
+//! use std::sync::Arc;
+//! use petunia_core::Source;
+//! use petunia_remote::HttpRangeSource;
+//!
+//! let source: Arc<dyn Source> =
+//!     Arc::new(HttpRangeSource::open("https://example.org/slides/a.svs")?);
+//! // Hand it to any reader's `from_source`, e.g.
+//! // `petunia_svs::Scan::from_source(source)` or
+//! // `petunia_ndpi::Scan::from_source(source)`.
+//! # Ok::<(), petunia_core::Error>(())
+//! ```
+//!
+//! Unlike [`petunia_core::MmapSource`], this source is not zero-copy. Every
+//! [`Source::range`] is a request returning [`std::borrow::Cow::Owned`] bytes.
+//! The trait exists to hide that difference, since readers ask for the ranges
+//! they need and never learn where the bytes came from.
+//!
+//! # Readahead
+//!
+//! [`Source::prefetch`] is honoured. Hinted ranges are fetched concurrently on
+//! the shared runtime and served from a byte-bounded buffer when the real read
+//! arrives. That is how a tile walk over the network overlaps round trips
+//! instead of paying them one at a time. It costs nothing until something
+//! hints, because the buffer starts empty and the read path checks that first.
+//!
+//! Unhinted reads are not one request each either. A read smaller than the
+//! coalesce block is widened to an aligned block and kept, so a reader walking
+//! an IFD chain field by field pays one round trip per block rather than per
+//! read, and a metadata-heavy open costs a handful of requests rather than
+//! hundreds. Both paths go through the same widening; see
+//! `HttpRangeSource::coalesced`.
+//!
+//! # URL schemes
+//!
+//! `file`, `http`, `https`, `s3`, `gs`, `azure`, `webdav`, `webdavs`, `ftp` and
+//! `ftps`. [`operator`] owns the scheme dispatch for every remote consumer in
+//! the workspace, so there is one set of rules and one storage backend.
+
+pub mod operator;
+pub mod options;
+mod throttle;
+
+use std::borrow::Cow;
+use std::collections::VecDeque;
+use std::hash::BuildHasher;
+use std::ops::Range;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+use petunia_core::{Error, Result, Source};
+
+/// Re-exported so consumers can name the storage backend's types without
+/// declaring their own dependency, which keeps exactly one version of it, with
+/// one service-feature set, in the workspace graph.
+pub use opendal;
+
+use opendal::blocking;
+use operator::io_err;
+use options::RetryPolicy;
+use throttle::Throttle;
+
+/// Default readahead budget, in bytes of hinted ranges held at once.
+///
+/// It costs nothing until something calls [`Source::prefetch`], since the
+/// buffer stays empty and the read path only checks that. 32 MiB is several
+/// dozen tiles of compressed bytes, more than a viewport's lookahead and small
+/// beside the decoded pixels.
+const DEFAULT_READAHEAD_BYTES: usize = 32 * 1024 * 1024;
+
+/// The number of hinted ranges that may be in flight at once.
+///
+/// The useful number follows the bandwidth-delay product rather than the core
+/// count. Each outstanding request is one idle socket, so this can exceed the
+/// runtime's worker threads without oversubscribing anything. Eight keeps a
+/// typical link busy without burying a small object store in parallel reads.
+const MAX_INFLIGHT: usize = 8;
+
+/// The longest a read waits for a fetch already on its way to bring its
+/// bytes, before it asks for them itself.
+const INFLIGHT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Reads smaller than this are widened to an aligned block of this size, and
+/// the block is kept.
+///
+/// This is what makes remote metadata usable. A TIFF IFD walk asks for a
+/// handful of bytes at a time, hundreds of times, all within a few tens of
+/// kilobytes, and a DICOM element walk or a marker scan does the same. One
+/// request each is one round trip each. Fetching 256 KiB once and answering all
+/// of them from it turns that into a single request.
+///
+/// The size balances two costs. It is large enough that a whole IFD chain
+/// usually lands in one or two blocks, and small enough that widening a stray
+/// small read wastes a fraction of a megabyte rather than pulling a slide. Tile
+/// reads are larger than this and take the direct path untouched.
+const DEFAULT_COALESCE_BLOCK: usize = 256 * 1024;
+
+/// A range the caller said it was about to read, and the bytes if they have
+/// arrived.
+struct Fetched {
+    start: u64,
+    bytes: Arc<Vec<u8>>,
+}
+
+/// Completed readahead, oldest-first, bounded by bytes.
+///
+/// Scanned linearly rather than kept in an interval tree, because it holds at
+/// most a few dozen entries and a linear scan of those is nothing beside the
+/// round trip it avoids. It is only consulted after an emptiness check, so a
+/// source
+/// nobody hints to pays nothing.
+#[derive(Default)]
+struct Readahead {
+    done: VecDeque<Fetched>,
+    used_bytes: usize,
+    /// Ranges a spawned task is currently fetching, so a second hint for the
+    /// same range does not start a second request.
+    inflight: Vec<Range<u64>>,
+}
+
+impl Readahead {
+    /// The bytes for `[offset, offset + len)` when one completed fetch covers
+    /// the whole request.
+    ///
+    /// Partial coverage counts as a miss, because stitching across entries
+    /// would cost more than the read it replaces.
+    fn covering(&self, offset: u64, len: usize) -> Option<Vec<u8>> {
+        let end = offset.checked_add(len as u64)?;
+        self.done.iter().find_map(|f| {
+            let f_end = f.start + f.bytes.len() as u64;
+            (f.start <= offset && end <= f_end).then(|| {
+                let lo = (offset - f.start) as usize;
+                f.bytes[lo..lo + len].to_vec()
+            })
+        })
+    }
+
+    /// Whether one completed fetch covers `[offset, offset + len)`, without
+    /// copying the bytes out as [`Readahead::covering`] does.
+    fn covers(&self, offset: u64, len: usize) -> bool {
+        let Some(end) = offset.checked_add(len as u64) else { return false };
+        self.done.iter().any(|f| f.start <= offset && end <= f.start + f.bytes.len() as u64)
+    }
+
+    /// Whether a fetch on its way will cover `[offset, end)`.
+    fn awaited(&self, offset: u64, end: u64) -> bool {
+        self.inflight.iter().any(|f| f.start <= offset && end <= f.end)
+    }
+
+    /// Take `start..end` off the fetches on their way.
+    fn landed(&mut self, start: u64, end: u64) {
+        if let Some(i) = self.inflight.iter().position(|f| f.start == start && f.end == end) {
+            self.inflight.swap_remove(i);
+        }
+    }
+
+    fn insert(&mut self, start: u64, bytes: Arc<Vec<u8>>, budget: usize) {
+        let n = bytes.len();
+        // Two fetches of one block can land; the second has nothing to add.
+        if n > budget || self.covers(start, n) {
+            return;
+        }
+        while self.used_bytes + n > budget {
+            match self.done.pop_front() {
+                Some(old) => self.used_bytes = self.used_bytes.saturating_sub(old.bytes.len()),
+                None => break,
+            }
+        }
+        self.used_bytes += n;
+        self.done.push_back(Fetched { start, bytes });
+    }
+}
+
+/// A slide addressed by URL, read through ranged requests.
+///
+/// `Send + Sync`, so the readers' `par_tiles` workers can fetch different
+/// ranges concurrently exactly as they index a local mapping.
+pub struct HttpRangeSource {
+    op: blocking::Operator,
+    /// Async handle for spawned readahead, sharing the blocking handle's
+    /// configuration and connection pool, since both wrap one built operator.
+    async_op: opendal::Operator,
+    /// Object key relative to the operator's root (the URL's last segment).
+    key: String,
+    /// Content length, resolved once at open so `len()` costs nothing.
+    len: u64,
+    url: String,
+    /// What has been fetched ahead and what is on its way, with the signal
+    /// a fetch gives when it lands, for a read waiting on it.
+    readahead: Arc<(Mutex<Readahead>, Condvar)>,
+    readahead_budget: usize,
+    coalesce_block: usize,
+    /// The adaptive cap on requests in flight, `None` for no cap.
+    throttle: Option<Arc<Throttle>>,
+    /// How a refused or failed request is retried, `None` for not at all.
+    retry: Option<RetryPolicy>,
+}
+
+impl HttpRangeSource {
+    /// Open the object `url` points at and stat it for its size.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidFormat`] for an unparseable URL or one with no object
+    /// name, [`Error::UnsupportedFormat`] for an unknown scheme, and
+    /// [`Error::Io`] when the object can't be reached or stat'd.
+    pub fn open(url: &str) -> Result<Self> {
+        Self::open_with(url, &options::RemoteOptions::default())
+    }
+
+    /// [`HttpRangeSource::open`] with explicit credentials / retry / timeouts.
+    ///
+    /// `max_requests` is the start and the ceiling of an adaptive window. A
+    /// request the server refuses as more than it takes halves the window,
+    /// and is retried after a backoff when `retry` allows, so the source slows
+    /// to the rate the server serves instead of failing at it.
+    ///
+    /// # Errors
+    ///
+    /// As [`HttpRangeSource::open`].
+    pub fn open_with(url: &str, opts: &options::RemoteOptions) -> Result<Self> {
+        // The object's own name is the key; the operator is rooted at its
+        // parent directory. `operator` owns that split so this source and the
+        // zarr store agree on every service's `root` semantics. The source
+        // limits and retries its own requests, so that each refusal reaches
+        // the window, and the operator does neither.
+        let bare = options::RemoteOptions { retry: None, max_requests: None, ..opts.clone() };
+        let access = operator::object_operator_with(url, &bare)?;
+        let throttle = opts.max_requests.map(Throttle::new);
+
+        let len = throttled(throttle.as_ref(), opts.retry, || access.blocking.stat(&access.key))
+            .map_err(|e| io_err(format!("cannot stat {url}: {e}")))?
+            .content_length();
+
+        Ok(HttpRangeSource {
+            op: access.blocking,
+            async_op: access.asynchronous,
+            key: access.key,
+            len,
+            url: url.to_string(),
+            readahead: Arc::default(),
+            readahead_budget: DEFAULT_READAHEAD_BYTES,
+            coalesce_block: DEFAULT_COALESCE_BLOCK,
+            throttle,
+            retry: opts.retry,
+        })
+    }
+
+    /// The URL this source was opened from.
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// Set how many bytes of hinted readahead this source may hold.
+    ///
+    /// `0` disables readahead, so [`Source::prefetch`] becomes a no-op and
+    /// every read is its own request. Raising it only matters when something
+    /// calls `prefetch`.
+    #[must_use]
+    pub fn with_readahead_budget(mut self, bytes: usize) -> Self {
+        self.readahead_budget = bytes;
+        self
+    }
+
+    /// Set the block size small reads are widened to.
+    ///
+    /// `0` disables coalescing, so every read is exactly the range asked for.
+    #[must_use]
+    pub fn with_coalesce_block(mut self, bytes: usize) -> Self {
+        self.coalesce_block = bytes;
+        self
+    }
+
+    /// Bytes currently held as completed readahead.
+    pub fn readahead_bytes(&self) -> usize {
+        self.readahead
+            .0
+            .lock()
+            .expect("readahead poisoned")
+            .used_bytes
+    }
+
+    /// The aligned block a read of `[offset, end)` fetches, or `None` when the
+    /// read is big enough to stand on its own.
+    ///
+    /// Both the read path and the hint path go through this, which is what
+    /// makes them agree. If `range` widened a small read to an aligned block
+    /// while `prefetch` fetched the caller's exact range, a hint could not serve
+    /// the read that followed it. The read would look for a block the hint had
+    /// never fetched, fetch it itself, and leave the hint's request paid for
+    /// nothing, so hinting would issue more requests than not hinting.
+    fn coalesced(&self, offset: u64, end: u64) -> Option<(u64, u64)> {
+        let len = end.saturating_sub(offset);
+        if self.coalesce_block == 0 || len >= self.coalesce_block as u64 {
+            return None;
+        }
+        let block = self.coalesce_block as u64;
+        let start = offset - (offset % block);
+        // Round the *end* up too, not just the start down. A read that begins
+        // late in one block can finish inside the next, and a single
+        // `start + block` window would then be short.
+        let stop = end.div_ceil(block).saturating_mul(block).min(self.len);
+        (stop >= end && stop > start).then_some((start, stop))
+    }
+
+    /// Fetch `[start, end)` synchronously, with no widening or buffering.
+    fn fetch(&self, start: u64, end: u64) -> Result<Vec<u8>> {
+        let opts = opendal::options::ReadOptions {
+            range: (start..end).into(),
+            ..Default::default()
+        };
+        let buf = throttled(self.throttle.as_ref(), self.retry, || self.op.read_options(&self.key, opts.clone()))
+            .map_err(|e| io_err(format!("range [{start}..{end}) of {}: {e}", self.url)))?;
+        let bytes = buf.to_vec();
+        let want = (end - start) as usize;
+        if bytes.len() != want {
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!(
+                    "range [{start}..{end}) of {} returned {} bytes, expected {want} \
+                     (server may not honour Range requests)",
+                    self.url,
+                    bytes.len()
+                ),
+            )));
+        }
+        Ok(bytes)
+    }
+}
+
+/// Run `request` in a place in `throttle`'s window, and retry a refusal or
+/// another temporary failure after a backoff as `retry` allows.
+fn throttled<T>(
+    throttle: Option<&Arc<Throttle>>,
+    retry: Option<RetryPolicy>,
+    mut request: impl FnMut() -> opendal::Result<T>,
+) -> opendal::Result<T> {
+    let mut attempt = 0;
+    loop {
+        let slot = throttle.map(Throttle::acquire);
+        let error = match request() {
+            Ok(value) => {
+                if let Some(slot) = slot {
+                    slot.served();
+                }
+                return Ok(value);
+            }
+            Err(e) => e,
+        };
+        let temporary = error.is_temporary();
+        if let Some(slot) = slot
+            && temporary
+        {
+            slot.refused();
+        }
+        match retry {
+            Some(policy) if temporary && attempt < policy.max_times => {
+                std::thread::sleep(backoff(&policy, attempt));
+                attempt += 1;
+            }
+            _ => return Err(error),
+        }
+    }
+}
+
+/// The wait before retry `attempt`, doubling from the policy's floor to its
+/// ceiling. With jitter it is between half and all of that, so requests
+/// refused together do not all ask again together.
+fn backoff(policy: &RetryPolicy, attempt: usize) -> Duration {
+    let delay = policy.min_delay.saturating_mul(1 << attempt.min(16)).min(policy.max_delay);
+    if !policy.jitter {
+        return delay;
+    }
+    let unit = std::collections::hash_map::RandomState::new().hash_one(attempt) as f64 / u64::MAX as f64;
+    delay.mul_f64(0.5 + 0.5 * unit)
+}
+
+impl std::fmt::Debug for HttpRangeSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpRangeSource")
+            .field("url", &self.url)
+            .field("len", &self.len)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Source for HttpRangeSource {
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn range(&self, offset: u64, len: usize) -> Result<Cow<'_, [u8]>> {
+        let end = offset
+            .checked_add(len as u64)
+            .ok_or_else(|| Error::Parse(format!("offset {offset} + {len} overflows")))?;
+        if end > self.len {
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!(
+                    "read [{offset}..{end}) past end of {} (len {})",
+                    self.url, self.len
+                ),
+            )));
+        }
+        if len == 0 {
+            // A zero-length range request is meaningless over HTTP, and
+            // servers disagree about what to return for one.
+            return Ok(Cow::Owned(Vec::new()));
+        }
+        // A small read is widened to an aligned block and kept, so the burst
+        // of neighbouring small reads that always follows costs nothing.
+        let block = self.coalesced(offset, end).filter(|_| self.readahead_budget > 0);
+        let (held, landed) = &*self.readahead;
+        {
+            let mut ra = held.lock().expect("readahead poisoned");
+            // Guarded so a source nobody hints to pays one branch, not a scan.
+            if !ra.done.is_empty() || !ra.inflight.is_empty() {
+                // A fetch that will cover these bytes may be on its way, a
+                // hint's or another thread's read of the same block: wait
+                // for it, where asking again would fetch the bytes twice.
+                // The wait is bounded, so a fetch that never lands costs
+                // this read a delay and not its answer.
+                let deadline = std::time::Instant::now() + INFLIGHT_WAIT;
+                loop {
+                    if let Some(bytes) = ra.covering(offset, len) {
+                        return Ok(Cow::Owned(bytes));
+                    }
+                    let left = deadline.saturating_duration_since(std::time::Instant::now());
+                    if !ra.awaited(offset, end) || left.is_zero() {
+                        break;
+                    }
+                    ra = landed.wait_timeout(ra, left).expect("readahead poisoned").0;
+                }
+            }
+            // This read's own block is now on its way, for the next reader.
+            if let Some((start, stop)) = block {
+                ra.inflight.push(start..stop);
+            }
+        }
+        if let Some((start, stop)) = block {
+            let fetched = self.fetch(start, stop).map(Arc::new);
+            {
+                let mut ra = held.lock().expect("readahead poisoned");
+                ra.landed(start, stop);
+                if let Ok(bytes) = &fetched {
+                    ra.insert(start, Arc::clone(bytes), self.readahead_budget);
+                }
+            }
+            landed.notify_all();
+            let lo = (offset - start) as usize;
+            return Ok(Cow::Owned(fetched?[lo..lo + len].to_vec()));
+        }
+        Ok(Cow::Owned(self.fetch(offset, end)?))
+    }
+
+    /// Start the hinted ranges fetching concurrently, so the reads that follow
+    /// find them already in hand.
+    ///
+    /// This is where petunia hides network latency without any `async` in the
+    /// reader. Each range becomes a task on the shared runtime, so N round
+    /// trips overlap instead of running one at a time behind N blocking `range`
+    /// calls. Nothing here blocks and nothing here can fail, and a hint that
+    /// never lands means the read pays what it would have anyway.
+    ///
+    /// Ranges already held, already in flight, past EOF, or larger than the
+    /// whole budget are skipped, and at most eight are started per call.
+    fn prefetch(&self, ranges: &[Range<u64>]) {
+        if self.readahead_budget == 0 || ranges.is_empty() {
+            return;
+        }
+        let handle = operator::runtime_handle();
+        let mut started = 0usize;
+        for r in ranges {
+            if started >= MAX_INFLIGHT {
+                break;
+            }
+            let (start, end) = (r.start, r.end.min(self.len));
+            if start >= end {
+                continue;
+            }
+            // Fetch the same block the read will ask for, not the caller's
+            // exact range - see `coalesced`.
+            let (start, end) = self.coalesced(start, end).unwrap_or((start, end));
+            let len = (end - start) as usize;
+            if len > self.readahead_budget {
+                continue;
+            }
+            let slot = {
+                let mut ra = self.readahead.0.lock().expect("readahead poisoned");
+                if ra.covers(start, len) || ra.awaited(start, end) {
+                    continue;
+                }
+                // A hint never waits for the window; one that finds it full
+                // is dropped, and the read it stood for pays its own way.
+                let slot = match &self.throttle {
+                    Some(throttle) => match throttle.try_acquire() {
+                        Some(slot) => Some(slot),
+                        None => break,
+                    },
+                    None => None,
+                };
+                ra.inflight.push(start..end);
+                slot
+            };
+
+            let op = self.async_op.clone();
+            let key = self.key.clone();
+            let permit = slot;
+            let slot = Arc::clone(&self.readahead);
+            let budget = self.readahead_budget;
+            handle.spawn(async move {
+                let opts = opendal::options::ReadOptions {
+                    range: (start..end).into(),
+                    ..Default::default()
+                };
+                let fetched = op.read_options(&key, opts).await;
+                match (permit, &fetched) {
+                    (Some(permit), Ok(_)) => permit.served(),
+                    (Some(permit), Err(e)) if e.is_temporary() => permit.refused(),
+                    _ => {}
+                }
+                {
+                    let mut ra = slot.0.lock().expect("readahead poisoned");
+                    ra.landed(start, end);
+                    // A failed hint is dropped silently: the caller is required
+                    // to issue the real read regardless, and that read reports
+                    // the error with the context this task doesn't have.
+                    if let Ok(buf) = fetched {
+                        let bytes = buf.to_vec();
+                        if bytes.len() == (end - start) as usize {
+                            ra.insert(start, Arc::new(bytes), budget);
+                        }
+                    }
+                }
+                // Landed or failed, a read waiting on this fetch goes on.
+                slot.1.notify_all();
+            });
+            started += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_unknown_scheme() {
+        // `sftp` is deliberately *not* ftp: ftp is supported, and a scheme one
+        // character away from a supported one is the case most likely to be
+        // mis-dispatched.
+        let err = HttpRangeSource::open("sftp://example.org/a.svs").expect_err("scheme");
+        assert!(matches!(err, Error::UnsupportedFormat(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn rejects_url_without_an_object_name() {
+        let err = HttpRangeSource::open("https://example.org/slides/").expect_err("no object");
+        assert!(matches!(err, Error::InvalidFormat(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn rejects_unparseable_url() {
+        assert!(HttpRangeSource::open("not a url").is_err());
+    }
+
+    /// The `file` scheme needs no network, so the whole open -> stat -> range
+    /// path is exercisable in a unit test.
+    ///
+    /// It also pins the headline property, that this source hands back owned
+    /// bytes where `MmapSource` borrows.
+    #[test]
+    fn file_scheme_round_trips_and_returns_owned_bytes() {
+        let path = std::env::temp_dir().join(format!("petunia-remote-{}.bin", std::process::id()));
+        std::fs::write(&path, b"petunia remote range source").expect("write fixture");
+
+        let url = format!("file://{}", path.display());
+        let src = HttpRangeSource::open(&url).expect("open");
+        assert_eq!(src.len(), 27);
+        assert_eq!(src.url(), url);
+
+        let got = src.range(8, 6).expect("range");
+        assert!(
+            matches!(got, Cow::Owned(_)),
+            "a fetching source owns its bytes"
+        );
+        assert_eq!(&*got, b"remote");
+
+        // Same error contract as the local sources: past EOF is an error.
+        assert!(src.range(24, 8).is_err());
+        assert!(src.range(u64::MAX - 1, 8).is_err());
+        assert!(src.range(27, 0).expect("empty range at eof").is_empty());
+
+        let mut buf = [0u8; 6];
+        src.read_at(8, &mut buf).expect("read_at");
+        assert_eq!(&buf, b"remote");
+
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+// `prefetch` takes a *slice of ranges*, so `&[1000..2000]` - one range - is
+// exactly right. clippy's `single_range_in_vec_init` assumes the `vec![0..n]`
+// "did you mean a collected range?" mistake, which does not apply here.
+#[allow(clippy::single_range_in_vec_init)]
+mod readahead_tests {
+    use super::*;
+
+    /// Write a fixture and return `(path, file:// url)`.
+    fn fixture(tag: &str, bytes: &[u8]) -> (std::path::PathBuf, String) {
+        let path = std::env::temp_dir().join(format!(
+            "petunia-readahead-{tag}-{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&path, bytes).expect("write fixture");
+        let url = format!("file://{}", path.display());
+        (path, url)
+    }
+
+    /// Block until `f` holds or the deadline passes.
+    ///
+    /// The hint is asynchronous by design, so a test that asserts on its effect
+    /// has to wait for it, though it must not wait forever, or a regression
+    /// becomes a hang.
+    fn wait_for(mut f: impl FnMut() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if f() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        false
+    }
+
+    /// A hinted range must land in the readahead buffer and then satisfy the
+    /// real read with the same bytes the uncached path would return.
+    ///
+    /// The hint buffers a whole aligned block rather than the caller's exact
+    /// range, and the next test pins why. A hint that fetched only what was
+    /// asked for could never serve the read that followed, which widens the
+    /// same way.
+    #[test]
+    fn a_hinted_range_is_fetched_and_then_served() {
+        let data: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        let (path, url) = fixture("hit", &data);
+        let src = HttpRangeSource::open(&url)
+            .expect("open")
+            .with_coalesce_block(1024);
+
+        assert_eq!(src.readahead_bytes(), 0, "nothing buffered before a hint");
+        src.prefetch(&[1000..2000]);
+        // 1000..2000 widens to the aligned blocks 0..1024 and 1024..2048.
+        assert!(
+            wait_for(|| src.readahead_bytes() == 2048),
+            "hinted range never landed (buffered {} bytes)",
+            src.readahead_bytes()
+        );
+
+        // Served from the buffer, and identical to the file.
+        let got = src.range(1200, 300).expect("range");
+        assert_eq!(&*got, &data[1200..1500]);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The hint and the read must agree on the range, not just the offset.
+    ///
+    /// If `range` widened a small read to an aligned block while `prefetch`
+    /// fetched the caller's exact range, the read would look for a block the
+    /// hint had never fetched and go to the network anyway, paying for both.
+    /// Nothing local observes that, and over HTTP a hinted pan then costs
+    /// *more* requests than an unhinted one.
+    #[test]
+    fn a_hint_covers_the_block_the_read_will_ask_for() {
+        let data: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        let (path, url) = fixture("agree", &data);
+        let src = HttpRangeSource::open(&url)
+            .expect("open")
+            .with_coalesce_block(1024);
+
+        // A tile-sized hint well inside one block.
+        src.prefetch(&[1100..1200]);
+        assert!(
+            wait_for(|| src.readahead_bytes() == 1024),
+            "hint did not widen to the block a read would use (buffered {})",
+            src.readahead_bytes()
+        );
+
+        // The read finds it, and - the actual point - reading a *different*
+        // offset in the same block finds it too. That neighbour reuse is what
+        // makes a walk cost one request per block instead of one per tile.
+        assert_eq!(&*src.range(1100, 100).expect("hinted"), &data[1100..1200]);
+        assert_eq!(&*src.range(1500, 64).expect("neighbour"), &data[1500..1564]);
+        assert_eq!(
+            src.readahead_bytes(),
+            1024,
+            "a read inside a hinted block fetched again"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Everything the hint cannot help with must fall through to a real read
+    /// rather than return wrong bytes. Two shapes qualify, a request the buffer
+    /// only partly covers and one outside it entirely.
+    #[test]
+    fn partial_and_uncovered_requests_fall_through_correctly() {
+        let data: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        let (path, url) = fixture("miss", &data);
+        // Coalescing off, so the hint buffers exactly 1000..2000 and the
+        // partial-coverage rule is what is under test rather than block
+        // alignment.
+        let src = HttpRangeSource::open(&url)
+            .expect("open")
+            .with_coalesce_block(0);
+        src.prefetch(&[1000..2000]);
+        assert!(wait_for(|| src.readahead_bytes() == 1000));
+
+        // Straddles the end of the buffered range.
+        assert_eq!(&*src.range(1900, 300).expect("straddle"), &data[1900..2200]);
+        // Nowhere near it.
+        assert_eq!(&*src.range(0, 64).expect("before"), &data[0..64]);
+        // Exactly the buffered range.
+        assert_eq!(&*src.range(1000, 1000).expect("exact"), &data[1000..2000]);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The hint is advisory, so nonsense ranges must be dropped quietly, never
+    /// panic, and never poison later reads.
+    #[test]
+    fn out_of_range_and_oversized_hints_are_ignored() {
+        let data = vec![9u8; 512];
+        let (path, url) = fixture("bad", &data);
+        let src = HttpRangeSource::open(&url)
+            .expect("open")
+            .with_readahead_budget(256);
+
+        src.prefetch(&[]);
+        src.prefetch(&[600..700]); // wholly past EOF
+        src.prefetch(&[400..u64::MAX]); // clamped to EOF, then too big for the budget
+        src.prefetch(&[100..100]); // empty
+        src.prefetch(&[0..400]); // larger than the 256-byte budget
+
+        assert_eq!(&*src.range(0, 512).expect("read still works"), &data[..]);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A zero budget makes hints do nothing while reads still work.
+    #[test]
+    fn a_zero_budget_disables_readahead() {
+        let data = vec![3u8; 256];
+        let (path, url) = fixture("off", &data);
+        let src = HttpRangeSource::open(&url)
+            .expect("open")
+            .with_readahead_budget(0);
+        src.prefetch(&[0..128]);
+        // Nothing to wait for - assert it stays empty rather than racing.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(src.readahead_bytes(), 0);
+        assert_eq!(&*src.range(0, 128).expect("range"), &data[0..128]);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Many threads reading small ranges of one block at once all get their
+    /// bytes, and the block is kept once, however their fetches fall.
+    #[test]
+    fn concurrent_reads_of_one_block_keep_one_copy() {
+        let data: Vec<u8> = (0..8192u32).map(|i| (i * 7 % 253) as u8).collect();
+        let (path, url) = fixture("flight", &data);
+        for _ in 0..20 {
+            let src = Arc::new(HttpRangeSource::open(&url).expect("open").with_coalesce_block(1024));
+            let readers: Vec<_> = (0..8u64)
+                .map(|t| {
+                    let (src, data) = (Arc::clone(&src), data.clone());
+                    std::thread::spawn(move || {
+                        for k in 0..16u64 {
+                            let at = 2048 + (t * 37 + k * 11) % 1000;
+                            assert_eq!(&*src.range(at, 16).expect("range"), &data[at as usize..at as usize + 16]);
+                        }
+                    })
+                })
+                .collect();
+            for r in readers {
+                r.join().expect("a reader");
+            }
+            assert_eq!(src.readahead_bytes(), 1024, "one copy of the one block read");
+            let ra = src.readahead.0.lock().unwrap();
+            assert!(ra.inflight.is_empty(), "nothing left on its way");
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A fetch that lands twice is kept once.
+    #[test]
+    fn a_block_inserted_twice_is_counted_once() {
+        let mut ra = Readahead::default();
+        ra.insert(1024, Arc::new(vec![1u8; 1024]), 1 << 20);
+        ra.insert(1024, Arc::new(vec![1u8; 1024]), 1 << 20);
+        ra.insert(1100, Arc::new(vec![1u8; 100]), 1 << 20);
+        assert_eq!((ra.done.len(), ra.used_bytes), (1, 1024));
+        assert!(ra.covers(1500, 500) && !ra.covers(1500, 600) && !ra.covers(1000, 100));
+        ra.inflight.push(4096..8192);
+        assert!(ra.awaited(5000, 6000) && !ra.awaited(4000, 5000));
+        ra.landed(4096, 8192);
+        assert!(!ra.awaited(5000, 6000));
+    }
+
+    /// Hinting the same range repeatedly must not stack up requests or grow
+    /// the buffer past one copy.
+    #[test]
+    fn repeated_hints_for_one_range_are_deduplicated() {
+        let data = vec![5u8; 4096];
+        let (path, url) = fixture("dedup", &data);
+        let src = HttpRangeSource::open(&url)
+            .expect("open")
+            .with_coalesce_block(0);
+        for _ in 0..10 {
+            src.prefetch(&[0..1024]);
+        }
+        assert!(wait_for(|| src.readahead_bytes() == 1024));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(
+            src.readahead_bytes(),
+            1024,
+            "the same range was buffered more than once"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+}

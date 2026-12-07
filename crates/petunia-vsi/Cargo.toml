@@ -1,0 +1,22 @@
+[package]
+name = "petunia-vsi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Self-contained reader for Olympus VSI (.vsi + .ets) whole-slide images."
+
+[dependencies]
+# `mmap` is stated explicitly: a VSI is a header file plus a sibling directory
+# of tile files, and every one of them is opened through
+# `petunia_core::MmapSource` by path. This reader does not build without it.
+petunia-core = { path = "../petunia-core", version = "0.1.2", features = ["mmap"] }
+
+# Every `.ets` tile is a standalone JPEG 2000 codestream (SOC + SIZ, one J2K
+# tile, ICT + 9/7 irreversible). The whole pixel path is this decoder; nothing
+# else in the format needs a codec.
+petunia-jpeg2000 = { path = "../petunia-jpeg2000", version = "0.1.2" }
+# The tile adapter over that decoder, shared with the other readers that
+# store JPEG 2000 tiles.
+petunia-codec = { path = "../petunia-codec", version = "0.1.2", features = ["jpeg2000"] }

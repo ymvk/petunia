@@ -1,0 +1,602 @@
+// Whole slide digital image readers, writers, and tools with petunia
+//
+// Copyright (C) 2026 ymvk
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at http://mozilla.org/MPL/2.0/.
+
+//! DEFLATE and zlib inflate, plus the one place petunia deflates.
+//!
+//! Covers TIFF Deflate (compression `8`) and Adobe Deflate (`32946`), both
+//! zlib-wrapped, and the raw headerless variant some producers emit. Both
+//! decode whole, with the stream and a buffer for its output in hand at once.
+//! That suits tiles and strips, whose decoded size is known before they are
+//! read.
+
+use petunia_core::{Error, Result};
+
+mod inflate;
+use inflate::Fail;
+
+/// How a DEFLATE stream is wrapped.
+#[derive(Clone, Copy)]
+enum Wrap {
+    /// A two-byte zlib header before the stream and its Adler-32 checksum
+    /// after (RFC 1950).
+    Zlib,
+    /// The bare stream.
+    Raw,
+}
+
+/// Decode the `wrap` stream `input` into `out`, returning the bytes written.
+fn decode(input: &[u8], out: &mut [u8], wrap: Wrap) -> std::result::Result<usize, Fail> {
+    let Wrap::Zlib = wrap else {
+        return Ok(inflate::inflate(input, out)?.1);
+    };
+    let &[cmf, flg, ..] = input else {
+        return Err(Fail::Malformed("no zlib header"));
+    };
+    if cmf & 0x0f != 8 || cmf >> 4 > 7 || (u16::from(cmf) << 8 | u16::from(flg)) % 31 != 0 {
+        return Err(Fail::Malformed("not a zlib header"));
+    }
+    if flg & 0x20 != 0 {
+        return Err(Fail::Malformed("the stream needs a preset dictionary"));
+    }
+    let (end, n) = inflate::inflate(&input[2..], out)?;
+    let check = input.get(2 + end..2 + end + 4).ok_or(Fail::Malformed("the stream stops before its checksum"))?;
+    if u32::from_be_bytes(check.try_into().expect("four bytes")) != inflate::adler32(&out[..n]) {
+        return Err(Fail::Malformed("the checksum does not match"));
+    }
+    Ok(n)
+}
+
+/// The error for `fail`, with `room` the bytes the output had.
+fn error(wrap: Wrap, fail: Fail, room: usize) -> Error {
+    let kind = match wrap {
+        Wrap::Zlib => "zlib",
+        Wrap::Raw => "raw",
+    };
+    let what = match fail {
+        Fail::Full => format!("the stream holds more than {room} bytes"),
+        Fail::Malformed(what) => what.to_string(),
+    };
+    Error::Decode(format!("deflate ({kind}): {what}").into())
+}
+
+/// The most a decode grows its buffer to past the size it was asked for,
+/// 1 GiB. A stream that holds more is refused: a few megabytes of DEFLATE can
+/// claim a thousand times as many, and a caller with a use for that much
+/// knows the size and asks for it.
+const GROWTH_LIMIT: usize = 1 << 30;
+
+/// Decode `input` into a buffer of `size` bytes, doubling it while the stream
+/// holds more, and trimmed to what it held.
+fn decode_vec(input: &[u8], size: usize, wrap: Wrap) -> Result<Vec<u8>> {
+    decode_vec_within(input, size, wrap, GROWTH_LIMIT)
+}
+
+/// [`decode_vec`], growing to no more than `limit` bytes, or `size` where
+/// that is more.
+fn decode_vec_within(input: &[u8], size: usize, wrap: Wrap, limit: usize) -> Result<Vec<u8>> {
+    // No DEFLATE stream holds more than 1032 times its own length: its
+    // longest match is 258 bytes, and takes two bits at the least. So a
+    // size past that, which a damaged file may state, is not set aside.
+    let possible = input.len().saturating_mul(1032).saturating_add(4096);
+    let most = possible.min(limit.max(size));
+    let mut size = size.min(possible);
+    loop {
+        let mut out = vec![0u8; size];
+        match decode(input, &mut out, wrap) {
+            Ok(n) => {
+                out.truncate(n);
+                return Ok(out);
+            }
+            Err(Fail::Full) if size < most => size = size.saturating_mul(2).max(4096).min(most),
+            Err(fail) => return Err(error(wrap, fail, size)),
+        }
+    }
+}
+
+/// Inflate a zlib-wrapped DEFLATE stream, verifying its Adler-32 checksum.
+///
+/// # Errors
+///
+/// [`Error::Decode`] when the stream is malformed or fails its checksum.
+pub fn inflate_zlib(input: &[u8]) -> Result<Vec<u8>> {
+    decode_vec(input, input.len().saturating_mul(4), Wrap::Zlib)
+}
+
+/// Inflate a raw, headerless DEFLATE stream.
+///
+/// # Errors
+///
+/// [`Error::Decode`] when the stream is malformed.
+pub fn inflate_raw(input: &[u8]) -> Result<Vec<u8>> {
+    decode_vec(input, input.len().saturating_mul(4), Wrap::Raw)
+}
+
+/// Inflate a zlib-wrapped DEFLATE stream whose decoded length is known.
+///
+/// Decodes into a buffer of exactly `len` bytes, so a stream of the expected
+/// length needs one pass and the result carries no spare capacity. A stream
+/// that decodes to more or fewer bytes comes back at its own length, as from
+/// [`inflate_zlib`], for the caller's size check.
+///
+/// # Errors
+///
+/// [`Error::Decode`] when the stream is malformed or fails its checksum.
+pub fn inflate_zlib_sized(input: &[u8], len: usize) -> Result<Vec<u8>> {
+    decode_vec(input, len, Wrap::Zlib)
+}
+
+/// Inflate a raw, headerless DEFLATE stream whose decoded length is known.
+///
+/// The sized counterpart of [`inflate_raw`], with the contract of
+/// [`inflate_zlib_sized`].
+///
+/// # Errors
+///
+/// [`Error::Decode`] when the stream is malformed.
+pub fn inflate_raw_sized(input: &[u8], len: usize) -> Result<Vec<u8>> {
+    decode_vec(input, len, Wrap::Raw)
+}
+
+/// Inflate a zlib-wrapped DEFLATE stream into `out`, verifying its Adler-32
+/// checksum, and return the bytes written.
+///
+/// # Errors
+///
+/// [`Error::Decode`] when the stream is malformed, fails its checksum, or
+/// holds more than `out.len()` bytes.
+pub fn inflate_zlib_into(input: &[u8], out: &mut [u8]) -> Result<usize> {
+    decode(input, out, Wrap::Zlib).map_err(|fail| error(Wrap::Zlib, fail, out.len()))
+}
+
+/// Inflate a raw, headerless DEFLATE stream into `out` and return the bytes
+/// written.
+///
+/// # Errors
+///
+/// [`Error::Decode`] when the stream is malformed or holds more than
+/// `out.len()` bytes.
+pub fn inflate_raw_into(input: &[u8], out: &mut [u8]) -> Result<usize> {
+    decode(input, out, Wrap::Raw).map_err(|fail| error(Wrap::Raw, fail, out.len()))
+}
+
+/// Deflate into a zlib-wrapped stream, with `level` in `0..=10`.
+///
+/// The only compressing primitive here. A PNG `IDAT` chunk is exactly a zlib
+/// stream, so this lets petunia write a PNG without an image-encoding
+/// dependency.
+pub fn compress_zlib(input: &[u8], level: u8) -> Vec<u8> {
+    miniz_oxide::deflate::compress_to_vec_zlib(input, level.min(10))
+}
+
+/// Deflate into a zlib-wrapped stream appended directly onto `out`, with
+/// `level` in `0..=10`.
+pub fn compress_zlib_into(input: &[u8], level: u8, out: &mut Vec<u8>) {
+    use miniz_oxide::deflate::core::{
+        CompressorOxide, TDEFLFlush, compress_to_output, create_comp_flags_from_zip_params,
+        deflate_flags::TDEFL_WRITE_ZLIB_HEADER,
+    };
+    let flags = create_comp_flags_from_zip_params(i32::from(level.min(10)), 15, 0) | TDEFL_WRITE_ZLIB_HEADER;
+    let mut c = CompressorOxide::new(flags);
+    compress_to_output(&mut c, input, TDEFLFlush::Finish, |chunk| {
+        out.extend_from_slice(chunk);
+        true
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_zlib() {
+        let data: Vec<u8> = (0..4096u32).map(|x| (x * 31) as u8).collect();
+        let comp = miniz_oxide::deflate::compress_to_vec_zlib(&data, 6);
+        assert_eq!(inflate_zlib(&comp).unwrap(), data);
+    }
+
+    /// A stream that holds far more than it is long is decoded while it fits
+    /// the growth limit and refused past it, and a size no stream of its
+    /// length could hold is not set aside.
+    #[test]
+    fn growth_stops_at_the_limit() {
+        let data = vec![0u8; 3 << 20];
+        let comp = compress_zlib(&data, 6);
+        assert!(comp.len() < 8192, "three megabytes of zeros deflate to {} bytes", comp.len());
+        assert_eq!(decode_vec_within(&comp, 16, Wrap::Zlib, 4 << 20).unwrap().len(), data.len());
+        assert_eq!(decode_vec_within(&comp, 16, Wrap::Zlib, 3 << 20).unwrap().len(), data.len(), "exactly the limit");
+        let refused = decode_vec_within(&comp, 16, Wrap::Zlib, 1 << 20);
+        assert!(matches!(refused, Err(Error::Decode(_))), "past the limit");
+        // A size asked for outright is honoured past the limit.
+        assert_eq!(decode_vec_within(&comp, data.len(), Wrap::Zlib, 1 << 20).unwrap().len(), data.len());
+        // A stated size of exabytes is cut to what the stream could hold.
+        assert_eq!(inflate_zlib_sized(&comp, usize::MAX >> 1).unwrap().len(), data.len());
+        // Every stream is within the 1032-fold bound the cut relies on.
+        assert!(data.len() <= comp.len() * 1032 + 4096);
+    }
+
+    #[test]
+    fn sized_matches_unsized() {
+        let data: Vec<u8> = (0..70_000u32).map(|x| (x / 7 * 13) as u8).collect();
+        let z = miniz_oxide::deflate::compress_to_vec_zlib(&data, 6);
+        let r = miniz_oxide::deflate::compress_to_vec(&data, 6);
+        assert_eq!(inflate_zlib_sized(&z, data.len()).unwrap(), data);
+        assert_eq!(inflate_raw_sized(&r, data.len()).unwrap(), data);
+        // A declared length that is too small still decodes the whole stream.
+        assert_eq!(inflate_zlib_sized(&z, 100).unwrap(), data);
+        // One that is too large comes back short.
+        let long = inflate_zlib_sized(&z, data.len() + 9).unwrap();
+        assert_eq!(long, data);
+        assert!(inflate_zlib_sized(b"not deflate", 64).is_err());
+    }
+
+    /// A stream cut short, or whose checksum does not match, is an error, as
+    /// is a declared length far below what the stream holds a reason to grow.
+    #[test]
+    fn zlib_errors_and_growth() {
+        let data: Vec<u8> = (0..300_000u32).map(|x| (x.wrapping_mul(2_654_435_761) >> 20) as u8).collect();
+        let z = miniz_oxide::deflate::compress_to_vec_zlib(&data, 6);
+        assert_eq!(inflate_zlib_sized(&z, 10).unwrap(), data);
+        assert_eq!(inflate_zlib(&z).unwrap(), data);
+        assert!(inflate_zlib(&z[..z.len() / 2]).is_err(), "truncated");
+        let mut bad = z.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 1;
+        assert!(inflate_zlib(&bad).is_err(), "checksum");
+        // Bytes after the stream's end are not part of it.
+        let mut junk = z.clone();
+        junk.extend_from_slice(&[0xAB; 32]);
+        assert_eq!(inflate_zlib_sized(&junk, data.len()).unwrap(), data);
+        // An empty payload.
+        let empty = miniz_oxide::deflate::compress_to_vec_zlib(&[], 6);
+        assert_eq!(inflate_zlib_sized(&empty, 0).unwrap(), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn roundtrip_raw() {
+        let data: Vec<u8> = (0..4096u32).map(|x| (x * 17) as u8).collect();
+        let comp = miniz_oxide::deflate::compress_to_vec(&data, 6);
+        assert_eq!(inflate_raw(&comp).unwrap(), data);
+    }
+
+    /// A deterministic byte source for the test inputs.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    /// Inputs that reach every kind of block and match. They are noise, runs,
+    /// short periods (matches that overlap their own output), text-like words,
+    /// the longest matches, far and near distances, and skewed symbol
+    /// frequencies whose codes run past the tables' primary width.
+    fn inputs() -> Vec<(String, Vec<u8>)> {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let mut out = Vec::new();
+        for len in [0usize, 1, 7, 100, 4095, 70_000, 300_000] {
+            out.push((format!("noise {len}"), (0..len).map(|_| rng.next() as u8).collect()));
+        }
+        out.push(("zeros".into(), vec![0; 100_000]));
+        for period in 1..=17usize {
+            let pattern: Vec<u8> = (0..period).map(|_| rng.next() as u8).collect();
+            out.push((format!("period {period}"), (0..20_000).map(|i| pattern[i % period]).collect()));
+        }
+        let words = ["slide", "tile", "level", "plane", "the", "a", "of", "pyramid", "channel"];
+        let text: Vec<u8> =
+            (0..40_000).flat_map(|_| [words[rng.below(words.len() as u64) as usize].as_bytes(), b" "].concat()).collect();
+        out.push(("text".into(), text));
+        let mut far = Vec::new();
+        while far.len() < 200_000 {
+            if far.len() > 40_000 && rng.below(3) == 0 {
+                let back = 1 + rng.below(32_768.min(far.len() as u64)) as usize;
+                let n = 3 + rng.below(300) as usize;
+                for _ in 0..n {
+                    far.push(far[far.len() - back]);
+                }
+            } else {
+                far.push(rng.next() as u8);
+            }
+        }
+        out.push(("far and near matches".into(), far));
+        // Symbol k about twice as rare as k - 1, so the rarest codes are long.
+        let skewed: Vec<u8> = (0..300_000).map(|_| (rng.next() | 1 << 40).trailing_zeros() as u8).collect();
+        out.push(("skewed".into(), skewed));
+        let mut mixed = Vec::new();
+        for _ in 0..200 {
+            let n = 1 + rng.below(3000) as usize;
+            match rng.below(3) {
+                0 => mixed.extend((0..n).map(|_| rng.next() as u8)),
+                1 => mixed.extend(std::iter::repeat_n(rng.next() as u8, n)),
+                _ => mixed.extend((0..n).map(|i| (i % 7) as u8)),
+            }
+        }
+        out.push(("mixed".into(), mixed));
+        out
+    }
+
+    /// `data` deflated with compressor `flags`, flushing every `flush_every`
+    /// bytes with `flush` when given.
+    fn deflate_with(data: &[u8], flags: u32, flush_every: Option<(usize, TDEFLFlush)>) -> Vec<u8> {
+        let mut c = CompressorOxide::new(flags);
+        let mut out = Vec::new();
+        let step = flush_every.map_or(data.len().max(1), |(n, _)| n);
+        let mut chunks = data.chunks(step).peekable();
+        if chunks.peek().is_none() {
+            let (status, _) = compress_to_output(&mut c, &[], TDEFLFlush::Finish, |b| {
+                out.extend_from_slice(b);
+                true
+            });
+            assert_eq!(status, TDEFLStatus::Done);
+            return out;
+        }
+        while let Some(chunk) = chunks.next() {
+            let flush = if chunks.peek().is_none() { TDEFLFlush::Finish } else { flush_every.map_or(TDEFLFlush::None, |(_, f)| f) };
+            let (status, used) = compress_to_output(&mut c, chunk, flush, |b| {
+                out.extend_from_slice(b);
+                true
+            });
+            assert!(matches!(status, TDEFLStatus::Okay | TDEFLStatus::Done), "{status:?}");
+            assert_eq!(used, chunk.len());
+        }
+        out
+    }
+
+    use miniz_oxide::deflate::core::deflate_flags::{TDEFL_FORCE_ALL_STATIC_BLOCKS, TDEFL_WRITE_ZLIB_HEADER};
+    use miniz_oxide::deflate::core::{
+        CompressorOxide, TDEFLFlush, TDEFLStatus, compress_to_output, create_comp_flags_from_zip_params,
+    };
+
+    /// Every input, at every level, with fixed codes only, with sync and full
+    /// flushes (empty stored blocks and a reset window mid-stream), zlib and
+    /// raw, decodes to itself through every entry point.
+    #[test]
+    fn decodes_every_encoding() {
+        for (name, data) in inputs() {
+            let mut encodings = Vec::new();
+            for level in 0..=10 {
+                encodings.push((format!("level {level}"), create_comp_flags_from_zip_params(level, -15, 0), None));
+            }
+            let base = create_comp_flags_from_zip_params(6, -15, 0);
+            encodings.push(("fixed codes".into(), base | TDEFL_FORCE_ALL_STATIC_BLOCKS, None));
+            encodings.push(("rle".into(), create_comp_flags_from_zip_params(6, -15, 3), None));
+            encodings.push(("sync flushes".into(), base, Some((997, TDEFLFlush::Sync))));
+            encodings.push(("full flushes".into(), base, Some((5000, TDEFLFlush::Full))));
+            for (how, flags, flush) in encodings {
+                let raw = deflate_with(&data, flags, flush);
+                let zlib = deflate_with(&data, flags | TDEFL_WRITE_ZLIB_HEADER, flush);
+                let what = format!("{name}, {how}");
+                assert_eq!(miniz_oxide::inflate::decompress_to_vec(&raw).unwrap(), data, "oracle: {what}");
+                assert_eq!(inflate_raw_sized(&raw, data.len()).unwrap(), data, "raw sized: {what}");
+                assert_eq!(inflate_raw(&raw).unwrap(), data, "raw: {what}");
+                assert_eq!(inflate_zlib_sized(&zlib, data.len()).unwrap(), data, "zlib sized: {what}");
+                assert_eq!(inflate_zlib(&zlib).unwrap(), data, "zlib: {what}");
+                let mut out = vec![0u8; data.len()];
+                assert_eq!(inflate_zlib_into(&zlib, &mut out).unwrap(), data.len(), "into: {what}");
+                assert_eq!(out, data, "into: {what}");
+                if !data.is_empty() {
+                    let short = &mut out[..data.len() - 1];
+                    assert!(inflate_zlib_into(&zlib, short).is_err(), "into a short buffer: {what}");
+                }
+            }
+        }
+    }
+
+    /// Every prefix of a stream short of the whole fails, and so does every
+    /// stream with a byte changed, or decodes to what the oracle decodes it to,
+    /// without a panic.
+    #[test]
+    fn truncated_and_corrupt_streams_fail_cleanly() {
+        let mut rng = Rng(7);
+        for (name, data) in inputs().into_iter().filter(|(_, d)| d.len() <= 70_000) {
+            for level in [1, 6, 9] {
+                let flags = create_comp_flags_from_zip_params(level, -15, 0);
+                let raw = deflate_with(&data, flags, Some((3001, TDEFLFlush::Sync)));
+                let zlib = deflate_with(&data, flags | TDEFL_WRITE_ZLIB_HEADER, None);
+                let step = (raw.len() / 200).max(1);
+                for cut in (0..raw.len()).step_by(step).chain(raw.len().saturating_sub(9)..raw.len()) {
+                    assert!(inflate_raw_sized(&raw[..cut], data.len()).is_err(), "{name} cut at {cut}");
+                }
+                for cut in zlib.len().saturating_sub(9)..zlib.len() {
+                    assert!(inflate_zlib_sized(&zlib[..cut], data.len()).is_err(), "{name} zlib cut at {cut}");
+                }
+                for _ in 0..60 {
+                    let mut bad = raw.clone();
+                    if bad.is_empty() {
+                        break;
+                    }
+                    for _ in 0..1 + rng.below(3) {
+                        let at = rng.below(bad.len() as u64) as usize;
+                        bad[at] ^= 1 << rng.below(8);
+                    }
+                    let ours = inflate_raw_sized(&bad, data.len());
+                    if let (Ok(ours), Ok(theirs)) = (&ours, miniz_oxide::inflate::decompress_to_vec(&bad)) {
+                        assert_eq!(*ours, theirs, "{name}: a corrupt stream both decode");
+                    }
+                    let mut small = vec![0u8; data.len() / 2];
+                    let _ = inflate_raw_into(&bad, &mut small);
+                }
+            }
+        }
+    }
+
+    /// Bits written least significant first, and Huffman codes most
+    /// significant first, as DEFLATE packs them.
+    #[derive(Default)]
+    struct BitWriter {
+        bytes: Vec<u8>,
+        bits: u32,
+    }
+
+    impl BitWriter {
+        fn bits(&mut self, value: u32, n: u32) -> &mut Self {
+            for i in 0..n {
+                if self.bits.is_multiple_of(8) {
+                    self.bytes.push(0);
+                }
+                let last = self.bytes.last_mut().unwrap();
+                *last |= (((value >> i) & 1) as u8) << (self.bits % 8);
+                self.bits += 1;
+            }
+            self
+        }
+
+        fn code(&mut self, code: u32, len: u32) -> &mut Self {
+            for i in (0..len).rev() {
+                self.bits((code >> i) & 1, 1);
+            }
+            self
+        }
+
+        /// A literal/length symbol of the fixed code.
+        fn fixed(&mut self, sym: u32) -> &mut Self {
+            match sym {
+                0..=143 => self.code(0x30 + sym, 8),
+                144..=255 => self.code(0x190 + sym - 144, 9),
+                256..=279 => self.code(sym - 256, 7),
+                _ => self.code(0xc0 + sym - 280, 8),
+            }
+        }
+    }
+
+    /// Hand-built streams for the cases an encoder never writes.
+    #[test]
+    fn hand_built_streams() {
+        let raw = |w: &BitWriter| inflate_raw_sized(&w.bytes, 1024);
+        let fails = |r: Result<Vec<u8>>, why: &str| match r {
+            Err(Error::Decode(e)) => assert!(e.to_string().contains(why), "{e} is not: {why}"),
+            other => panic!("{other:?} is not: {why}"),
+        };
+        // An empty final stored block.
+        assert_eq!(inflate_raw(&[0x01, 0x00, 0x00, 0xff, 0xff]).unwrap(), Vec::<u8>::new());
+        // A stored block whose length fails its check.
+        fails(inflate_raw(&[0x01, 0x01, 0x00, 0xff, 0xff, 0x41]), "length fails its check");
+        // The reserved block type.
+        fails(raw(BitWriter::default().bits(1, 1).bits(3, 2)), "reserved type");
+        // One literal, then a length-258 match one back, in fixed codes.
+        let mut w = BitWriter::default();
+        w.bits(1, 1).bits(1, 2).fixed(65).fixed(285).code(0, 5).fixed(256);
+        assert_eq!(raw(&w).unwrap(), vec![65; 259]);
+        // A match before any output.
+        let mut w = BitWriter::default();
+        w.bits(1, 1).bits(1, 2).fixed(257).code(0, 5).fixed(256);
+        fails(raw(&w), "before the start of the output");
+        // The fixed code's two unused length symbols and two unused distances.
+        for sym in [286, 287] {
+            let mut w = BitWriter::default();
+            w.bits(1, 1).bits(1, 2).fixed(65).fixed(sym).fixed(256);
+            fails(raw(&w), "literal/length uses an unassigned code");
+        }
+        for dist in [30, 31] {
+            let mut w = BitWriter::default();
+            w.bits(1, 1).bits(1, 2).fixed(65).fixed(257).code(dist, 5).fixed(256);
+            fails(raw(&w), "distance uses an unassigned code");
+        }
+        // Dynamic headers: too many codes declared, no end-of-block code, a
+        // repeat with nothing before it, and over-subscribed lengths.
+        let dynamic = |n_lit: u32, n_dist: u32, pre: &[u32], lens: &dyn Fn(&mut BitWriter)| {
+            let mut w = BitWriter::default();
+            w.bits(1, 1).bits(2, 2).bits(n_lit - 257, 5).bits(n_dist - 1, 5).bits(pre.len() as u32 - 4, 4);
+            for &l in pre {
+                w.bits(l, 3);
+            }
+            lens(&mut w);
+            raw(&w)
+        };
+        // Code-length code lengths in the order sent (16, 17, 18, 0, 8): 2 bits
+        // each for 0, 8, 16 and 18, which take the codes 00, 01, 10 and 11.
+        let pre = [2, 0, 2, 2, 2];
+        fails(dynamic(287, 1, &pre, &|_| {}), "too many codes");
+        fails(dynamic(257, 31, &pre, &|_| {}), "too many codes");
+        // All 258 lengths zero, as two runs of code 18.
+        let no_end = |w: &mut BitWriter| {
+            w.code(3, 2).bits(138 - 11, 7).code(3, 2).bits(258 - 138 - 11, 7);
+        };
+        fails(dynamic(257, 1, &pre, &no_end), "no end-of-block code");
+        fails(
+            dynamic(257, 1, &pre, &|w| {
+                w.code(2, 2).bits(0, 2);
+            }),
+            "repeats with none before it",
+        );
+        // A run of zeros past the declared codes.
+        let too_long = |w: &mut BitWriter| {
+            w.code(3, 2).bits(138 - 11, 7).code(3, 2).bits(138 - 11, 7);
+        };
+        fails(dynamic(257, 1, &pre, &too_long), "run past the declared codes");
+        // Three code-length codes of length 1.
+        fails(dynamic(257, 1, &[1, 1, 1, 0], &|_| {}), "more codes than fit");
+    }
+
+    /// Three literals and a longest match, again and again, decoded into
+    /// buffers too short for them, fail cleanly wherever the end of the buffer
+    /// falls. A pass of the main loop writes the literals, two in one entry,
+    /// before it copies the match.
+    #[test]
+    fn literals_then_a_match_stop_at_any_buffer_end() {
+        // One dynamic block: 'a', 'b' and 'c' of two bits (00, 01, 10), the
+        // end and length 258 of three (110, 111), and distance 1 of one bit.
+        let mut w = BitWriter::default();
+        w.bits(1, 1).bits(2, 2).bits(286 - 257, 5).bits(0, 5).bits(18 - 4, 4);
+        // Code-length code lengths in the order sent, two bits each for 18, 3,
+        // 2 and 1, which take the codes 11, 10, 01 and 00.
+        for len in [0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0, 2] {
+            w.bits(len, 3);
+        }
+        w.code(3, 2).bits(97 - 11, 7); // 97 zeros up to 'a'
+        w.code(1, 2).code(1, 2).code(1, 2); // 'a', 'b', 'c'
+        w.code(3, 2).bits(138 - 11, 7).code(3, 2).bits(18 - 11, 7); // 156 zeros
+        w.code(2, 2); // end of block
+        w.code(3, 2).bits(28 - 11, 7); // 28 zeros up to length 258
+        w.code(2, 2).code(0, 2); // length 258, and distance 1
+        // Past the point where the block pairs its literals, then the groups.
+        let mut data = vec![b'a'; 1 + 16 * 258];
+        w.code(0, 2);
+        for _ in 0..16 {
+            w.code(7, 3).code(0, 1);
+        }
+        for _ in 0..40 {
+            w.code(0, 2).code(1, 2).code(2, 2).code(7, 3).code(0, 1);
+            data.extend_from_slice(b"abc");
+            data.extend_from_slice(&[b'c'; 258]);
+        }
+        w.code(6, 3);
+        assert_eq!(inflate_raw_sized(&w.bytes, data.len()).unwrap(), data);
+        for len in 4_000..6_000 {
+            assert!(inflate_raw_into(&w.bytes, &mut vec![0; len]).is_err(), "a buffer of {len}");
+        }
+    }
+
+    /// The checksum against its definition, across chunk boundaries and with
+    /// every byte at its largest.
+    #[test]
+    fn adler32_matches_its_definition() {
+        let naive = |data: &[u8]| {
+            let (mut a, mut b) = (1u32, 0u32);
+            for &x in data {
+                a = (a + u32::from(x)) % 65521;
+                b = (b + a) % 65521;
+            }
+            b << 16 | a
+        };
+        let mut rng = Rng(3);
+        let noise: Vec<u8> = (0..20_000).map(|_| rng.next() as u8).collect();
+        for len in [0, 1, 15, 16, 17, 255, 256, 4095, 4096, 4097, 5552, 5553, 12_000, 20_000] {
+            assert_eq!(inflate::adler32(&noise[..len]), naive(&noise[..len]), "noise {len}");
+            let full = vec![0xff; len];
+            assert_eq!(inflate::adler32(&full), naive(&full), "0xff {len}");
+        }
+    }
+}

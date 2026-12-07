@@ -1,0 +1,479 @@
+// Whole slide digital image readers, writers, and tools with petunia
+//
+// Copyright (C) 2026 ymvk
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at http://mozilla.org/MPL/2.0/.
+//
+// The arithmetic of this file follows an MIT / Apache-2.0 / Zlib licensed
+// decoder; see NOTICE at the crate root.
+
+//! NEON kernels, each the bit-exact vector form of its scalar twin in
+//! [`crate::idct`] or [`crate::color`].
+//!
+//! NEON is part of the aarch64 baseline, so these are called without a
+//! runtime check. Every intrinsic here is a register operation except the
+//! loads and stores, whose bounds each function checks or asserts first.
+
+#![allow(unsafe_code)]
+
+use std::arch::aarch64::*;
+
+/// The lane arithmetic of an IDCT pass, on [`V8`] for a whole block and on
+/// [`V4`] for half of one.
+trait Lanes: Copy {
+    fn add(self, o: Self) -> Self;
+    fn sub(self, o: Self) -> Self;
+    /// The multiply wraps, as the scalar twin's does.
+    fn mul(self, k: i32) -> Self;
+    fn shl12(self) -> Self;
+    fn splat(k: i32) -> Self;
+}
+
+/// Eight `i32` lanes as two registers.
+#[derive(Clone, Copy)]
+struct V8(int32x4_t, int32x4_t);
+
+/// Four `i32` lanes.
+#[derive(Clone, Copy)]
+struct V4(int32x4_t);
+
+// SAFETY (every method of both impls): register-only NEON arithmetic,
+// available on every aarch64.
+impl Lanes for V8 {
+    #[inline(always)]
+    fn add(self, o: V8) -> V8 {
+        unsafe { V8(vaddq_s32(self.0, o.0), vaddq_s32(self.1, o.1)) }
+    }
+    #[inline(always)]
+    fn sub(self, o: V8) -> V8 {
+        unsafe { V8(vsubq_s32(self.0, o.0), vsubq_s32(self.1, o.1)) }
+    }
+    #[inline(always)]
+    fn mul(self, k: i32) -> V8 {
+        unsafe { V8(vmulq_n_s32(self.0, k), vmulq_n_s32(self.1, k)) }
+    }
+    #[inline(always)]
+    fn shl12(self) -> V8 {
+        unsafe { V8(vshlq_n_s32::<12>(self.0), vshlq_n_s32::<12>(self.1)) }
+    }
+    #[inline(always)]
+    fn splat(k: i32) -> V8 {
+        unsafe { V8(vdupq_n_s32(k), vdupq_n_s32(k)) }
+    }
+}
+
+impl Lanes for V4 {
+    #[inline(always)]
+    fn add(self, o: V4) -> V4 {
+        unsafe { V4(vaddq_s32(self.0, o.0)) }
+    }
+    #[inline(always)]
+    fn sub(self, o: V4) -> V4 {
+        unsafe { V4(vsubq_s32(self.0, o.0)) }
+    }
+    #[inline(always)]
+    fn mul(self, k: i32) -> V4 {
+        unsafe { V4(vmulq_n_s32(self.0, k)) }
+    }
+    #[inline(always)]
+    fn shl12(self) -> V4 {
+        unsafe { V4(vshlq_n_s32::<12>(self.0)) }
+    }
+    #[inline(always)]
+    fn splat(k: i32) -> V4 {
+        unsafe { V4(vdupq_n_s32(k)) }
+    }
+}
+
+/// The 8-point pass of [`crate::idct::idct`] on every lane at once, before
+/// the final shift.
+#[inline(always)]
+fn pass<L: Lanes>(x: [L; 8], bias: i32) -> [L; 8] {
+    let p1 = x[2].add(x[6]).mul(2217);
+    let t2 = p1.add(x[6].mul(-7567));
+    let t3 = p1.add(x[2].mul(3135));
+    let t0 = x[0].add(x[4]).shl12();
+    let t1 = x[0].sub(x[4]).shl12();
+    let b = L::splat(bias);
+    let x0 = t0.add(t3).add(b);
+    let x3 = t0.sub(t3).add(b);
+    let x1 = t1.add(t2).add(b);
+    let x2 = t1.sub(t2).add(b);
+    let (o0, o1, o2, o3) = (x[7], x[5], x[3], x[1]);
+    let q3 = o0.add(o2);
+    let q4 = o1.add(o3);
+    let q1 = o0.add(o3);
+    let q2 = o1.add(o2);
+    let q5 = q3.add(q4).mul(4816);
+    let q1 = q5.add(q1.mul(-3685));
+    let q2 = q5.add(q2.mul(-10497));
+    let q3 = q3.mul(-8034);
+    let q4 = q4.mul(-1597);
+    let o3 = o3.mul(6149).add(q1.add(q4));
+    let o2 = o2.mul(12586).add(q2.add(q3));
+    let o1 = o1.mul(8410).add(q2.add(q4));
+    let o0 = o0.mul(1223).add(q1.add(q3));
+    [x0.add(o3), x1.add(o2), x2.add(o1), x3.add(o0), x3.sub(o0), x2.sub(o1), x1.sub(o2), x0.sub(o3)]
+}
+
+/// [`pass`] with inputs 4 to 7 zero. It gives the same values, as the terms it
+/// leaves out are additions of zero and products of it.
+#[inline(always)]
+fn pass4<L: Lanes>(x: [L; 4], bias: i32) -> [L; 8] {
+    let p1 = x[2].mul(2217);
+    let t3 = p1.add(x[2].mul(3135));
+    let t0 = x[0].shl12();
+    let b = L::splat(bias);
+    let x0 = t0.add(t3).add(b);
+    let x3 = t0.sub(t3).add(b);
+    let x1 = t0.add(p1).add(b);
+    let x2 = t0.sub(p1).add(b);
+    let (o2, o3) = (x[3], x[1]);
+    let q5 = o2.add(o3).mul(4816);
+    let q1 = q5.add(o3.mul(-3685));
+    let q2 = q5.add(o2.mul(-10497));
+    let q3 = o2.mul(-8034);
+    let q4 = o3.mul(-1597);
+    let o3 = o3.mul(6149).add(q1.add(q4));
+    let o2 = o2.mul(12586).add(q2.add(q3));
+    let o1 = q2.add(q4);
+    let o0 = q1.add(q3);
+    [x0.add(o3), x1.add(o2), x2.add(o1), x3.add(o0), x3.sub(o0), x2.sub(o1), x1.sub(o2), x0.sub(o3)]
+}
+
+/// Transpose four rows of four lanes.
+#[inline(always)]
+fn t4(a: int32x4_t, b: int32x4_t, c: int32x4_t, d: int32x4_t) -> [int32x4_t; 4] {
+    // SAFETY: register-only NEON permutes.
+    unsafe {
+        let ab0 = vtrn1q_s32(a, b);
+        let ab1 = vtrn2q_s32(a, b);
+        let cd0 = vtrn1q_s32(c, d);
+        let cd1 = vtrn2q_s32(c, d);
+        [
+            vreinterpretq_s32_s64(vtrn1q_s64(vreinterpretq_s64_s32(ab0), vreinterpretq_s64_s32(cd0))),
+            vreinterpretq_s32_s64(vtrn1q_s64(vreinterpretq_s64_s32(ab1), vreinterpretq_s64_s32(cd1))),
+            vreinterpretq_s32_s64(vtrn2q_s64(vreinterpretq_s64_s32(ab0), vreinterpretq_s64_s32(cd0))),
+            vreinterpretq_s32_s64(vtrn2q_s64(vreinterpretq_s64_s32(ab1), vreinterpretq_s64_s32(cd1))),
+        ]
+    }
+}
+
+/// Transpose an 8x8 matrix of rows.
+#[inline(always)]
+fn t8(r: [V8; 8]) -> [V8; 8] {
+    let a = t4(r[0].0, r[1].0, r[2].0, r[3].0);
+    let b = t4(r[0].1, r[1].1, r[2].1, r[3].1);
+    let c = t4(r[4].0, r[5].0, r[6].0, r[7].0);
+    let d = t4(r[4].1, r[5].1, r[6].1, r[7].1);
+    [
+        V8(a[0], c[0]),
+        V8(a[1], c[1]),
+        V8(a[2], c[2]),
+        V8(a[3], c[3]),
+        V8(b[0], d[0]),
+        V8(b[1], d[1]),
+        V8(b[2], d[2]),
+        V8(b[3], d[3]),
+    ]
+}
+
+/// [`crate::idct::idct`], from coefficients in natural order to 8 rows of 8
+/// samples, `stride` apart in `out`. Always done, so always `true`.
+pub(crate) fn idct(c: &[i32; 64], out: &mut [u8], stride: usize) -> bool {
+    assert!(out.len() >= 7 * stride + 8);
+    // SAFETY: the loads read `c[8 * k..8 * k + 8]` inside the 64-entry array;
+    // the stores write `out[r * stride..r * stride + 8]` for r < 8, inside
+    // `out` by the assert above.
+    unsafe {
+        let mut x = [V8::splat(0); 8];
+        for (k, v) in x.iter_mut().enumerate() {
+            *v = V8(vld1q_s32(c.as_ptr().add(8 * k)), vld1q_s32(c.as_ptr().add(8 * k + 4)));
+        }
+        // Columns: each lane is a column, each register pair a row.
+        let mut y: [V8; 8] = pass(x, 512);
+        for v in &mut y {
+            *v = V8(vshrq_n_s32::<10>(v.0), vshrq_n_s32::<10>(v.1));
+        }
+        // Rows: transpose so each lane is a row, then back for the stores.
+        store(pass(t8(y), ROW_BIAS), out, stride);
+    }
+    true
+}
+
+/// The bias of the row pass, which rounds and adds the level shift of 128
+/// ahead of the final `>> 17`.
+const ROW_BIAS: i32 = 512 + 65536 + (128 << 17);
+
+/// Shift, clamp and store the row pass's columns as 8 rows of 8 samples.
+///
+/// # Safety
+///
+/// `out` must hold `7 * stride + 8` bytes.
+#[inline(always)]
+unsafe fn store(z: [V8; 8], out: &mut [u8], stride: usize) {
+    // SAFETY: register-only NEON arithmetic and permutes, then stores of
+    // `out[r * stride..r * stride + 8]` for r < 8, inside `out` by the
+    // caller's contract.
+    unsafe {
+        let mut cols = [vdup_n_u8(0); 8];
+        for (col, v) in cols.iter_mut().zip(z) {
+            let lo = vqmovun_s32(vshrq_n_s32::<17>(v.0));
+            let hi = vqmovun_s32(vshrq_n_s32::<17>(v.1));
+            *col = vqmovn_u16(vcombine_u16(lo, hi));
+        }
+        let rows = t8x8_u8(cols);
+        for (r, row) in rows.into_iter().enumerate() {
+            vst1_u8(out.as_mut_ptr().add(r * stride), row);
+        }
+    }
+}
+
+/// [`idct`] taking cheaper passes using the caller's bitmask `used` of coded
+/// coefficient indices (`(used & 32) == 0` means rows 4..7 are all zero, and
+/// `(used & 4) == 0` means columns 4..7 are all zero). Always `true`.
+pub(crate) fn idct_masked(c: &[i32; 64], used: usize, out: &mut [u8], stride: usize) -> bool {
+    assert!(out.len() >= 7 * stride + 8);
+    let bottom = (used & 32) != 0;
+    let right = (used & 4) != 0;
+    // SAFETY: the loads read inside the 64-entry array `c`, and `out` holds
+    // `7 * stride + 8` bytes as `store` requires.
+    unsafe {
+        let p = c.as_ptr();
+        if !right {
+            let left: [V4; 8] = if bottom {
+                let x: [V4; 8] = std::array::from_fn(|k| V4(vld1q_s32(p.add(8 * k))));
+                pass(x, 512)
+            } else {
+                let x = [
+                    V4(vld1q_s32(p)),
+                    V4(vld1q_s32(p.add(8))),
+                    V4(vld1q_s32(p.add(16))),
+                    V4(vld1q_s32(p.add(24))),
+                ];
+                pass4(x, 512)
+            };
+            let y: [int32x4_t; 8] = left.map(|v| vshrq_n_s32::<10>(v.0));
+            // Only the left 4 columns are non-zero, so transpose 2x 4x4 instead
+            // of a full 8x8 transpose.
+            let a = t4(y[0], y[1], y[2], y[3]);
+            let c_top = t4(y[4], y[5], y[6], y[7]);
+            let t = [
+                V8(a[0], c_top[0]),
+                V8(a[1], c_top[1]),
+                V8(a[2], c_top[2]),
+                V8(a[3], c_top[3]),
+            ];
+            store(pass4(t, ROW_BIAS), out, stride);
+            return true;
+        }
+        let shift = |v: V8| V8(vshrq_n_s32::<10>(v.0), vshrq_n_s32::<10>(v.1));
+        let y: [V8; 8] = if bottom {
+            let x: [V8; 8] = std::array::from_fn(|k| V8(vld1q_s32(p.add(8 * k)), vld1q_s32(p.add(8 * k + 4))));
+            pass(x, 512).map(shift)
+        } else {
+            let x = [
+                V8(vld1q_s32(p), vld1q_s32(p.add(4))),
+                V8(vld1q_s32(p.add(8)), vld1q_s32(p.add(12))),
+                V8(vld1q_s32(p.add(16)), vld1q_s32(p.add(20))),
+                V8(vld1q_s32(p.add(24)), vld1q_s32(p.add(28))),
+            ];
+            pass4(x, 512).map(shift)
+        };
+        store(pass(t8(y), ROW_BIAS), out, stride);
+    }
+    true
+}
+
+/// [`idct`] taking cheaper passes where the bottom half of the block's rows
+/// (coefficient rows 4 to 7) or the right half of its columns is zero, which
+/// is the common shape of a chroma block. Always done, so always `true`.
+///
+/// The result is [`idct`]'s exactly. A zero right half gives column passes of
+/// `(0 + 512) >> 10 = 0` there, so the row pass sees zero inputs 4 to 7; and
+/// [`pass4`] is [`pass`] on zero inputs 4 to 7.
+pub(crate) fn idct_sparse(c: &[i32; 64], out: &mut [u8], stride: usize) -> bool {
+    // SAFETY: reads 64 i32s from `c`.
+    let used = unsafe {
+        let p = c.as_ptr();
+        let mut x = [V8::splat(0); 8];
+        for (k, v) in x.iter_mut().enumerate() {
+            *v = V8(vld1q_s32(p.add(8 * k)), vld1q_s32(p.add(8 * k + 4)));
+        }
+        let any = |a: int32x4_t, b: int32x4_t, c: int32x4_t, d: int32x4_t| {
+            vmaxvq_u32(vreinterpretq_u32_s32(vorrq_s32(vorrq_s32(a, b), vorrq_s32(c, d)))) != 0
+        };
+        let bottom = any(vorrq_s32(x[4].0, x[4].1), vorrq_s32(x[5].0, x[5].1), vorrq_s32(x[6].0, x[6].1), vorrq_s32(x[7].0, x[7].1));
+        let right = any(vorrq_s32(x[0].1, x[1].1), vorrq_s32(x[2].1, x[3].1), vorrq_s32(x[4].1, x[5].1), vorrq_s32(x[6].1, x[7].1));
+        (usize::from(bottom) << 5) | (usize::from(right) << 2)
+    };
+    idct_masked(c, used, out, stride)
+}
+
+/// Transpose an 8x8 byte matrix of rows using 128-bit NEON transposes.
+#[inline(always)]
+fn t8x8_u8(a: [uint8x8_t; 8]) -> [uint8x8_t; 8] {
+    // SAFETY: register-only NEON permutes.
+    unsafe {
+        // Pack pairs of 8-byte columns into four 16-byte registers:
+        // q0 = [a0 | a4], q1 = [a1 | a5], q2 = [a2 | a6], q3 = [a3 | a7].
+        let q0 = vcombine_u8(a[0], a[4]);
+        let q1 = vcombine_u8(a[1], a[5]);
+        let q2 = vcombine_u8(a[2], a[6]);
+        let q3 = vcombine_u8(a[3], a[7]);
+        let b0 = vtrn1q_u8(q0, q1);
+        let b1 = vtrn2q_u8(q0, q1);
+        let b2 = vtrn1q_u8(q2, q3);
+        let b3 = vtrn2q_u8(q2, q3);
+        let c0 = vreinterpretq_u32_u16(vtrn1q_u16(vreinterpretq_u16_u8(b0), vreinterpretq_u16_u8(b2)));
+        let c1 = vreinterpretq_u32_u16(vtrn1q_u16(vreinterpretq_u16_u8(b1), vreinterpretq_u16_u8(b3)));
+        let c2 = vreinterpretq_u32_u16(vtrn2q_u16(vreinterpretq_u16_u8(b0), vreinterpretq_u16_u8(b2)));
+        let c3 = vreinterpretq_u32_u16(vtrn2q_u16(vreinterpretq_u16_u8(b1), vreinterpretq_u16_u8(b3)));
+        // Each `ck` holds `[rk_lo, r(k+4)_lo, rk_hi, r(k+4)_hi]`.
+        [
+            vreinterpret_u8_u32(vtrn1_u32(vget_low_u32(c0), vget_high_u32(c0))),
+            vreinterpret_u8_u32(vtrn1_u32(vget_low_u32(c1), vget_high_u32(c1))),
+            vreinterpret_u8_u32(vtrn1_u32(vget_low_u32(c2), vget_high_u32(c2))),
+            vreinterpret_u8_u32(vtrn1_u32(vget_low_u32(c3), vget_high_u32(c3))),
+            vreinterpret_u8_u32(vtrn2_u32(vget_low_u32(c0), vget_high_u32(c0))),
+            vreinterpret_u8_u32(vtrn2_u32(vget_low_u32(c1), vget_high_u32(c1))),
+            vreinterpret_u8_u32(vtrn2_u32(vget_low_u32(c2), vget_high_u32(c2))),
+            vreinterpret_u8_u32(vtrn2_u32(vget_low_u32(c3), vget_high_u32(c3))),
+        ]
+    }
+}
+
+/// [`crate::color::ycc_to_rgb`], 16 pixels at a time; returns the pixels done,
+/// leaving the rest to the scalar twin.
+///
+/// Red and blue take 16-bit lanes. With `c` the chroma difference and the
+/// scalar's constants `K = 22970` (red) and `29032` (blue), the scalar value is
+/// `(Y * 16384 + 8191 + c * K) >> 14`, which is `Y + c + ((8191 + c * k) >> 14)`
+/// for `k = K - 16384` (6586, 12648). `vqrdmulh(c, 2k)` is
+/// `(c * k + 8192) >> 14`, which differs from that last term only where
+/// `c * k + 8192` is a multiple of 16384, a rounding tie. For red that needs
+/// `c * 3293` to be 4096 mod 8192, so `c` to be 4096 mod 8192 (3293 is odd);
+/// for blue `c * 1581` 1024 mod 2048, so `c` 1024 mod 2048. No `c` in
+/// `[-128, 127]` is either, so the two agree on every input, and the sums stay
+/// far inside 16 bits. Green keeps the 32-bit sum of both products.
+pub(crate) fn ycc_to_rgb(y: &[u8], cb: &[u8], cr: &[u8], out: &mut [u8]) -> usize {
+    let n = y.len().min(cb.len()).min(cr.len()).min(out.len() / 3) / 16 * 16;
+    // SAFETY: each step reads 16 bytes at `i < n` from inputs at least `n`
+    // long and writes 48 bytes at `3 * i` into an output at least `3 * n`.
+    unsafe {
+        let bias = vdupq_n_s16(128);
+        let round = vdupq_n_s32((1 << 13) - 1);
+        let mut i = 0;
+        while i < n {
+            let yv = vld1q_u8(y.as_ptr().add(i));
+            let cbv = vld1q_u8(cb.as_ptr().add(i));
+            let crv = vld1q_u8(cr.as_ptr().add(i));
+            let mut rgb = [[vdup_n_u8(0); 2]; 3];
+            for (h, (y8, cb8, cr8)) in [
+                (vget_low_u8(yv), vget_low_u8(cbv), vget_low_u8(crv)),
+                (vget_high_u8(yv), vget_high_u8(cbv), vget_high_u8(crv)),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let y16 = vreinterpretq_s16_u16(vmovl_u8(y8));
+                let cb16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(cb8)), bias);
+                let cr16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(cr8)), bias);
+                let r = vaddq_s16(vaddq_s16(y16, cr16), vqrdmulhq_n_s16(cr16, 13172));
+                let b = vaddq_s16(vaddq_s16(y16, cb16), vqrdmulhq_n_s16(cb16, 25296));
+                let glo = vmlal_n_s16(vmlal_n_s16(round, vget_low_s16(cr16), -11700), vget_low_s16(cb16), -5638);
+                let ghi = vmlal_n_s16(vmlal_n_s16(round, vget_high_s16(cr16), -11700), vget_high_s16(cb16), -5638);
+                let g = vaddq_s16(y16, vcombine_s16(vshrn_n_s32::<14>(glo), vshrn_n_s32::<14>(ghi)));
+                rgb[0][h] = vqmovun_s16(r);
+                rgb[1][h] = vqmovun_s16(g);
+                rgb[2][h] = vqmovun_s16(b);
+            }
+            let v = uint8x16x3_t(
+                vcombine_u8(rgb[0][0], rgb[0][1]),
+                vcombine_u8(rgb[1][0], rgb[1][1]),
+                vcombine_u8(rgb[2][0], rgb[2][1]),
+            );
+            vst3q_u8(out.as_mut_ptr().add(3 * i), v);
+            i += 16;
+        }
+    }
+    n
+}
+
+/// [`crate::color::interleave3`], 16 pixels at a time; returns the pixels done.
+pub(crate) fn interleave3(a: &[u8], b: &[u8], c: &[u8], out: &mut [u8]) -> usize {
+    let n = a.len().min(b.len()).min(c.len()).min(out.len() / 3) / 16 * 16;
+    // SAFETY: as in `ycc_to_rgb`.
+    unsafe {
+        let mut i = 0;
+        while i < n {
+            let v = uint8x16x3_t(vld1q_u8(a.as_ptr().add(i)), vld1q_u8(b.as_ptr().add(i)), vld1q_u8(c.as_ptr().add(i)));
+            vst3q_u8(out.as_mut_ptr().add(3 * i), v);
+            i += 16;
+        }
+    }
+    n
+}
+
+/// [`crate::color::gray_to_rgb`], 16 pixels at a time; returns the pixels done.
+pub(crate) fn gray_to_rgb(y: &[u8], out: &mut [u8]) -> usize {
+    let n = y.len().min(out.len() / 3) / 16 * 16;
+    // SAFETY: as in `ycc_to_rgb`.
+    unsafe {
+        let mut i = 0;
+        while i < n {
+            let v = vld1q_u8(y.as_ptr().add(i));
+            vst3q_u8(out.as_mut_ptr().add(3 * i), uint8x16x3_t(v, v, v));
+            i += 16;
+        }
+    }
+    n
+}
+
+/// Bit-exact 8-bit vertical triangle filter `((3 * cur + near + 2) >> 2)` =
+/// `vrhadd(cur, vhadd(cur, near))`, 16 bytes at a time; returns bytes done.
+pub(crate) fn upsample_v2(cur: &[u8], near: &[u8], out: &mut [u8]) -> usize {
+    let n = cur.len().min(near.len()).min(out.len()) & !15;
+    // SAFETY: NEON is baseline on aarch64; each load/store touches 16 bytes
+    // inside `cur`, `near`, and `out`.
+    unsafe {
+        let mut i = 0;
+        while i < n {
+            let c = vld1q_u8(cur.as_ptr().add(i));
+            let nr = vld1q_u8(near.as_ptr().add(i));
+            let res = vrhaddq_u8(c, vhaddq_u8(c, nr));
+            vst1q_u8(out.as_mut_ptr().add(i), res);
+            i += 16;
+        }
+    }
+    n
+}
+
+/// Bit-exact 8-bit horizontal triangle filter on interior samples
+/// `input[i0..i1]` into `out`, 16 input samples (32 output bytes) at a time;
+/// returns the number of input samples handled.
+pub(crate) fn upsample_h2_pairs(input: &[u8], i0: usize, i1: usize, out: &mut [u8]) -> usize {
+    if i0 < 1 || i1 >= input.len() || i1 <= i0 {
+        return 0;
+    }
+    let count = (i1 - i0).min(out.len() / 2) & !15;
+    // SAFETY: for `0 <= k < count`, `i0 + k - 1 >= 0`, `i0 + k + 1 + 15 <= i1 < input.len()`,
+    // and `2 * k + 32 <= 2 * count <= out.len()`.
+    unsafe {
+        let mut k = 0;
+        let ip = input.as_ptr().add(i0);
+        let op = out.as_mut_ptr();
+        while k < count {
+            let prev = vld1q_u8(ip.add(k).sub(1));
+            let cur = vld1q_u8(ip.add(k));
+            let next = vld1q_u8(ip.add(k).add(1));
+            let even = vrhaddq_u8(cur, vhaddq_u8(cur, prev));
+            let odd = vrhaddq_u8(cur, vhaddq_u8(cur, next));
+            vst2q_u8(op.add(2 * k), uint8x16x2_t(even, odd));
+            k += 16;
+        }
+    }
+    count
+}

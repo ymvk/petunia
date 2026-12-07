@@ -1,0 +1,16 @@
+[package]
+name = "petunia-jpeg"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# The crate is MPL-2.0; its IDCT, chroma upsampling and colour conversion
+# arithmetic follow an MIT / Apache-2.0 / Zlib licensed decoder (see NOTICE).
+license = "MPL-2.0 AND (MIT OR Apache-2.0 OR Zlib)"
+repository.workspace = true
+description = "Pure-Rust JPEG decoder for the baseline, extended and progressive streams whole-slide formats store, with region and restart-segment decoding."
+
+[dependencies]
+
+[lints.rust]
+# `--cfg petunia_force_scalar` turns the vector kernels off, to compare against them.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(petunia_force_scalar)"] }

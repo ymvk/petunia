@@ -1,0 +1,19 @@
+[package]
+name = "petunia-trestle"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Self-contained reader for Trestle / MedScan multi-file TIFF whole-slide histology images."
+
+[dependencies]
+petunia-core = { path = "../petunia-core", version = "0.1.2" }
+
+# Trestle is a multi-page tiled-JPEG TIFF with overlapping tiles. The generic
+# TIFF reader supplies the parser + per-tile JPEG decode; this crate adds the
+# Trestle metadata + overlap stitching.
+petunia-tiff = { path = "../petunia-tiff", version = "0.1.2" }
+
+# Decodes the `.Full` sidecar JPEG (the macro overview).
+petunia-codec = { path = "../petunia-codec", version = "0.1.2", features = ["jpeg"] }

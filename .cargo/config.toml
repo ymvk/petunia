@@ -1,0 +1,23 @@
+# Let `cargo build` succeed on the pyo3 cdylib (petunia-python) without
+# linking libpython directly. The Python interpreter resolves these symbols
+# when it dlopens the module at import time.
+#
+# Harmless for every other crate — they don't reference libpython.
+
+[target.x86_64-apple-darwin]
+rustflags = ["-C", "link-arg=-undefined", "-C", "link-arg=dynamic_lookup"]
+
+[target.aarch64-apple-darwin]
+rustflags = ["-C", "link-arg=-undefined", "-C", "link-arg=dynamic_lookup"]
+
+# Branch alignment on x86-64. Intel cores from Skylake to Cascade Lake, with
+# the microcode fix for their jump erratum, run a loop from the legacy
+# decoders whenever one of its jumps crosses or ends on a 32-byte boundary, so
+# a build's speed there depended on where its branches happened to fall: two
+# builds with the same zstd loops decoded 20% apart on a Cascade Lake Xeon.
+# Padding branches off those boundaries ends that, and there every codec ran
+# as fast or faster (0.94 of the time over 15 corpus cases, JPEG 2000 0.89).
+# Newer Intel cores and AMD's do not have the erratum; for them the padding
+# only adds about 1% to the code. A RUSTFLAGS variable replaces these flags.
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ["-C", "llvm-args=-x86-align-branch-boundary=32", "-C", "llvm-args=-x86-align-branch=fused+jcc+jmp"]

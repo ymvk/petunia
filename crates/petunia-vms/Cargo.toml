@@ -1,0 +1,18 @@
+[package]
+name = "petunia-vms"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Self-contained reader for Hamamatsu VMS whole-slide images (multi-file JPEG grid + map + macro)."
+
+[dependencies]
+memchr = "2"
+petunia-core = { path = "../petunia-core", version = "0.1.2" }
+
+# Shared codec primitives: baseline JPEG whole + column-crop decode (tile / map
+# / macro images, and the partial-decode path's synthetic rebuilt JPEGs).
+petunia-codec = { path = "../petunia-codec", version = "0.1.2", features = ["jpeg"] }
+
+

@@ -1,0 +1,107 @@
+# Rust
+# ---------------------------------------------------------------
+# Build artifacts (includes target/wheels/ for maturin).
+target/
+
+# rustfmt backup files.
+**/*.rs.bk
+
+# perf.data / flamegraph artifacts.
+perf.data
+perf.data.old
+flamegraph.svg
+*.profraw
+*.profdata
+
+# Note: Cargo.lock IS committed -- this workspace ships binaries
+# (petunia-python wheel, example bins), so locking deps to exact
+# versions is load-bearing for reproducible builds.
+
+# Python
+# ---------------------------------------------------------------
+# Byte-compiled / interpreter state.
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Packaging / build artifacts.
+*.egg
+*.egg-info/
+build/
+dist/
+wheels/
+*.manifest
+*.spec
+pip-wheel-metadata/
+
+# Virtual environments.
+.venv/
+venv/
+env/
+ENV/
+.python-version
+
+# Test / lint / type-check caches.
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.nox/
+.hypothesis/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+*.cover
+
+# Jupyter.
+.ipynb_checkpoints/
+
+# macOS
+# ---------------------------------------------------------------
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.Spotlight-V100
+.Trashes
+.fseventsd
+.DocumentRevisions-V100
+.TemporaryItems
+.VolumeIcon.icns
+
+# Linux
+# ---------------------------------------------------------------
+*~
+.directory
+.Trash-*
+
+# Windows
+# ---------------------------------------------------------------
+Thumbs.db
+Thumbs.db:encryptable
+ehthumbs.db
+ehthumbs_vista.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# Editor / IDE
+# ---------------------------------------------------------------
+.vscode/
+.idea/
+*.iml
+*.swp
+*.swo
+*.swn
+*.bak
+*.tmp
+.~lock.*
+.nvimlog
+
+# Secrets / env
+# ---------------------------------------------------------------
+.env
+.env.*
+!.env.example
+.envrc
+.envrc.local

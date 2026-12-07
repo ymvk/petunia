@@ -1,0 +1,32 @@
+[package]
+name = "petunia-isyntax"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Reader for Philips iSyntax (.isyntax / .i2syntax) whole-slide images."
+
+[dependencies]
+# `mmap` is stated explicitly: `Scan::open` reads through
+# `petunia_core::MmapSource`, so this reader does not build without it.
+petunia-core = { path = "../petunia-core", version = "0.1.2", features = ["mmap"] }
+
+# The label and macro images are ordinary base64-wrapped JPEG, so they decode
+# through the shared baseline decoder. The WSI's own codec is Philips's and is
+# not JPEG - see the crate docs.
+petunia-codec = { path = "../petunia-codec", version = "0.1.2", features = ["jpeg"] }
+
+# iSyntax's wavelet is LeGall 5/3 - the file says so itself, in
+# `DICOM_DERIVATION_DESCRIPTION` - the same lifting petunia-jpeg2000
+# implements for JPEG 2000, so it is reused: only the entropy stage is
+# Philips's own.
+petunia-jpeg2000 = { path = "../petunia-jpeg2000", version = "0.1.2" }
+
+# Threads kept between calls, for the three components a read decodes side by side.
+petunia-kernels = { path = "../petunia-kernels", version = "0.1.2" }
+
+# The label / macro payloads and the ICC profile are base64 inside the XML.
+# Already in the workspace graph (petunia-scn uses it for SCN barcodes), so it
+# costs nothing new.
+base64 = "0.22"

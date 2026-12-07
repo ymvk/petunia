@@ -1,0 +1,80 @@
+// Whole slide digital image readers, writers, and tools with petunia
+//
+// Copyright (C) 2026 ymvk
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at http://mozilla.org/MPL/2.0/.
+
+//! The decode of one codestream, from its band packets to its samples.
+//!
+//! On x86_64 this module and the ones it calls are compiled a second time for
+//! x86-64-v3, and the crate root's `decode_codestream` runs that copy where the
+//! CPU has it.
+
+
+use crate::error::DecodeError;
+use crate::header::CodedImage;
+use crate::{decode, reconstruct, tile};
+
+/// Run one codestream through the whole coefficient and reconstruction
+/// pipeline, returning its samples and component count.
+pub fn decode_codestream(
+    codestream: &[u8],
+    rect: Option<crate::output::Rect>,
+) -> crate::error::Result<(crate::output::Samples, usize)> {
+    let ci = CodedImage::parse(codestream)?;
+    if !ci.image.frequency_mode {
+        return Err(DecodeError::Unsupported("spatial-mode codestream (TILE_SPATIAL)".into()));
+    }
+
+    let window = match rect {
+        Some(rect) => reconstruct::Window::around(&ci, rect)?,
+        None => reconstruct::Window::whole(&ci),
+    };
+    // Every band of a tile is coded and predicted within the tile, so the
+    // tiles under the window decode as they would in the whole image, and
+    // each by itself, on whichever thread takes it.
+    let mut packets = tile::parse_band_packets(&ci, codestream)?;
+    packets.retain(|p| window.needs_tile(&ci, p.tile));
+    let coeffs = decode_tiles(&ci, &packets, codestream)?;
+
+    let samples = reconstruct::reconstruct_and_format_window(&ci, &coeffs, &window)?;
+    drop(coeffs);
+    Ok((samples, ci.primary.num_components))
+}
+
+/// The coefficients of every tile `packets` holds, in planes that lie on the
+/// tiles' grid.
+///
+/// On a budget of several threads each tile is parsed into a plane of its
+/// own, on whichever thread takes it. On one thread the tiles are parsed
+/// into one plane, band by band. A plane a tile there took a fifth longer on
+/// a server processor, for the same coefficients.
+///
+/// # Errors
+///
+/// The error of the first tile, in raster order, that fails to parse.
+fn decode_tiles(ci: &CodedImage, packets: &[tile::BandPacket], codestream: &[u8]) -> crate::error::Result<Vec<decode::CoeffPlane>> {
+    let mut tiles: Vec<usize> = packets.iter().map(|p| p.tile).collect();
+    tiles.sort_unstable();
+    tiles.dedup();
+    let parse = |own: &[tile::BandPacket]| {
+        let mut band = decode::decode_dc_band(ci, own, codestream)?;
+        decode::parse_lp_band(ci, own, codestream, &mut band.plane)?;
+        decode::finish_lp_band(ci, own, &mut band.plane)?;
+        decode::parse_hp_band(ci, own, codestream, &mut band.plane)?;
+        decode::parse_flexbits_band(ci, own, codestream, &mut band.plane)?;
+        decode::propagate_hp_predictions(ci, &mut band.plane);
+        decode::dequantize(ci, own, &mut band.plane)?;
+        Ok(band.plane)
+    };
+    if crate::output::threads() == 1 || tiles.len() <= 1 {
+        return Ok(vec![parse(packets)?]);
+    }
+    let one = |tile: usize| {
+        let own: Vec<tile::BandPacket> = packets.iter().filter(|p| p.tile == tile).cloned().collect();
+        parse(&own)
+    };
+    petunia_kernels::pool::map_units(tiles.len(), crate::output::threads(), |k| one(tiles[k])).into_iter().collect()
+}

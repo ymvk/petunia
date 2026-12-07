@@ -1,0 +1,86 @@
+[package]
+name = "petunia-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Command-line interface for petunia: convert / inspect whole-slide images."
+keywords.workspace = true
+categories = ["command-line-utilities", "multimedia::images", "science"]
+
+# `cargo install petunia-cli` lays down a binary named `petunia`
+# (matches what users actually type) regardless of the crate name.
+[[bin]]
+name = "petunia"
+path = "src/main.rs"
+# The command documents itself through `--help` and the docs site. Its rustdoc
+# would also take the facade library's place, as both are named `petunia`.
+doc = false
+
+[dependencies]
+# Library facade. Its default set reads and writes every format, so
+# `petunia convert in.<any> out.<zarr|ome.zarr|ozx>` works on every supported
+# input format out of the box.
+petunia = { path = "../petunia", version = "0.1.2" }
+
+# The viewer pins its decode workers' thread budget through
+# `concurrency::enter_worker`, which the facade does not re-export. Already in
+# the graph through the facade, so this adds no package.
+petunia-core = { path = "../petunia-core", version = "0.1.2", optional = true }
+
+# `info --json`. Already in the workspace graph through the metadata
+# readers, and hand-rolling JSON string escaping is a bug farm.
+serde_json = "1"
+
+# Argument parsing. derive feature for the #[derive(Parser)] form;
+# `wrap_help` so long help text wraps to terminal width.
+clap = { version = "4", features = ["derive", "wrap_help"] }
+
+# --- viewer-only dependencies (compiled only under `--features viewer`) ---
+# Versions are pinned as a matched set: egui <-> egui-wgpu <-> egui-winit must
+# agree, and wgpu must match what egui-wgpu builds against. winit 0.30's
+# ApplicationHandler is the current (non-deprecated) event-loop shape.
+winit = { version = "0.30", optional = true }
+wgpu = { version = "29", optional = true }
+egui = { version = "0.34", optional = true }
+egui-wgpu = { version = "0.34", optional = true }
+egui-winit = { version = "0.34", optional = true }
+# Block on async wgpu adapter/device init from the synchronous event loop.
+pollster = { version = "0.4", optional = true }
+# Pod/Zeroable for reinterpreting vertex / instance structs as bytes.
+bytemuck = { version = "1.25", features = ["derive"], optional = true }
+# Native multi-file open dialog (macOS / Linux / Windows).
+rfd = { version = "0.15", optional = true }
+# Decode an optional PNG logo for the top bar (small, single-purpose).
+png = { version = "0.17", optional = true }
+
+[features]
+# The interactive debug/inspection viewer (`petunia view <slide>`). Off by
+# default so `cargo install petunia-cli` stays a lean convert/inspect tool with
+# no GPU/windowing stack.
+default = []
+# Read slides straight from object storage: `petunia info s3://bucket/a.svs`,
+# `petunia convert https://host/a.ndpi out.ome.zarr`. Off by default because
+# it pulls the opendal / tokio / cloud-SDK tree that a local-only install
+# should not pay for; the subcommands recognise URLs either way and say to
+# rebuild with this flag.
+remote = ["petunia/remote"]
+viewer = [
+    "dep:petunia-core",
+    "dep:winit",
+    "dep:wgpu",
+    "dep:egui",
+    "dep:egui-wgpu",
+    "dep:egui-winit",
+    "dep:pollster",
+    "dep:bytemuck",
+    "dep:rfd",
+    "dep:png",
+]
+
+[dev-dependencies]
+# Spawn the built binary inside integration tests and assert
+# stdout / exit code. Standard pattern for Rust CLI testing.
+assert_cmd = "2"
+predicates = "3"

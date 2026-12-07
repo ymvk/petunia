@@ -1,0 +1,48 @@
+[package]
+name = "petunia-python"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Python (CPython 3.8+) bindings for petunia histology image readers."
+# Built and published to PyPI by maturin (pyproject.toml), not to crates.io.
+publish = false
+
+[lib]
+# Python module name (what `import petunia` loads). The lib name has
+# to match the Python module name so the produced .so is loadable as
+# `import petunia`. `cdylib` is the only crate-type emitted; an rlib
+# would also land at `target/<profile>/libpetunia.rlib` and collide
+# with the `petunia` facade crate's rlib at the same path. Nothing
+# in the workspace depends on `petunia-python` via a `path =` dep
+# (it's the leaf - Python bindings only), and there are no rust
+# doctests inside this crate, so the rlib was dead weight anyway.
+name = "petunia"
+doc = false
+crate-type = ["cdylib"]
+
+[dependencies]
+# Depend on the facade with its default set, which is every backend, every
+# writer and colour management. This is what gives Python users every format,
+# magic-byte dispatch, bare `.zarr`, and `convert` for free instead of a
+# hand-rolled extension switch. `petunia-core` stays a
+# direct dep so the binding can keep importing the trait/primitive types by
+# their canonical `petunia_core::` paths (the facade re-exports the same types).
+petunia          = { path = "../petunia", version = "0.1.2" }
+petunia-core     = { path = "../petunia-core", version = "0.1.2", features = ["icc"] }
+
+# `abi3-py38` compiles against CPython's stable ABI so a single .so works
+# on every CPython >= 3.8 without per-version rebuilds.
+pyo3 = { version = "0.28.3", features = ["extension-module", "abi3-py38"] }
+numpy = "0.28.0"
+
+[features]
+default = []
+# Open slides straight from object storage: `petunia.Scan("s3://bucket/a.svs")`
+# and `petunia.Scan.open_remote(url)`. The published wheels are built with it
+# (`FEATURES` in the wheels workflow). Off by default so a source build, the
+# sdist's included, skips the opendal / tokio / cloud-SDK tree unless asked:
+# `maturin build --features remote`. Without it the URL forms raise
+# `PetuniaError` naming this flag rather than reporting a missing file.
+remote = ["petunia/remote"]

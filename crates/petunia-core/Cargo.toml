@@ -1,0 +1,41 @@
+[package]
+name = "petunia-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Shared traits and types for petunia histology image readers."
+
+[dependencies]
+# Zero-cost typed reinterpretation of `Vec<u8>` pixel buffers as
+# `&[u16]` / `&[i32]` / `&[f32]` / etc. Used by `Image::as_*()` typed
+# accessors so callers can read the dtype-aware view of the buffer
+# without copying. Pure Rust, no_std, no transitive deps.
+bytemuck = "1.25.0"
+
+# Platform kernels behind safe functions: positioned reads into a buffer
+# without clearing it first.
+petunia-kernels = { path = "../petunia-kernels", version = "0.1.2" }
+
+# The copy of the resampling loops compiled for x86-64-v3, chosen at run time.
+petunia-macros = { path = "../petunia-macros", version = "0.1.2" }
+
+# Optional ICC colour management (the `icc` feature). qcms is Mozilla's
+# CMM: MPL-2.0 (matching petunia), pure Rust, zero transitive deps. Off
+# by default so core stays minimal and readers return raw device RGB.
+qcms = { version = "0.3", optional = true }
+
+# Memory-mapped file I/O behind the `mmap` feature, backing
+# `source::MmapSource`. Thin POSIX `mmap` wrapper on linux/macos (pure
+# Rust + libc FFI, no C build step). Optional because core is
+# deliberately minimal and mmap doesn't exist on wasm - a wasm build
+# turns the feature off and uses `MemSource` / a fetching source.
+memmap2 = { version = "0.9.10", optional = true }
+
+[features]
+default = ["mmap"]
+# Enables `SrgbTransform` (device ICC -> sRGB colour management).
+icc = ["dep:qcms"]
+# Enables `source::MmapSource`, the zero-copy local-file `Source`.
+mmap = ["dep:memmap2"]

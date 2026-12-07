@@ -1,0 +1,30 @@
+[package]
+name = "petunia-ome-tiff"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Self-contained reader for OME-TIFF (Open Microscopy Environment) whole-slide histology images."
+
+[dependencies]
+petunia-core = { path = "../petunia-core", version = "0.1.2" }
+petunia-kernels = { path = "../petunia-kernels", version = "0.1.2" }
+
+# The TIFF container parser and the per-IFD decode engine: every tile and
+# strip codec, the predictors, and the region stitcher. This crate adds the
+# OME dialect on top, which IFD is which plane of which series.
+petunia-tiff = { path = "../petunia-tiff", version = "0.1.2" }
+
+# The writer's compressors. The reader decodes through petunia-tiff.
+petunia-codec = { path = "../petunia-codec", version = "0.1.2", optional = true }
+
+# Zero-copy streaming XML parser for the OME-XML block embedded in the
+# first IFD's ImageDescription tag. Pure Rust, no dependencies of its
+# own beyond libcore + alloc.
+quick-xml = "0.39.3"
+
+[features]
+# The OME-TIFF writer. Off by default: it pulls a compressor into a crate that
+# is otherwise decode-only, and most consumers of this crate only read.
+write = ["dep:petunia-codec", "petunia-codec/deflate", "petunia-codec/lzw"]

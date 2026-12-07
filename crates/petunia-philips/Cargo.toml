@@ -1,0 +1,16 @@
+[package]
+name = "petunia-philips"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Self-contained reader for Philips single-file TIFF whole-slide histology images."
+
+[dependencies]
+petunia-core = { path = "../petunia-core", version = "0.1.2" }
+
+# Philips TIFF is a tiled BigTIFF with a Philips XML metadata dialect + sparse
+# tiles. The generic TIFF reader supplies the parser, tile/strip decoder, and
+# region stitcher (with the sparse-fill hook); this crate adds the XML layer.
+petunia-tiff = { path = "../petunia-tiff", version = "0.1.2" }

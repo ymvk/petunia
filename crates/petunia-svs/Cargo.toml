@@ -1,0 +1,16 @@
+[package]
+name = "petunia-svs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Self-contained reader for Aperio SVS (TIFF-based) histology slides."
+
+[dependencies]
+petunia-core = { path = "../petunia-core", version = "0.1.2" }
+
+# Shared codec primitives: JPEG (Aperio's YCbCr-tagged tiles + associated
+# images, stitched onto the shared JPEGTables prefix), JPEG 2000 (compression
+# codes 33003 / 33005 / 34712) and LZW (LZW-compressed tiles / label images).
+petunia-codec = { path = "../petunia-codec", version = "0.1.2", features = ["jpeg", "jpeg2000", "lzw"] }

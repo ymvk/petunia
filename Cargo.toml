@@ -1,0 +1,27 @@
+[workspace]
+members = [
+    "crates/petunia*",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.2"
+edition = "2024"
+rust-version = "1.93"
+license = "MPL-2.0"
+repository = "https://github.com/ymvk/petunia"
+keywords = ["histology", "pathology", "microscopy", "whole-slide", "imaging"]
+categories = ["multimedia::images", "science"]
+
+# Dev builds compile dependencies at -O2, because a debug run spends most of
+# its time decoding inside them. The `"*"` glob skips workspace members, so
+# petunia's own crates stay at opt-level 0.
+[profile.dev.package."*"]
+opt-level = 2
+
+# Release builds keep Cargo's default profile. Fat LTO with one codegen unit
+# decoded JPEG 6-10% faster on one thread, but walks of JPEG 2000 slides on
+# every core lost 17-19%, LZW and 16-bit zstd 3-5%, and a clean build took
+# twice as long; thin LTO changed nothing (real slides, 2026-11).
+
+
