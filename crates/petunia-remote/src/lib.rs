@@ -588,7 +588,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("petunia-remote-{}.bin", std::process::id()));
         std::fs::write(&path, b"petunia remote range source").expect("write fixture");
 
-        let url = format!("file://{}", path.display());
+        let url = url::Url::from_file_path(&path).expect("absolute path").to_string();
         let src = HttpRangeSource::open(&url).expect("open");
         assert_eq!(src.len(), 27);
         assert_eq!(src.url(), url);
@@ -628,7 +628,7 @@ mod readahead_tests {
             std::process::id()
         ));
         std::fs::write(&path, bytes).expect("write fixture");
-        let url = format!("file://{}", path.display());
+        let url = url::Url::from_file_path(&path).expect("absolute path").to_string();
         (path, url)
     }
 

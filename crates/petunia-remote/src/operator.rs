@@ -290,8 +290,18 @@ fn root_of(path: &str, root: Root) -> String {
 }
 
 fn build_fs(url: &Url, root: Root) -> Result<Operator> {
-    // `file:///abs/path` - empty host, absolute path.
-    let builder = opendal::services::Fs::default().root(&root_of(&decoded_path(url), root));
+    // A file URL names a path on this machine, which is not the URL's path:
+    // `file:///C:/slides/a.svs` is `/C:/slides/a.svs` as a URL path and
+    // `C:\slides\a.svs` on Windows, where the first is no directory at all.
+    // `to_file_path` gives the native form, escapes decoded.
+    let path = url.to_file_path().map_err(|()| {
+        Error::InvalidFormat(format!("URL {url} names no path on this machine"))
+    })?;
+    let dir = match root {
+        Root::Dir => path.as_path(),
+        Root::Parent => path.parent().unwrap_or(&path),
+    };
+    let builder = opendal::services::Fs::default().root(&dir.to_string_lossy());
     Ok(Operator::new(builder).map_err(opendal_err)?.finish())
 }
 
@@ -488,15 +498,38 @@ mod tests {
         assert_eq!(root_of("", Root::Dir), "/");
     }
 
+    /// A file URL for a path in the temporary directory, built as callers
+    /// should: a pasted Windows path is no file URL.
+    fn temp_file_url(name: &str) -> String {
+        Url::from_file_path(std::env::temp_dir().join(name))
+            .expect("the temporary directory is absolute")
+            .to_string()
+    }
+
     /// The `fs` service creates its root at build time, so this points at a
     /// directory that exists rather than inventing one.
     #[test]
     fn object_operator_splits_url_into_root_and_key() {
-        let dir = std::env::temp_dir();
-        let dir = dir.display().to_string();
-        let url = format!("file://{}/a.svs", dir.trim_end_matches('/'));
-        let access = object_operator(&url).expect("build");
+        let access = object_operator(&temp_file_url("a.svs")).expect("build");
         assert_eq!(access.key, "a.svs");
+    }
+
+    /// The root is the native directory, drive letter and all on Windows,
+    /// not the URL's path (`/C:/...`), and a file URL naming another machine
+    /// is refused rather than read from this one.
+    #[test]
+    fn a_file_url_roots_at_the_native_directory() {
+        let url = parse(&temp_file_url("a.svs")).unwrap();
+        let path = url.to_file_path().unwrap();
+        assert_eq!(path.parent().unwrap(), std::env::temp_dir());
+        assert!(build_fs(&url, Root::Parent).is_ok());
+        let remote = parse("file://elsewhere.example/share/a.svs").unwrap();
+        if cfg!(windows) {
+            // A UNC share: a native path, though not one this test can reach.
+            assert!(remote.to_file_path().is_ok());
+        } else {
+            assert!(matches!(build_fs(&remote, Root::Parent), Err(Error::InvalidFormat(_))));
+        }
     }
 
     /// A path with escapes must reach OpenDAL *decoded*, or OpenDAL encodes it
@@ -523,9 +556,8 @@ mod tests {
     /// `.svs` with a space in its name is addressable too.
     #[test]
     fn an_object_key_is_decoded_too() {
-        let dir = std::env::temp_dir();
-        let dir = dir.display().to_string();
-        let url = format!("file://{}/a%20slide%20(1).svs", dir.trim_end_matches('/'));
+        let url = temp_file_url("a slide (1).svs");
+        assert!(url.ends_with("/a%20slide%20(1).svs"), "{url}");
         let access = object_operator(&url).expect("build");
         assert_eq!(access.key, "a slide (1).svs");
     }

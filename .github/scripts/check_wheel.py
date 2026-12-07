@@ -10,6 +10,7 @@ through a file:// URL, and an http URL with nothing behind it must fail to conne
 """
 
 import os
+import pathlib
 import sys
 import tempfile
 
@@ -39,10 +40,9 @@ def main():
             refused = "no remote support" in str(e)
         if "remote" in features:
             assert not refused, "the wheel was to be built with remote, but refuses URLs"
-            # A file:// URL names a POSIX path; Windows paths are not read this way.
-            if os.name != "nt":
-                read = petunia.Scan("file://" + path).level(0)[0:48, 0:64]
-                assert (read == pixels).all(), "the PNG read through a file:// URL differs"
+            # as_uri() gives file:///C:/... on Windows, where "file://" + path is no URL.
+            read = petunia.Scan(pathlib.Path(path).as_uri()).level(0)[0:48, 0:64]
+            assert (read == pixels).all(), "the PNG read through a file:// URL differs"
         else:
             assert refused, "the wheel was built without remote, but opens URLs"
 
