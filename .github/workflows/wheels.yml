@@ -1,0 +1,143 @@
+# Python wheels for every platform, built by maturin, an sdist, and their upload to PyPI. The
+# bindings use CPython's stable ABI (abi3, 3.8 and later), so one wheel per platform serves every
+# Python version.
+#
+# Nothing is uploaded unless a run is started by hand (Actions > wheels > Run workflow) on the
+# version's tag, v<version>, with `publish` set to pypi, and the repository variable PUBLISH_PYPI
+# is "true". The upload uses trusted publishing: no token is stored here, and PyPI must list this
+# repository, this workflow and the job's environment as a trusted publisher of the project.
+name: wheels
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Upload the wheels and the sdist once they are built
+        type: choice
+        options: [none, pypi]
+        default: none
+
+permissions:
+  contents: read
+
+# bash with pipefail everywhere, Windows included, so a failure inside a pipe fails the step.
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  MANIFEST: crates/petunia-python/Cargo.toml
+  # Cargo features the wheels are built with, comma-separated, beyond the default set (every
+  # format). `remote` lets petunia.Scan open http(s), s3, gs, azure and webdav URLs. The sdist
+  # builds without them, so a wheel pip builds from it reads local files only.
+  FEATURES: "remote"
+
+jobs:
+  wheels:
+    name: ${{ matrix.os }} ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: linux, runner: ubuntu-22.04, target: x86_64 }
+          - { os: linux, runner: ubuntu-24.04-arm, target: aarch64 }
+          - { os: macos, runner: macos-14, target: aarch64 }
+          - { os: macos, runner: macos-15-intel, target: x86_64 }
+          - { os: windows, runner: windows-latest, target: x64 }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Build wheel
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          target: ${{ matrix.target }}
+          args: >-
+            --release --locked --out dist --manifest-path ${{ env.MANIFEST }}
+            ${{ env.FEATURES && format('--features {0}', env.FEATURES) || '' }}
+          manylinux: auto
+          # A run that may upload builds without a shared compiler cache.
+          sccache: ${{ github.event_name != 'workflow_dispatch' }}
+      - name: Check the wheel
+        run: |
+          wheel=$(ls dist/*.whl)
+          version=$(basename "$wheel" | cut -d- -f2)
+          python -m pip install --no-index --no-deps "$wheel"
+          python -m pip install numpy
+          cd "$RUNNER_TEMP" && python "$GITHUB_WORKSPACE/.github/scripts/check_wheel.py" "$version" "$FEATURES"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheels-${{ matrix.os }}-${{ matrix.target }}
+          path: dist
+
+  sdist:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Build sdist
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          command: sdist
+          args: --out dist --manifest-path ${{ env.MANIFEST }}
+      # pip falls back to the sdist where no wheel fits, so build and check a wheel from it.
+      - name: Build and check a wheel from the sdist
+        run: |
+          sdist=$(ls dist/*.tar.gz)
+          version=$(basename "$sdist" .tar.gz | cut -d- -f2)
+          python -m pip install numpy
+          python -m pip install --no-deps -v "$sdist"
+          cd "$RUNNER_TEMP" && python "$GITHUB_WORKSPACE/.github/scripts/check_wheel.py" "$version"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheels-sdist
+          path: dist
+
+  pypi:
+    name: Upload to PyPI
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.publish == 'pypi'
+      && vars.PUBLISH_PYPI == 'true' && startsWith(github.ref, 'refs/tags/v')
+    needs: [wheels, sdist]
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: wheels-*
+          path: dist
+          merge-multiple: true
+      - name: Check every file has the tag's version
+        shell: bash
+        run: |
+          want="${GITHUB_REF_NAME#v}"
+          for f in dist/*; do
+            name=$(basename "$f")
+            name="${name%.tar.gz}"
+            version=$(echo "$name" | cut -d- -f2)
+            if [ "$version" != "$want" ]; then
+              echo "$f has version $version, but the tag is $GITHUB_REF_NAME"
+              exit 1
+            fi
+          done
+      # Attestations need a public repository on this plan.
+      - uses: actions/attest-build-provenance@v4
+        if: ${{ !github.event.repository.private }}
+        with:
+          subject-path: dist/*
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv publish --trusted-publishing always --check-url https://pypi.org/simple/ dist/*

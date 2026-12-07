@@ -1,0 +1,190 @@
+# Pre-built `petunia` command-line binaries for Linux (x86-64 and AArch64), macOS (Apple silicon
+# and Intel) and Windows (x64). Each is packed with the README, the licence and the licences of
+# the crates compiled into it, next to a SHA256SUMS file.
+#
+# Every run builds the archives and keeps them as workflow artifacts. A draft GitHub release is
+# made only when a run is started by hand (Actions > release > Run workflow) on the version's tag,
+# v<version>, with `draft` ticked, and the repository variable DRAFT_GITHUB_RELEASE is "true".
+# The draft is checked and published by hand.
+name: release
+
+on:
+  pull_request:
+    paths: [.github/workflows/release.yml]
+  workflow_dispatch:
+    inputs:
+      draft:
+        description: Make a draft GitHub release from the archives
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# bash with pipefail everywhere, Windows included, so a failure inside a pipe fails the step.
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  # Cargo features of the binaries, comma-separated; empty is the default set. `remote` adds URL
+  # inputs; `viewer` adds `petunia view`, which needs a display and a GPU driver at run time.
+  FEATURES: ""
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.container }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Built on the manylinux_2_28 images (AlmaLinux 8), so they need glibc 2.28 or later.
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-latest
+            container: quay.io/pypa/manylinux_2_28_x86_64
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+            container: quay.io/pypa/manylinux_2_28_aarch64
+          - target: aarch64-apple-darwin
+            runner: macos-14
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+          - target: x86_64-pc-windows-msvc
+            runner: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        shell: bash
+        run: |
+          if ! command -v rustup > /dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install stable --profile minimal --target "${{ matrix.target }}"
+          rustup default stable
+      # No build cache: a release binary is built from nothing.
+      - name: Build
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          # The C runtime linked in, so the Windows binary needs no Visual C++ redistributable.
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          features=()
+          if [ -n "$FEATURES" ]; then features=(--features "$FEATURES"); fi
+          cargo build --release --locked -p petunia-cli --target "$TARGET" "${features[@]}" -v 2>&1 | tee build.log
+          # .cargo/config.toml aligns x86-64 branches; a RUSTFLAGS variable would drop that unseen.
+          case "$TARGET" in
+            x86_64-*)
+              grep -q 'x86-align-branch-boundary=32' build.log \
+                || { echo "the x86-64 branch alignment flags were not applied"; exit 1; } ;;
+          esac
+      - name: Run it
+        shell: bash
+        run: |
+          exe="target/${{ matrix.target }}/release/petunia"
+          if [ -f "$exe.exe" ]; then exe="$exe.exe"; fi
+          "$exe" --version
+          "$exe" --help > /dev/null
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bin-${{ matrix.target }}
+          path: |
+            target/${{ matrix.target }}/release/petunia
+            target/${{ matrix.target }}/release/petunia.exe
+          if-no-files-found: error
+
+  package:
+    name: archives and checksums
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: bin-*
+          path: bin
+      - name: Licences of the compiled-in crates
+        run: |
+          cargo install cargo-bundle-licenses --version 5.0.0 --locked
+          cargo bundle-licenses --format yaml --output THIRDPARTY.yml
+      - name: Pack
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "petunia-cli") | .version')
+          mkdir dist
+          for dir in bin/bin-*; do
+            target="${dir#bin/bin-}"
+            name="petunia-$version-$target"
+            mkdir "$name"
+            cp README.md LICENSE.md THIRDPARTY.yml "$name/"
+            if [ -f "$dir/petunia.exe" ]; then
+              cp "$dir/petunia.exe" "$name/"
+              zip -qr "dist/$name.zip" "$name"
+            else
+              cp "$dir/petunia" "$name/"
+              chmod +x "$name/petunia"
+              tar -czf "dist/$name.tar.gz" "$name"
+            fi
+          done
+          cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS
+      # Attestations need a public repository on this plan; only a run that may release makes one.
+      - uses: actions/attest-build-provenance@v4
+        if: ${{ github.event_name == 'workflow_dispatch' && !github.event.repository.private }}
+        with:
+          subject-path: dist/*
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-files
+          path: dist
+
+  draft:
+    name: draft GitHub release
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.draft
+      && vars.DRAFT_GITHUB_RELEASE == 'true' && startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    runs-on: ubuntu-latest
+    environment: github-release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-files
+          path: dist
+      - name: Check the archives have the tag's version
+        run: |
+          want="petunia-${GITHUB_REF_NAME#v}-"
+          for f in dist/*.tar.gz dist/*.zip; do
+            case "$(basename "$f")" in "$want"*) ;; *) echo "$f does not match $GITHUB_REF_NAME"; exit 1 ;; esac
+          done
+      - name: Make or update the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          {
+            echo "Pre-built \`petunia\` command-line tools, version $version."
+            echo
+            echo "Unpack the archive for your platform and put \`petunia\` on your PATH."
+            echo "SHA256SUMS lists each archive's checksum."
+          } > notes.md
+          if draft=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft -q .isDraft 2> /dev/null); then
+            # A run started again refreshes its own draft, but never touches a published release.
+            if [ "$draft" != "true" ]; then
+              echo "$GITHUB_REF_NAME is already published; leaving it alone"
+              exit 1
+            fi
+            gh release upload "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
+              --draft --verify-tag --title "petunia $version" --notes-file notes.md
+          fi

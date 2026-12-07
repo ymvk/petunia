@@ -1,0 +1,108 @@
+# Checks every change. Type-checks and lints the workspace under each feature set that gates
+# code, runs the in-crate unit tests and doc examples on Linux, macOS and Windows, and builds with
+# the oldest Rust the workspace supports.
+#
+# The fixture set is not part of this repository. Tests that read a fixture look for it under
+# PETUNIA_TEST_DATA and pass without reading anything when it is unset, as it is here.
+#
+# RUSTFLAGS is never set: it would replace the flags .cargo/config.toml gives x86-64 builds.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# bash with pipefail everywhere, Windows included, so a failure inside a pipe fails the step.
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    name: check, clippy and rustdoc
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Check each feature set
+        run: |
+          cargo check --locked --workspace --all-targets
+          cargo check --locked -p petunia --no-default-features
+          cargo check --locked -p petunia --no-default-features --features svs,ndpi,remote
+          cargo check --locked -p petunia-cli --features viewer,remote
+          cargo check --locked -p petunia-python --features remote
+      - name: Clippy
+        run: |
+          cargo clippy --locked --workspace --no-deps --all-targets -- -D warnings
+          cargo clippy --locked --no-deps --all-targets -p petunia-ome-zarr -p petunia-ome-tiff \
+            --features petunia-ome-zarr/write,petunia-ome-tiff/write -- -D warnings
+          cargo clippy --locked --no-deps --all-targets -p petunia --features all,remote -- -D warnings
+          cargo clippy --locked --no-deps -p petunia-cli --features viewer,remote -- -D warnings
+          # The published wheels are built with remote.
+          cargo clippy --locked --no-deps -p petunia-python --features remote -- -D warnings
+      - name: Rustdoc links
+        env:
+          RUSTDOCFLAGS: -D rustdoc::broken_intra_doc_links -D rustdoc::private_intra_doc_links
+        run: cargo doc --locked --no-deps --workspace
+
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # The Python extension has no Rust tests; the wheels workflow builds and imports it.
+      # --no-fail-fast runs every crate's tests even after one fails, so a run reports them all.
+      - name: Unit tests and doc examples
+        run: cargo test --locked --no-fail-fast --workspace --exclude petunia-python
+      - name: Writers
+        run: >-
+          cargo test --locked --no-fail-fast -p petunia-ome-zarr -p petunia-ome-tiff
+          --features petunia-ome-zarr/write,petunia-ome-tiff/write
+      # A workspace doc test run skips the examples behind a feature, so these crates run again.
+      - name: Feature-gated doc examples
+        run: |
+          cargo test --locked --no-fail-fast --doc -p petunia --features all,remote
+          cargo test --locked --no-fail-fast --doc -p petunia-ome-zarr --features write,remote
+
+  msrv:
+    name: oldest supported Rust
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the workspace's rust-version
+        id: msrv
+        run: |
+          msrv=$(cargo metadata --no-deps --format-version 1 | jq -r '[.packages[].rust_version] | unique | .[0]')
+          case "$msrv" in *.*.*) ;; *) msrv="$msrv.0" ;; esac
+          rustup toolchain install "$msrv" --profile minimal
+          echo "toolchain=$msrv" >> "$GITHUB_OUTPUT"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: msrv-${{ steps.msrv.outputs.toolchain }}
+      - name: Check with ${{ steps.msrv.outputs.toolchain }}
+        env:
+          TOOLCHAIN: ${{ steps.msrv.outputs.toolchain }}
+        run: |
+          cargo "+$TOOLCHAIN" check --locked --workspace --all-targets
+          cargo "+$TOOLCHAIN" check --locked -p petunia-cli --features viewer,remote
