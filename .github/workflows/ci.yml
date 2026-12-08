@@ -1,6 +1,7 @@
-# Checks every change. Type-checks and lints the workspace under each feature set that gates
-# code, runs the in-crate unit tests and doc examples on Linux, macOS and Windows, and builds with
-# the oldest Rust the workspace supports.
+# Checks a change when asked to: a run started by hand (Actions > ci > Run workflow), or a pull
+# request. A push alone starts nothing. Type-checks and lints the workspace under each feature set
+# that gates code, runs the in-crate unit tests and doc examples on Linux, macOS and Windows, and
+# builds with the oldest Rust the workspace supports.
 #
 # The fixture set is not part of this repository. Tests that read a fixture look for it under
 # PETUNIA_TEST_DATA and pass without reading anything when it is unset, as it is here.
@@ -9,8 +10,6 @@
 name: ci
 
 on:
-  push:
-    branches: [main]
   pull_request:
   workflow_dispatch:
 

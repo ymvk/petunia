@@ -1,5 +1,6 @@
-# The crates.io release. On every change: package every crate, check that none of the locked
-# dependencies is yanked, and dry-run the publish of the crates not yet on crates.io.
+# The crates.io release. On a run started by hand, or a pull request: package every crate, check
+# that none of the locked dependencies is yanked, and dry-run the publish of the crates not yet on
+# crates.io. A push alone starts nothing.
 #
 # The publish job runs only when a run is started by hand (Actions > crates > Run workflow) on the
 # version's tag, v<version>, with `publish` ticked, and the repository variable PUBLISH_CRATES_IO
@@ -13,8 +14,6 @@
 name: crates
 
 on:
-  push:
-    branches: [main]
   pull_request:
   workflow_dispatch:
     inputs:

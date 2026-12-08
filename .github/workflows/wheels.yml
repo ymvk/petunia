@@ -1,6 +1,7 @@
 # Python wheels for every platform, built by maturin, an sdist, and their upload to PyPI. The
 # bindings use CPython's stable ABI (abi3, 3.8 and later), so one wheel per platform serves every
-# Python version.
+# Python version. They are built on a run started by hand or a pull request; a push alone starts
+# nothing.
 #
 # Nothing is uploaded unless a run is started by hand (Actions > wheels > Run workflow) on the
 # version's tag, v<version>, with `publish` set to pypi, and the repository variable PUBLISH_PYPI
@@ -9,8 +10,6 @@
 name: wheels
 
 on:
-  push:
-    branches: [main]
   pull_request:
   workflow_dispatch:
     inputs:
