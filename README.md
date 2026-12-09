@@ -30,37 +30,47 @@ cargo install petunia-cli
 cargo install petunia-cli --features viewer
 ```
 
+#### Python
+
+```bash
+# Install from PyPI; the wheels also read http(s), s3, gs, azure and webdav URLs
+pip install petunia
+
+# Or build from source; add `--features remote` to read URLs
+pip install maturin numpy && cd crates/petunia-python && maturin develop --release
+```
+
 ## Formats
 
 `petunia` supports reading brightfield, fluorescence, _N_-channel and _XYZCT_
 images all through the same API. Remote reads need the `remote` feature.
 All formats can be written to `ome.zarr`, `zarr`, or `ome-tiff`.
 
-| Format | Extensions | Feature | Read | Write | Remote |
-| --- | --- | --- | --- | --- | --- |
-| OME-Zarr | `.ome.zarr`, `.ozx` | `ome-zarr` | Yes | Yes | Yes |
-| Zarr v3 | `.zarr` | `ome-zarr` | Yes | Yes | Yes |
-| OME-TIFF | `.ome.tif`, `.ome.tiff` | `ome-tiff` | Yes | Yes | Yes |
-| ImageJ TIFF | `.tif`, `.tiff` | `tiff` | Yes | Yes | Yes |
-| Philips TIFF | `.tif`, `.tiff` | `philips` | Yes | No | Yes |
-| Trestle TIFF | `.tif`, `.tiff` | `trestle` | Yes | No | No |
-| Huron TIFF | `.tif`, `.tiff` | `huron` | Yes | No | Yes |
-| Ventana BIF | `.bif`, `.tif` | `ventana` | Yes | No | Yes |
-| Akoya qptiff | `.qptiff`, `.tif` | `qptiff` | Yes | No | Yes |
-| Aperio SVS | `.svs` | `svs` | Yes | No | Yes |
-| Hamamatsu NDPI | `.ndpi` | `ndpi` | Yes | No | Yes |
-| Hamamatsu VMS | `.vms` | `vms` | Yes | No | No |
-| Leica SCN | `.scn` | `scn` | Yes | No | Yes |
-| 3DHistech MIRAX | `.mrxs` | `mrxs` | Yes | No | No |
-| DICOM WSI | folder of `.dcm` | `dicom` | Yes | No | No |
-| Zeiss CZI | `.czi` | `czi` | Yes | No | Yes |
-| Zeiss ZVI | `.zvi` | `zvi` | Yes | No | Yes |
-| Olympus VSI | `.vsi` | `vsi` | Yes | No | No |
-| KFBio | `.kfb`, `.kfbf` | `kfbio` | Yes | No | Yes |
-| Philips iSyntax | `.isyntax`, `.i2syntax` | `isyntax` | Yes | No | Yes |
-| TIFF | `.tif`, `.tiff` | `tiff` | Yes | Yes | Yes |
-| JPEG | `.jpg`, `.jpeg` | `jpeg` | Yes | Yes | Yes |
-| PNG | `.png` | `png` | Yes | Yes | Yes |
+| Format          | Extensions               | Feature    | Read | Write | Remote |
+| ---             | ---                      | ---        | ---  | ---   | ---    |
+| OME-Zarr        | `.ome.zarr`, `.ozx`      | `ome-zarr` | Yes  | Yes   | Yes    |
+| Zarr v3         | `.zarr`                  | `ome-zarr` | Yes  | Yes   | Yes    |
+| OME-TIFF        | `.ome.tif`, `.ome.tiff`  | `ome-tiff` | Yes  | Yes   | Yes    |
+| ImageJ TIFF     | `.tif`, `.tiff`          | `tiff`     | Yes  | Yes   | Yes    |
+| Philips TIFF    | `.tif`, `.tiff`          | `philips`  | Yes  | No    | Yes    |
+| Trestle TIFF    | `.tif`, `.tiff`          | `trestle`  | Yes  | No    | No     |
+| Huron TIFF      | `.tif`, `.tiff`          | `huron`    | Yes  | No    | Yes    |
+| Ventana BIF     | `.bif`, `.tif`           | `ventana`  | Yes  | No    | Yes    |
+| Akoya qptiff    | `.qptiff`, `.tif`        | `qptiff`   | Yes  | No    | Yes    |
+| Aperio SVS      | `.svs`                   | `svs`      | Yes  | No    | Yes    |
+| Hamamatsu NDPI  | `.ndpi`                  | `ndpi`     | Yes  | No    | Yes    |
+| Hamamatsu VMS   | `.vms`                   | `vms`      | Yes  | No    | No     |
+| Leica SCN       | `.scn`                   | `scn`      | Yes  | No    | Yes    |
+| 3DHistech MIRAX | `.mrxs`                  | `mrxs`     | Yes  | No    | No     |
+| DICOM WSI       | `.dcm`, folder of `.dcm` | `dicom`    | Yes  | No    | No     |
+| Zeiss CZI       | `.czi`                   | `czi`      | Yes  | No    | Yes    |
+| Zeiss ZVI       | `.zvi`                   | `zvi`      | Yes  | No    | Yes    |
+| Olympus VSI     | `.vsi`                   | `vsi`      | Yes  | No    | No     |
+| KFBio           | `.kfb`, `.kfbf`          | `kfbio`    | Yes  | No    | Yes    |
+| Philips iSyntax | `.isyntax`, `.i2syntax`  | `isyntax`  | Yes  | No    | Yes    |
+| TIFF            | `.tif`, `.tiff`          | `tiff`     | Yes  | Yes   | Yes    |
+| JPEG            | `.jpg`, `.jpeg`          | `jpeg`     | Yes  | Yes   | Yes    |
+| PNG             | `.png`                   | `png`      | Yes  | Yes   | Yes    |
 
 ## Usage
 
@@ -223,14 +233,6 @@ petunia view slide.svs
 </p>
 
 ## Python
-
-```bash
-# Install from PyPI; the wheels also read http(s), s3, gs, azure and webdav URLs
-pip install petunia
-
-# Or build from source; add `--features remote` to read URLs
-pip install maturin numpy && cd crates/petunia-python && maturin develop --release
-```
 
 ```python
 import petunia
