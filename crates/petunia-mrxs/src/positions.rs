@@ -19,6 +19,11 @@
 //! Either way the blob is referenced by an `Index.dat` non-hierarchical record.
 //! Its first 296 bytes mirror the `Data*.dat` header layout, and the position
 //! records follow.
+//!
+//! Positions come back in camera-image pixels, the full resolution that
+//! `IMAGENUMBER_X` and `DIGITIZER_WIDTH` count. A slide re-saved at a reduced
+//! resolution records them in its own level-0 pixels, and they are scaled up
+//! here by its level-0 `2 ^ IMAGE_CONCAT_FACTOR`.
 
 use crate::data_files::DataFiles;
 use crate::error::{Error, Result};
@@ -32,11 +37,11 @@ pub struct Position {
     /// `CURRENT_SLIDE_VERSION >= 1.9`); always `0` on older
     /// slides where the flag is unused.
     pub flag: u8,
-    /// Pixel X-coordinate of the camera position.
+    /// X-coordinate of the camera position, in camera-image pixels.
     ///
     /// May be negative.
     pub x: i32,
-    /// Pixel Y-coordinate of the camera position.
+    /// Y-coordinate of the camera position, in camera-image pixels.
     ///
     /// May be negative.
     pub y: i32,
@@ -227,6 +232,7 @@ fn decode_position_records(
     // the trailing all-zero rows) or slightly larger (alignment
     // padding); just decode what we have, capped at expected.
     let cap = (n_positions as u64).min(expected) as usize;
+    let scale = position_scale(manifest)?;
     let mut positions = Vec::with_capacity(cap);
     let mut has_flag = false;
     for i in 0..cap {
@@ -247,6 +253,11 @@ fn decode_position_records(
         if flag != 0 {
             has_flag = true;
         }
+        let (Some(x), Some(y)) = (x.checked_mul(scale), y.checked_mul(scale)) else {
+            return Err(Error::InvalidFormat(format!(
+                "MIRAX position buffer: camera {i} at ({x}, {y}) overflows scaled by {scale}"
+            )));
+        };
         positions.push(Position { flag, x, y });
     }
     Ok(PositionBuffer {
@@ -254,6 +265,21 @@ fn decode_position_records(
         compressed,
         has_meaningful_flags: has_flag,
     })
+}
+
+/// How many camera-image pixels one recorded position unit spans.
+///
+/// A slide re-saved at a reduced resolution records its positions in its
+/// level-0 pixels, each of which spans the level's `2 ^ IMAGE_CONCAT_FACTOR`
+/// camera-image pixels per axis. An original scan's level 0 has a factor of 0.
+fn position_scale(manifest: &Manifest) -> Result<i32> {
+    let exp = manifest.layer_level(0, 0).and_then(|l| l.concat_factor).unwrap_or(0);
+    if exp >= 30 {
+        return Err(Error::InvalidFormat(format!(
+            "MIRAX level-0 IMAGE_CONCAT_FACTOR too large: {exp}"
+        )));
+    }
+    Ok(1i32 << exp)
 }
 
 #[cfg(test)]
@@ -325,6 +351,38 @@ mod tests {
         let buf = decode_position_records(&bytes, &m, false).unwrap();
         assert!(buf.has_meaningful_flags);
         assert!(buf.positions[0].populated());
+    }
+
+    /// A slide re-saved at 1/16 (level-0 factor 4) records its positions in
+    /// its own pixels, and they come back 16 times larger.
+    #[test]
+    fn scales_a_resaved_slides_positions_to_camera_pixels() {
+        let mut m = make_synth_manifest(8, 8);
+        m.layer_levels.insert(
+            (0, 0),
+            crate::manifest::LayerLevel {
+                section: "LAYER_0_LEVEL_0_SECTION".into(),
+                image_format: Some("JPEG".into()),
+                digitizer_width: Some(340),
+                digitizer_height: Some(256),
+                mpp_x: None,
+                mpp_y: None,
+                fill_color_bgr: None,
+                concat_factor: Some(4),
+                overlap_x: Some(7.5),
+                overlap_y: Some(7.5),
+                raw: Default::default(),
+            },
+        );
+        let bytes = make_synth_records(4, true);
+        let buf = decode_position_records(&bytes, &m, false).unwrap();
+        assert_eq!(buf.positions[0], Position { flag: 1, x: 0, y: 0 });
+        assert_eq!(buf.positions[3], Position { flag: 1, x: 300 * 16, y: 600 * 16 });
+
+        // A record too far out to scale is refused, not wrapped.
+        let mut far = make_synth_records(1, true);
+        far[1..5].copy_from_slice(&(i32::MAX / 8).to_le_bytes());
+        assert!(decode_position_records(&far, &m, false).is_err());
     }
 
     #[test]

@@ -21,6 +21,11 @@
 //! divide the level-0 base extent by the cumulative
 //! `image_concat = 2 ^ Σ IMAGE_CONCAT_FACTOR`.
 //!
+//! A slide re-saved at a reduced resolution has a non-zero factor at
+//! level 0, so its level 0 is already a downsample of the camera images.
+//! It records its overlap in its own pixels, which are scaled up by its
+//! `image_concat` before the sum.
+//!
 //! `OVERLAP_X` and `OVERLAP_Y` are NOT the same as
 //! `IMAGE_OVERLAP_MICROMETERS_X`/`_Y` in `[GENERAL]`; the
 //! pyramid-relevant overlap is in pixels and per-level.
@@ -83,8 +88,11 @@ pub struct PyramidLevel {
 pub struct Pyramid {
     /// One entry per HIER_0 zoom level, in level-index order.
     pub levels: Vec<PyramidLevel>,
-    /// Level-0 `image_concat`, which scales the slide-position-buffer records
-    /// to pixel coordinates.
+    /// Level-0 `image_concat`.
+    ///
+    /// `1` on an original scan, and larger on a slide re-saved at a reduced
+    /// resolution, which records its level-0 overlap and camera positions in
+    /// its own pixels. Those are scaled by this to camera-image pixels.
     pub level_0_image_concat: u32,
     /// `CameraImageDivisionsPerSide`. Each camera frame is stored as this many
     /// images across and down.
@@ -146,8 +154,20 @@ impl Pyramid {
         let s0 = sections[0];
         let image_w0 = require_u32(s0.digitizer_width, &s0.section, "DIGITIZER_WIDTH")?;
         let image_h0 = require_u32(s0.digitizer_height, &s0.section, "DIGITIZER_HEIGHT")?;
-        let overlap_x0 = s0.overlap_x.unwrap_or(0.0);
-        let overlap_y0 = s0.overlap_y.unwrap_or(0.0);
+        // A slide re-saved at a reduced resolution starts at a downsample:
+        // its level 0 already concatenates camera images, and records its
+        // overlap in its own pixels. The extent is summed in camera-image
+        // pixels, so that overlap is scaled up to them first.
+        let exp0 = s0.concat_factor.unwrap_or(0);
+        if exp0 >= 30 {
+            return Err(Error::InvalidFormat(format!(
+                "MIRAX [{}] IMAGE_CONCAT_FACTOR too large: {exp0}",
+                s0.section
+            )));
+        }
+        let level_0_image_concat: u32 = 1u32 << exp0;
+        let overlap_x0 = s0.overlap_x.unwrap_or(0.0) * f64::from(level_0_image_concat);
+        let overlap_y0 = s0.overlap_y.unwrap_or(0.0) * f64::from(level_0_image_concat);
 
         let base_w = base_extent(images_x, divisions, image_w0 as f64, overlap_x0);
         let base_h = base_extent(images_y, divisions, image_h0 as f64, overlap_y0);
@@ -166,7 +186,6 @@ impl Pyramid {
         let has_subtile_path = has_position_buffer || has_overlap;
 
         let mut total_exp: u32 = 0;
-        let mut level_0_image_concat: u32 = 0;
         let mut levels: Vec<PyramidLevel> = Vec::with_capacity(sections.len());
         for (i, s) in sections.iter().enumerate() {
             let exp = s.concat_factor.unwrap_or(0);
@@ -189,9 +208,6 @@ impl Pyramid {
                 )));
             }
             let image_concat: u32 = 1u32 << total_exp;
-            if i == 0 {
-                level_0_image_concat = image_concat;
-            }
 
             let image_w = require_u32(s.digitizer_width, &s.section, "DIGITIZER_WIDTH")?;
             let image_h = require_u32(s.digitizer_height, &s.section, "DIGITIZER_HEIGHT")?;
@@ -335,6 +351,31 @@ mod tests {
         // -> 244 boundary sub-tiles, last one keeps full height, 243 reduced.
         // 976*256 - 243*120 = 249856 - 29160 = 220696.
         assert_eq!(base_extent(976, 4, 256.0, 120.0), 220_696);
+    }
+
+    /// CMU-1 re-saved at 1/16 records its 120 px overlap as 7.5 of its own
+    /// pixels, so its level 0 has the size of the original's 1/16 level.
+    #[test]
+    fn a_resaved_level_0_scales_its_overlap() {
+        let ini = "[GENERAL]\nIMAGENUMBER_X = 352\nIMAGENUMBER_Y = 976\n\
+                   CameraImageDivisionsPerSide = 4\n\n\
+                   [HIERARCHICAL]\nINDEXFILE = Index.dat\nPAGEELEMENTCOUNT = 128\nPAGELENGTH = 2048\n\
+                   HIER_COUNT = 1\nNONHIER_COUNT = 0\nHIER_0_NAME = Slide zoom level\n\
+                   HIER_0_COUNT = 2\nHIER_0_SECTION = LAYER_0_SECTION\n\
+                   HIER_0_VAL_0_SECTION = LAYER_0_LEVEL_0_SECTION\n\
+                   HIER_0_VAL_1_SECTION = LAYER_0_LEVEL_1_SECTION\n\n\
+                   [DATAFILE]\nFILE_COUNT = 1\nFILE_0 = Data0000.dat\n\n\
+                   [LAYER_0_LEVEL_0_SECTION]\nDIGITIZER_WIDTH = 340\nDIGITIZER_HEIGHT = 256\n\
+                   OVERLAP_X = 7.5\nOVERLAP_Y = 7.5\nIMAGE_FORMAT = JPEG\nIMAGE_CONCAT_FACTOR = 4\n\n\
+                   [LAYER_0_LEVEL_1_SECTION]\nDIGITIZER_WIDTH = 340\nDIGITIZER_HEIGHT = 256\n\
+                   OVERLAP_X = 3.75\nOVERLAP_Y = 3.75\nIMAGE_FORMAT = JPEG\nIMAGE_CONCAT_FACTOR = 1\n";
+        let p = Pyramid::from_manifest(&crate::manifest::parse(ini).expect("parse")).expect("pyramid");
+        assert_eq!(p.level_0_image_concat, 16);
+        // The camera-image extent of `base_extent_cmu1_x` and `_y`.
+        assert_eq!((p.levels[0].width, p.levels[0].height), (109_240 / 16, 220_696 / 16));
+        assert_eq!(p.levels[0].downsample, 1.0);
+        assert_eq!((p.levels[1].width, p.levels[1].height), (109_240 / 32, 220_696 / 32));
+        assert_eq!(p.levels[1].downsample, 2.0);
     }
 
     #[test]

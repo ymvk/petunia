@@ -30,8 +30,9 @@
 //!
 //! `image_w0` and `image_h0` are the level-0 sub-tile size from the digitizer
 //! dimensions, and `xx` and `yy` are the sub-tile coordinates at this level.
-//! Camera positions are recorded in level-0 pixels, so the final division
-//! brings them into this level's pixel space.
+//! Camera positions are in camera-image pixels, as the position buffer hands
+//! them over even for a slide re-saved at a reduced resolution, so the final
+//! division brings them into this level's pixel space.
 //!
 //! Adjacent tiles within a camera frame paste edge to edge. At camera-frame
 //! boundaries the decoded tiles overlap by `OVERLAP_X` and `OVERLAP_Y`. Each

@@ -128,6 +128,8 @@ pub struct LayerLevel {
     ///
     /// Level 0 typically has 0 here, which starts `image_concat` at 1, and a
     /// later level typically has 1, which doubles the concat factor each time.
+    /// A slide re-saved at a reduced resolution has more than 0 at level 0,
+    /// so its pyramid starts at a downsample of the camera images.
     pub concat_factor: Option<u32>,
     /// `OVERLAP_X` in pixels, the per-level overlap between adjacent camera
     /// frames in the X direction.
