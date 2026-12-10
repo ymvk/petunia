@@ -91,7 +91,9 @@ fn main() -> ExitCode {
         Cmd::Ls(args) => (ls::run(args), "Ls"),
         Cmd::Thumbnail(args) => (extract::run_thumbnail(args), "Thumbnail"),
         Cmd::Extract(args) => (extract::run_extract(args), "Extract"),
-        Cmd::Validate(args) => (validate::run(args), "Validate"),
+        // The verdict is the output, so an invalid store is not a failed run
+        // and gets no error line; the exit status alone carries it.
+        Cmd::Validate(args) => return validate::run(args),
         #[cfg(feature = "viewer")]
         Cmd::View(args) => (view::run(args), "View"),
     };

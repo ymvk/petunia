@@ -100,6 +100,11 @@ petunia validate slide.ome.zarr --schema-only
 petunia validate attrs.json --profile strict --explain
 ```
 
+The exit status is 0 when `valid` is true and 1 when it is false. Input holding no OME-Zarr
+document, such as a plain `.zarr` or an empty directory, is not valid. `--schema-only` exits 0
+every time and calls a document of a kind petunia does not read valid, which is what the
+specification's own conformance runner expects.
+
 ## Output
 
 ```bash

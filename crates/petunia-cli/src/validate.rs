@@ -47,6 +47,12 @@
 //! asks, because rejecting a document the specification calls valid is the
 //! failure it counts. The other findings stay in the message either way.
 //!
+//! Input holding no OME-Zarr document petunia reads, such as a plain Zarr store
+//! or an empty directory, is not valid by default. The exit status says the
+//! same as `valid`, so a script can branch on it. `--schema-only` keeps both at
+//! what the runner expects, which is `valid` true for a document of a kind
+//! petunia does not model and an exit status of 0 every time.
+//!
 //! # A document, or a store
 //!
 //! A JSON file is one attributes document, judged alone, which is conformance
@@ -67,6 +73,7 @@
 //! for both would make a conformance run impossible to read.
 
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
 use petunia::ome_zarr::hierarchy::{judge_document, judge_store, ome_block};
 use petunia::ome_zarr::metadata::NgffVersion;
@@ -135,36 +142,36 @@ impl From<CliProfile> for Profile {
     }
 }
 
-pub fn run(args: ValidateArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let report = match inspect(&args) {
-        Ok(Outcome::Judged(r)) => r,
-        // Nothing here this build knows how to judge. Reported as valid with
-        // the reason attached, for the argument in `Outcome::Unjudged`.
+/// Print the verdict on stdout and give it as the exit status too.
+///
+/// By default the status is a failure whenever `valid` is false, so a script
+/// can branch on it. Under `--schema-only` it is a success every time, because
+/// the specification's conformance runner reads the verdict from stdout and
+/// counts any non-zero exit as a crash.
+pub fn run(args: ValidateArgs) -> ExitCode {
+    let (valid, message) = match inspect(&args) {
+        Ok(Outcome::Judged(report)) => {
+            if args.explain {
+                for d in &report.diagnostics {
+                    crate::report::explicit(&explained(d));
+                }
+            }
+            let ok = if args.schema_only { report.is_valid() } else { report.is_sound() };
+            (ok, report.summary())
+        }
+        // Nothing here this build reads as OME-Zarr; see `Outcome::Unjudged`.
         Ok(Outcome::Unjudged(why)) => {
             if args.explain {
                 crate::report::explicit(&why);
             }
-            emit(true, &why);
-            return Ok(());
+            (args.schema_only, why)
         }
-        // A file that cannot be read or parsed is a verdict, not a crash: the
-        // runner wants `{"valid": false}` for it like any other rejection, and
-        // exiting non-zero would look to it like petunia had fallen over.
-        Err(why) => {
-            emit(false, &why);
-            return Ok(());
-        }
+        // A file that cannot be read or parsed is a verdict, not a crash, so it
+        // is reported in the same shape as any other rejection.
+        Err(why) => (false, why),
     };
-
-    if args.explain {
-        for d in &report.diagnostics {
-            crate::report::explicit(&explained(d));
-        }
-    }
-
-    let ok = if args.schema_only { report.is_valid() } else { report.is_sound() };
-    emit(ok, &report.summary());
-    Ok(())
+    emit(valid, &message);
+    if valid || args.schema_only { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
 /// One diagnostic as an `--explain` line, leading with its severity.
@@ -184,13 +191,15 @@ fn explained(d: &Diagnostic) -> String {
 /// What [`inspect`] found.
 enum Outcome {
     Judged(Report),
-    /// The document is of a kind this build does not model.
+    /// Nothing in the input is an OME-Zarr document this build reads, such as
+    /// a plain Zarr store, a JSON file with no OME attributes, or a document of
+    /// a kind petunia does not model.
     ///
-    /// Reported as valid, with the reason. Manufacturing a rejection would
-    /// make petunia disagree with the specification about files that are
-    /// perfectly good. The gap still shows up in a conformance run, where
-    /// every *invalid* document of an unmodelled kind is counted as a failure
-    /// because petunia will have called it valid.
+    /// Not valid by default, since nothing was confirmed. Under
+    /// `--schema-only` it is reported as valid, because a document of a kind
+    /// petunia does not model may be perfectly good, and rejecting one is the
+    /// failure a conformance run counts. The gap still shows up there, where
+    /// every *invalid* document of an unmodelled kind counts as a failure.
     Unjudged(String),
 }
 
@@ -222,8 +231,7 @@ fn inspect(args: &ValidateArgs) -> Result<Outcome, String> {
             .map_err(|e| e.to_string())?;
         if judged.kinds.is_empty() {
             return Ok(Outcome::Unjudged(format!(
-                "Not judged: {} group(s) walked, none holding a modelled \
-                 OME-Zarr document",
+                "Not judged: no OME-Zarr document found in {} group(s)",
                 judged.groups
             )));
         }
