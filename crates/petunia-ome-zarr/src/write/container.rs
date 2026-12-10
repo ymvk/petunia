@@ -25,6 +25,10 @@
 //! single-image store, and a reader that consults only the first `multiscales`
 //! entry reads the slide rather than its barcode.
 //!
+//! Each slot is also a group of its own, with no attributes. Zarr v3 has no
+//! implicit groups, so a slot without its own `zarr.json` would hide its levels
+//! from anything that walks the hierarchy rather than following `multiscales`.
+//!
 //! # What each image carries
 //!
 //! Name, channels, photometric interpretation and ICC profile are per-image and
@@ -408,6 +412,10 @@ pub(crate) fn write_container_into_store(
     for (pi, plan) in plans.iter().enumerate() {
         let pyramid = image_of(src, plan.index)?;
         let slot = slots.get(pi).and_then(Option::as_deref);
+        if let Some(s) = slot {
+            // The slot's own group node; see the module docs.
+            super::write_group(store.clone(), &format!("{root}/{s}"), serde_json::Map::new())?;
+        }
         let paths: Vec<String> = (0..plan.levels.len())
             .map(|j| match slot {
                 Some(s) => format!("{s}/{j}"),
