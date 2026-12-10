@@ -191,16 +191,22 @@ impl Report {
     /// The one-line summary a caller prints when it does not want the list.
     ///
     /// Empty when the document is valid and has nothing worth remarking on.
+    ///
+    /// Schema errors and semantic findings are counted apart, so the line
+    /// agrees with whichever of [`Report::is_valid`] and [`Report::is_sound`]
+    /// the caller reports beside it.
     pub fn summary(&self) -> String {
-        let (errors, warnings): (Vec<_>, Vec<_>) = self
-            .diagnostics
-            .iter()
-            .partition(|d| matches!(d.severity, Severity::Error | Severity::Semantic));
-        match (errors.first(), errors.len(), warnings.len()) {
-            (None, _, 0) => String::new(),
-            (None, _, w) => format!("{w} warning(s); first: {}", warnings[0]),
-            (Some(first), 1, 0) => first.to_string(),
-            (Some(first), e, w) => format!("{e} error(s), {w} warning(s); first: {first}"),
+        let count = |s: Severity| self.diagnostics.iter().filter(|d| d.severity == s).count();
+        let (errors, semantic, warnings) =
+            (count(Severity::Error), count(Severity::Semantic), count(Severity::Warning));
+        match self.faults().next() {
+            None if warnings == 0 => String::new(),
+            None => format!("{warnings} warning(s); first: {}", self.diagnostics[0]),
+            Some(first) if errors + semantic == 1 && warnings == 0 => first.to_string(),
+            Some(first) => format!(
+                "{errors} error(s), {semantic} semantic finding(s), {warnings} warning(s); \
+                 first: {first}"
+            ),
         }
     }
 }
@@ -278,6 +284,24 @@ mod tests {
         assert!(!r.is_valid());
         assert_eq!(r.errors().count(), 1);
         assert!(r.summary().contains("/axes/1/name"), "{}", r.summary());
+    }
+
+    /// A valid but unsound report must not summarise its findings as errors,
+    /// or a verdict of valid would sit beside a count of errors.
+    #[test]
+    fn semantic_findings_are_counted_apart_from_errors() {
+        let r = Report {
+            diagnostics: vec![
+                Diagnostic::semantic("/label", "ancestor-group-exists", "no group"),
+                Diagnostic::semantic("/macro", "ancestor-group-exists", "no group"),
+            ],
+        };
+        assert!(r.is_valid() && !r.is_sound());
+        assert!(
+            r.summary().starts_with("0 error(s), 2 semantic finding(s), 0 warning(s)"),
+            "{}",
+            r.summary()
+        );
     }
 
     #[test]

@@ -90,10 +90,11 @@ With the `remote` feature, `info`, `convert`, `thumbnail`, `extract` and `view` 
 
 ```bash
 # Check a store or a .ozx; stdout is one JSON object with `valid` and `message`
+# A store fails on anything that makes it unreadable, such as a dataset path naming no array
 petunia validate slide.ozx
 
-# Also fail on contradictions the schema cannot express, such as a scale whose length differs from the axis count
-petunia validate slide.ome.zarr --sound
+# Ask only whether the documents satisfy the schema, as the specification's own verdict does
+petunia validate slide.ome.zarr --schema-only
 
 # Judge one attributes document against the strict schema profile and print each finding to stderr
 petunia validate attrs.json --profile strict --explain

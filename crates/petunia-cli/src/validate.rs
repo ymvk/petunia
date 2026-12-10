@@ -25,26 +25,27 @@
 //! conformance can be checked by someone who does not trust petunia.
 //!
 //! ```sh
-//! python3 ./conformance/ome_zarr_conformance.py attributes -- petunia validate
-//! python3 ./conformance/ome_zarr_conformance.py zarr       -- petunia validate
+//! python3 ./conformance/ome_zarr_conformance.py attributes -- petunia validate --schema-only
+//! python3 ./conformance/ome_zarr_conformance.py zarr       -- petunia validate --schema-only
 //! ```
 //!
 //! The alternative (petunia asserting its own conformance in its own test
 //! suite) is the thing a specification's test corpus exists to replace.
 //!
-//! # Valid, and sound
+//! # Sound by default, the schema's verdict on request
 //!
-//! `valid` answers the specification's question of whether this document
-//! satisfies its schema. It is *not* the same as "petunia found nothing wrong
-//! with it", because JSON Schema cannot compare the length of a `scale`
-//! to the number of axes beside it, and the specification therefore ships a
-//! document with a two-entry scale for three axes as **valid**. Reporting that
-//! as invalid would make petunia disagree with the specification about a file
-//! the specification is right about.
+//! The specification's own question is whether a document satisfies its
+//! schema. JSON Schema cannot compare the length of a `scale` to the number of
+//! axes beside it, or see that a `datasets[].path` names no array, so the
+//! specification ships documents with both faults as **valid**. A store like
+//! that cannot be read, and calling it valid would mislead anyone about to
+//! rely on it.
 //!
-//! Those findings are still worth having, so they are reported in the message
-//! alongside `valid`, and `--sound` folds them into the verdict for a caller
-//! who wants one answer.
+//! So by default `valid` is false for any finding that makes the document
+//! unusable, whether the schema can express it or not. `--schema-only` narrows
+//! the verdict to the schema's question, which is the one a conformance run
+//! asks, because rejecting a document the specification calls valid is the
+//! failure it counts. The other findings stay in the message either way.
 //!
 //! # A document, or a store
 //!
@@ -53,17 +54,17 @@
 //! `petunia_ome_zarr::hierarchy`, which judges every group document in place
 //! and then the cross-references one document cannot see, such as a
 //! `datasets[].path` that resolves to no array. Those are all `Semantic`, so
-//! `--sound` is what picks them up. The specification's own level-3 stores hold
-//! no arrays, so a conformance run cannot exercise them and does not.
+//! the default verdict counts them and `--schema-only` does not. The
+//! specification's own level-3 stores hold no arrays, so a conformance run
+//! cannot exercise them and does not.
 //!
 //! # Two profiles, one of them not called `--strict`
 //!
 //! The specification uses "strict" for its `strict_*.schema` files, which are a
 //! different schema rather than a different threshold. Each is
 //! `allOf [<base schema>, <extra required fields>]`, so `--profile strict`
-//! picks the schema and `--sound` widens the verdict. One word for both would
-//! make a conformance run impossible to read, which is why `--sound` has the
-//! name it has.
+//! picks the schema and `--schema-only` picks which findings count. One word
+//! for both would make a conformance run impossible to read.
 
 use std::path::{Path, PathBuf};
 
@@ -82,16 +83,14 @@ pub struct ValidateArgs {
     /// level 2.
     input: PathBuf,
 
-    /// Treat a self-contradiction the schema cannot see as invalid too.
+    /// Judge against the schema alone, as the specification's own verdict does.
     ///
-    /// Off by default so the verdict matches the specification's.
-    ///
-    /// Not called `--strict`, because the specification uses that word for
-    /// its `strict_*.schema` profile, which is a different and stricter
-    /// *schema*, not a different severity threshold. One word for two things
-    /// would make a conformance run impossible to read.
+    /// By default a finding the schema cannot express also makes the verdict
+    /// false, such as a scale with the wrong number of entries or a dataset
+    /// path naming no array. This flag leaves those in the message only, which
+    /// is the answer the specification's conformance runner expects.
     #[arg(long)]
-    sound: bool,
+    schema_only: bool,
 
     /// Judge against this revision instead of the one the document declares.
     /// `--version` is the older name of the same flag.
@@ -106,8 +105,8 @@ pub struct ValidateArgs {
     /// acquisitions, `name` / `type` / `metadata` on a multiscales object, and
     /// a fixed axis-type vocabulary.
     ///
-    /// A profile is not a severity. `--sound` widens the verdict to findings
-    /// the schema cannot express; this picks a different schema.
+    /// A profile is not a severity. `--schema-only` narrows which findings
+    /// count; this picks a different schema.
     #[arg(long, value_enum, default_value = "base")]
     profile: CliProfile,
 
@@ -163,7 +162,7 @@ pub fn run(args: ValidateArgs) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let ok = if args.sound { report.is_sound() } else { report.is_valid() };
+    let ok = if args.schema_only { report.is_valid() } else { report.is_sound() };
     emit(ok, &report.summary());
     Ok(())
 }
