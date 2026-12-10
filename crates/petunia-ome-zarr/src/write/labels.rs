@@ -52,6 +52,7 @@ use serde_json::Value;
 use super::container::write_container_into_store;
 use super::stream::open_fs_store;
 use super::{write_group, EncodeOptions, NgffWriteVersion};
+use crate::model::Validate;
 use crate::model::label::ImageLabel;
 
 /// One segmentation mask to write.
@@ -141,6 +142,7 @@ pub(crate) fn write_labels_into_store(
         return Err(Error::InvalidFormat("write_labels: no labels".into()));
     }
 
+    let mut notes = Vec::new();
     let mut seen: Vec<&str> = Vec::with_capacity(labels.len());
     for spec in labels {
         if !is_group_name(&spec.name) {
@@ -158,6 +160,12 @@ pub(crate) fn write_labels_into_store(
             )));
         }
         seen.push(&spec.name);
+        // The `image-label` block is the caller's, so it is judged before any
+        // array is written. Judged afterwards, a refusal would leave a partial
+        // group in a store that already held data.
+        let mut judged = crate::model::Report::default();
+        spec.label.validate(&crate::metadata::NgffVersion::V05, "/image-label", &mut judged);
+        notes.extend(super::refuse_unless_sound(&judged, &format!("label {:?}", spec.name))?);
     }
 
     let threads = opts
@@ -165,7 +173,6 @@ pub(crate) fn write_labels_into_store(
         .unwrap_or_else(petunia_core::concurrency::inner_parallelism)
         .max(1);
 
-    let mut notes = Vec::new();
     for spec in labels {
         let mut plans = petunia_core::plan(&spec.source, opts)?;
         force_point_sampling(&mut plans);

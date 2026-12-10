@@ -31,6 +31,16 @@
 //! single-level pyramid; otherwise each successive level is downsampled from
 //! the one above according to [`DownsampleMethod`].
 //!
+//! ## What gets written
+//!
+//! Every image group's metadata is judged by the same validator
+//! `petunia validate` uses, and the write fails on anything that makes it
+//! unusable, not only on what breaks the schema. The documents a caller
+//! supplies, a plate's, a well's and a label's `image-label` block, are judged
+//! before any of their own arrays is written. A source's channel display window
+//! that no renderer can use is the one exception. It is replaced by the full
+//! range of the data type, with a note saying so, rather than refused.
+//!
 //! ## Axis ordering
 //!
 //! The writer emits `(c, y, x)` for multi-channel images and `(y, x)` for
@@ -454,7 +464,20 @@ fn dtype_display_range(t: SampleType) -> (f64, f64) {
 ///
 /// See [`derived_channels`] for what an unstated source gets, and for the one
 /// case that gets no block at all.
-fn build_omero(meta: &OmeMeta, n_channels: u32, sample_type: SampleType) -> Option<Omero> {
+///
+/// A source's display window is copied only when the validator finds it
+/// usable. One that is not, such as a start above its end or a bound with no
+/// JSON number for it, is replaced by the full range of the data type, which is
+/// what a source stating no window gets, and a material note in `notes` says
+/// so. The pixels are right either way, so a bad display hint is no reason to
+/// refuse the conversion, and no reason to write the hint either.
+fn build_omero(
+    meta: &OmeMeta,
+    n_channels: u32,
+    sample_type: SampleType,
+    version: &crate::metadata::NgffVersion,
+    notes: &mut Vec<Note>,
+) -> Option<Omero> {
     let (lo, hi) = dtype_display_range(sample_type);
     let full_range = Window {
         min: Some(json!(lo)),
@@ -469,7 +492,8 @@ fn build_omero(meta: &OmeMeta, n_channels: u32, sample_type: SampleType) -> Opti
     } else {
         meta.channels
             .iter()
-            .map(|c| Channel {
+            .enumerate()
+            .map(|(i, c)| Channel {
                 label: c.label.clone().map(|l| json!(l)),
                 color: Some(json!(c
                     .color
@@ -477,13 +501,26 @@ fn build_omero(meta: &OmeMeta, n_channels: u32, sample_type: SampleType) -> Opti
                     .unwrap_or_else(|| "FFFFFF".to_string()))),
                 active: Some(json!(c.active)),
                 window: Some(match c.window {
-                    Some(w) => Window {
-                        min: Some(json!(w.min)),
-                        max: Some(json!(w.max)),
-                        start: Some(json!(w.start)),
-                        end: Some(json!(w.end)),
-                        extra: Default::default(),
-                    },
+                    Some(w) => {
+                        let stated = Window {
+                            min: Some(json!(w.min)),
+                            max: Some(json!(w.max)),
+                            start: Some(json!(w.start)),
+                            end: Some(json!(w.end)),
+                            extra: Default::default(),
+                        };
+                        if stated.report(version).is_sound() {
+                            stated
+                        } else {
+                            notes.push(Note::material(format!(
+                                "The source's display window for channel {i} (start {}, end \
+                                 {}, min {}, max {}) cannot be used, so the full range of the \
+                                 data type is written instead",
+                                w.start, w.end, w.min, w.max
+                            )));
+                            full_range.clone()
+                        }
+                    }
                     None => full_range.clone(),
                 }),
                 family: None,
@@ -931,10 +968,12 @@ pub(crate) fn write_group_metadata(
     let head = &images[0];
     // Absent rather than invented for a multiplex source nobody named the
     // channels of. See `derived_channels`.
+    let ngff = validator_version(root_meta.ngff_version);
+    let mut notes = Vec::new();
     let omero = if root_meta.detail == MetadataDetail::Minimal {
         None
     } else {
-        build_omero(&head.meta, head.axes[0].c, head.sample_type)
+        build_omero(&head.meta, head.axes[0].c, head.sample_type, &ngff, &mut notes)
     };
     let document = ImageDocument {
         multiscales: Some(
@@ -945,7 +984,7 @@ pub(crate) fn write_group_metadata(
         ),
         omero,
     };
-    let notes = check_before_writing(&document, root_meta.ngff_version, group_path)?;
+    notes.extend(check_before_writing(&document, root_meta.ngff_version, group_path)?);
 
     let mut ome = serde_json::Map::new();
     ome.insert(
@@ -1006,48 +1045,54 @@ pub(crate) fn write_group_metadata(
 /// its own reader judges invalid is a bug that ships silently otherwise, and
 /// the check costs one pass over metadata that has just been built.
 ///
-/// `Error` alone fails the write. A [`Severity::Semantic`] finding is one the
-/// schema blesses, and the specification ships such a document as *valid*, so
-/// treating it as fatal here would refuse output upstream is content with. It
-/// comes back as a material note instead, because a scale whose length
-/// disagrees with its axes is worth knowing about even where it is legal. A
-/// [`Severity::Warning`] changes nothing about the store and comes back as a
-/// minor one.
+/// A [`Severity::Error`] or a [`Severity::Semantic`] finding fails the write.
+/// The specification calls some documents with a semantic finding valid, such
+/// as a scale with two entries for three axes, but no reader can use one, and
+/// everything this checks is built by petunia from a source it has already
+/// read. A [`Severity::Warning`] changes nothing about the store and comes back
+/// as a minor note.
 fn check_before_writing(
     document: &ImageDocument,
     version: NgffWriteVersion,
     group_path: &str,
 ) -> Result<Vec<Note>> {
-    let ngff = match version {
-        NgffWriteVersion::V05 => crate::metadata::NgffVersion::V05,
-        NgffWriteVersion::V06 => {
-            crate::metadata::NgffVersion::V06(version.version_string().to_string())
-        }
-    };
-    let report = document.report(&ngff);
-    if !report.is_valid() {
-        return Err(crate::error::Error::InvalidFormat(format!(
-            "write: the metadata for group {group_path} does not validate: {}",
-            report.summary()
-        )));
-    }
     let group = if group_path == "/" {
         "the root group".to_string()
     } else {
         format!("group {group_path}")
     };
+    refuse_unless_sound(&document.report(&validator_version(version)), &group)
+}
+
+/// The revision the validator judges a write at.
+pub(crate) fn validator_version(version: NgffWriteVersion) -> crate::metadata::NgffVersion {
+    match version {
+        NgffWriteVersion::V05 => crate::metadata::NgffVersion::V05,
+        NgffWriteVersion::V06 => {
+            crate::metadata::NgffVersion::V06(version.version_string().to_string())
+        }
+    }
+}
+
+/// Refuse a document unless the validator finds it usable, returning its
+/// warnings as minor notes.
+///
+/// `what` names the document in the error and the notes, such as "the root
+/// group" or "plate". Shared by every writer that authors a document, so the
+/// rule for what may be written is stated once.
+pub(crate) fn refuse_unless_sound(report: &crate::model::Report, what: &str) -> Result<Vec<Note>> {
+    if !report.is_sound() {
+        return Err(crate::error::Error::InvalidFormat(format!(
+            "write: the metadata for {what} does not validate: {}",
+            report.summary()
+        )));
+    }
     let notes = report
         .diagnostics
         .iter()
-        .filter_map(|d| {
-            let message =
-                format!("Metadata for {group} at {}: {} [{}]", d.pointer, d.message, d.rule);
-            match d.severity {
-                Severity::Semantic => Some(Note::material(message)),
-                Severity::Warning => Some(Note::minor(message)),
-                // Refused above; a valid report holds none.
-                Severity::Error => None,
-            }
+        .filter(|d| d.severity == Severity::Warning)
+        .map(|d| {
+            Note::minor(format!("Metadata for {what} at {}: {} [{}]", d.pointer, d.message, d.rule))
         })
         .collect();
     Ok(notes)
@@ -1719,7 +1764,9 @@ fn multiscale_name(meta: &OmeMeta, paths: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use petunia_core::ChannelDesc;
+    use petunia_core::{ChannelDesc, ChannelWindow};
+
+    const V05: crate::metadata::NgffVersion = crate::metadata::NgffVersion::V05;
 
     fn meta(photometric: Photometric, channels: Vec<ChannelDesc>) -> OmeMeta {
         OmeMeta {
@@ -1741,7 +1788,7 @@ mod tests {
     /// rather than invention.
     #[test]
     fn an_rgb_source_gets_a_derived_red_green_blue_block() {
-        let o = build_omero(&meta(Photometric::Rgb, Vec::new()), 3, SampleType::U8)
+        let o = build_omero(&meta(Photometric::Rgb, Vec::new()), 3, SampleType::U8, &V05, &mut Vec::new())
             .expect("RGB keeps its block");
         assert_eq!(
             labels(&o),
@@ -1754,7 +1801,7 @@ mod tests {
     /// and `greyscale` comes from the layout.
     #[test]
     fn a_grayscale_source_gets_one_white_channel() {
-        let o = build_omero(&meta(Photometric::Grayscale, Vec::new()), 1, SampleType::U16)
+        let o = build_omero(&meta(Photometric::Grayscale, Vec::new()), 1, SampleType::U16, &V05, &mut Vec::new())
             .expect("grayscale keeps its block");
         assert_eq!(o.channels().len(), 1);
         assert_eq!(
@@ -1772,7 +1819,7 @@ mod tests {
     #[test]
     fn an_unnamed_multichannel_source_gets_no_block_at_all() {
         assert!(
-            build_omero(&meta(Photometric::Multichannel, Vec::new()), 4, SampleType::U16)
+            build_omero(&meta(Photometric::Multichannel, Vec::new()), 4, SampleType::U16, &V05, &mut Vec::new())
                 .is_none()
         );
     }
@@ -1790,7 +1837,7 @@ mod tests {
             },
             ChannelDesc { label: None, color: None, window: None, active: false },
         ];
-        let o = build_omero(&meta(Photometric::Multichannel, stated), 2, SampleType::U16)
+        let o = build_omero(&meta(Photometric::Multichannel, stated), 2, SampleType::U16, &V05, &mut Vec::new())
             .expect("a stated list is a block");
         assert_eq!(labels(&o), [Some("DAPI".into()), None]);
         assert_eq!(
@@ -1806,6 +1853,56 @@ mod tests {
         assert_eq!(o.channels()[1].active.as_ref().and_then(|v| v.as_bool()), Some(false));
     }
 
+    /// A display window no renderer can use is replaced by the full range of
+    /// the data type, with a material note, rather than written as stated or
+    /// failing the conversion.
+    #[test]
+    fn an_unusable_source_window_is_replaced_by_the_full_range() {
+        let (lo, hi) = dtype_display_range(SampleType::U8);
+        for (what, w) in [
+            ("start above end", ChannelWindow { start: 200.0, end: 100.0, min: 0.0, max: 255.0 }),
+            ("min above max", ChannelWindow { start: 0.0, end: 255.0, min: 255.0, max: 0.0 }),
+            ("not a number", ChannelWindow { start: f64::NAN, end: 255.0, min: 0.0, max: 255.0 }),
+        ] {
+            let stated = vec![ChannelDesc {
+                label: Some("DAPI".into()),
+                color: None,
+                window: Some(w),
+                active: true,
+            }];
+            let mut notes = Vec::new();
+            let o = build_omero(
+                &meta(Photometric::Multichannel, stated),
+                1,
+                SampleType::U8,
+                &V05,
+                &mut notes,
+            )
+            .expect("a stated list is a block");
+            let window = o.channels()[0].window.as_ref().expect("a window");
+            assert_eq!((&window.start, &window.end), (&Some(json!(lo)), &Some(json!(hi))), "{what}");
+            assert_eq!((&window.min, &window.max), (&Some(json!(lo)), &Some(json!(hi))), "{what}");
+            assert!(o.report(&V05).is_sound(), "{what}: {:?}", o.report(&V05));
+            assert_eq!(notes.len(), 1, "{what}: {notes:?}");
+            assert!(notes[0].is_material(), "{what}");
+            assert!(notes[0].message.contains("channel 0"), "{what}: {}", notes[0]);
+        }
+    }
+
+    /// A usable window is written as the source states it, with no note.
+    #[test]
+    fn a_usable_source_window_is_carried_through() {
+        let w = ChannelWindow { start: 10.0, end: 200.0, min: 0.0, max: 255.0 };
+        let stated =
+            vec![ChannelDesc { label: Some("DAPI".into()), color: None, window: Some(w), active: true }];
+        let mut notes = Vec::new();
+        let o = build_omero(&meta(Photometric::Multichannel, stated), 1, SampleType::U8, &V05, &mut notes)
+            .expect("a stated list is a block");
+        let window = o.channels()[0].window.as_ref().expect("a window");
+        assert_eq!((&window.start, &window.end), (&Some(json!(10.0)), &Some(json!(200.0))));
+        assert!(notes.is_empty(), "{notes:?}");
+    }
+
     /// Whatever is emitted has to satisfy the validator that judges it on the
     /// way back in.
     #[test]
@@ -1815,7 +1912,7 @@ mod tests {
             (Photometric::Rgba, 4),
             (Photometric::Grayscale, 1),
         ] {
-            let o = build_omero(&meta(photometric, Vec::new()), n, SampleType::U8)
+            let o = build_omero(&meta(photometric, Vec::new()), n, SampleType::U8, &V05, &mut Vec::new())
                 .expect("a block");
             let report = o.report(&crate::metadata::NgffVersion::V05);
             assert!(report.is_sound(), "{photometric:?}: {report:?}");
@@ -1837,10 +1934,10 @@ mod tests {
     }
 
     /// A finding the schema blesses must not fail the write. The specification
-    /// ships a document with a two-entry scale for three axes as *valid*, so
-    /// refusing to write one would refuse output upstream is content with.
+    /// ships a document with a two-entry scale for three axes as *valid*, but
+    /// no reader can apply that scale, so petunia does not write one.
     #[test]
-    fn a_semantic_finding_does_not_fail_the_write() {
+    fn a_semantic_finding_fails_the_write() {
         let doc: ImageDocument = serde_json::from_str(
             r#"{"multiscales":[{"axes":[{"name":"z","type":"space"},
                  {"name":"y","type":"space"},{"name":"x","type":"space"}],
@@ -1850,15 +1947,9 @@ mod tests {
         .expect("parse");
         let report = doc.report(&crate::metadata::NgffVersion::V05);
         assert!(report.is_valid() && !report.is_sound(), "{report:?}");
-        let notes =
-            check_before_writing(&doc, NgffWriteVersion::V05, "/").expect("valid, if unsound");
-        // Returned to the caller rather than printed, and material, because a
-        // scale that cannot be applied changes what a reader gets.
-        let note = notes.iter().find(|n| n.is_material()).expect("a material note");
-        assert!(
-            note.message.starts_with("Metadata for the root group at /multiscales/0/"),
-            "{note}"
-        );
-        assert!(note.message.contains("transform-length-matches-axes"), "{note}");
+        let err = check_before_writing(&doc, NgffWriteVersion::V05, "/")
+            .expect_err("a scale no reader can apply must not be written");
+        assert!(err.to_string().contains("the root group does not validate"), "{err}");
+        assert!(err.to_string().contains("transform-length-matches-axes"), "{err}");
     }
 }

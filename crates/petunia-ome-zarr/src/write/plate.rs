@@ -48,7 +48,10 @@ use serde_json::{Value, json};
 use super::container::write_container_into_store;
 use super::NgffWriteVersion;
 use super::stream::open_fs_store;
-use super::{EncodeOptions, write_group};
+use super::{EncodeOptions, refuse_unless_sound, write_group};
+use crate::metadata::NgffVersion;
+use crate::model::Validate;
+use crate::model::hcs::{Plate as ModelPlate, Well as ModelWell};
 
 /// One field of view, naming the container that supplies its pixels and the
 /// acquisition it belongs to.
@@ -127,17 +130,12 @@ pub fn write_plate(
     let row_index = |label: &str| rows.iter().position(|r| r == label);
     let col_index = |label: &str| columns.iter().position(|c| c == label);
 
-    let threads = opts
-        .threads
-        .unwrap_or_else(petunia_core::concurrency::inner_parallelism)
-        .max(1);
-    let store = open_fs_store(dst)?;
-
-    let mut report = WriteReport::default();
+    // Every document the plate holds is built and judged before the store is
+    // opened, so a spec the validator rejects leaves nothing on disk.
     let mut well_entries: Vec<Value> = Vec::with_capacity(spec.wells.len());
+    let mut well_docs: Vec<(String, serde_json::Map<String, Value>)> =
+        Vec::with_capacity(spec.wells.len());
     let mut max_fields = 0u32;
-    let mut seen: Vec<String> = Vec::with_capacity(spec.wells.len());
-
     for well in &spec.wells {
         let (ri, ci) = match (row_index(&well.row), col_index(&well.column)) {
             (Some(r), Some(c)) => (r, c),
@@ -158,71 +156,36 @@ pub fn write_plate(
         let well_path = format!("{}/{}", well.row, well.column);
         // Two wells at one address would silently overwrite each other's
         // fields, and the plate metadata would list the address twice.
-        if seen.contains(&well_path) {
+        if well_docs.iter().any(|(path, _)| *path == well_path) {
             return Err(Error::InvalidFormat(format!(
                 "write_plate: well {well_path} appears twice"
             )));
         }
-        seen.push(well_path.clone());
         max_fields = max_fields.max(well.fields.len() as u32);
 
-        let mut field_entries: Vec<Value> = Vec::with_capacity(well.fields.len());
-        for (fi, field) in well.fields.iter().enumerate() {
-            let plans = petunia_core::plan(field.source, opts)?;
-            let slots = petunia_core::slots(&plans);
-            let root = format!("/{well_path}/{fi}");
-            report.notes.extend(write_container_into_store(
-                store.clone(),
-                &root,
-                field.source,
-                &plans,
-                &slots,
-                encode,
-                opts.detail,
-                // HCS output stays on 0.5, unconditionally and for now. The
-                // `plate` and `well` schemas are not the same in 0.6 as in 0.5 -
-                // unlike `image`, where the change is confined to how axes and
-                // transformations are spelled - so a "0.6 plate" is a separate
-                // piece of work, not a version string. Writing 0.6 *fields*
-                // inside a 0.5 plate would produce a store no version validates
-                // whole.
-                NgffWriteVersion::V05,
-                threads,
-                // A plate field is a plain image, not a mask.
-                None,
-            )?);
-            let mut e = serde_json::Map::new();
-            e.insert("path".to_string(), json!(fi.to_string()));
-            if let Some(a) = field.acquisition {
-                e.insert("acquisition".to_string(), json!(a));
-            }
-            field_entries.push(Value::Object(e));
-        }
-
-        // The well group, listing its fields.
+        let field_entries: Vec<Value> = well
+            .fields
+            .iter()
+            .enumerate()
+            .map(|(fi, field)| {
+                let mut e = serde_json::Map::new();
+                e.insert("path".to_string(), json!(fi.to_string()));
+                if let Some(a) = field.acquisition {
+                    e.insert("acquisition".to_string(), json!(a));
+                }
+                Value::Object(e)
+            })
+            .collect();
         let mut well_block = serde_json::Map::new();
         well_block.insert("version".to_string(), json!("0.5"));
         well_block.insert("images".to_string(), json!(field_entries));
-        let mut ome = serde_json::Map::new();
-        ome.insert("version".to_string(), json!("0.5"));
-        ome.insert("well".to_string(), Value::Object(well_block));
-        let mut attrs = serde_json::Map::new();
-        attrs.insert("ome".to_string(), Value::Object(ome));
-        write_group(store.clone(), &format!("/{well_path}"), attrs)?;
+        well_docs.push((well_path.clone(), well_block));
 
         well_entries.push(json!({
             "path": well_path,
             "rowIndex": ri as u64,
             "columnIndex": ci as u64,
         }));
-    }
-
-    // Row groups. The plate reader never opens these - it goes straight from
-    // the plate root to `<row>/<column>` - but a Zarr hierarchy with a hole in
-    // the middle is one a strict consumer may reject, and the node costs a few
-    // bytes.
-    for row in &rows {
-        write_group(store.clone(), &format!("/{row}"), serde_json::Map::new())?;
     }
 
     let mut plate = serde_json::Map::new();
@@ -270,6 +233,62 @@ pub fn write_plate(
         plate.insert("acquisitions".to_string(), json!(acqs));
     }
 
+    let mut report = WriteReport::default();
+    report.notes.extend(judge::<ModelPlate>(&plate, "/plate", "plate")?);
+    for (well_path, block) in &well_docs {
+        report.notes.extend(judge::<ModelWell>(block, "/well", &format!("well {well_path}"))?);
+    }
+
+    let threads = opts
+        .threads
+        .unwrap_or_else(petunia_core::concurrency::inner_parallelism)
+        .max(1);
+    let store = open_fs_store(dst)?;
+
+    for (well, (well_path, well_block)) in spec.wells.iter().zip(well_docs) {
+        for (fi, field) in well.fields.iter().enumerate() {
+            let plans = petunia_core::plan(field.source, opts)?;
+            let slots = petunia_core::slots(&plans);
+            let root = format!("/{well_path}/{fi}");
+            report.notes.extend(write_container_into_store(
+                store.clone(),
+                &root,
+                field.source,
+                &plans,
+                &slots,
+                encode,
+                opts.detail,
+                // HCS output stays on 0.5, unconditionally and for now. The
+                // `plate` and `well` schemas are not the same in 0.6 as in 0.5 -
+                // unlike `image`, where the change is confined to how axes and
+                // transformations are spelled - so a "0.6 plate" is a separate
+                // piece of work, not a version string. Writing 0.6 *fields*
+                // inside a 0.5 plate would produce a store no version validates
+                // whole.
+                NgffWriteVersion::V05,
+                threads,
+                // A plate field is a plain image, not a mask.
+                None,
+            )?);
+        }
+
+        // The well group, listing its fields.
+        let mut ome = serde_json::Map::new();
+        ome.insert("version".to_string(), json!("0.5"));
+        ome.insert("well".to_string(), Value::Object(well_block));
+        let mut attrs = serde_json::Map::new();
+        attrs.insert("ome".to_string(), Value::Object(ome));
+        write_group(store.clone(), &format!("/{well_path}"), attrs)?;
+    }
+
+    // Row groups. The plate reader never opens these - it goes straight from
+    // the plate root to `<row>/<column>` - but a Zarr hierarchy with a hole in
+    // the middle is one a strict consumer may reject, and the node costs a few
+    // bytes.
+    for row in &rows {
+        write_group(store.clone(), &format!("/{row}"), serde_json::Map::new())?;
+    }
+
     let mut ome = serde_json::Map::new();
     ome.insert("version".to_string(), json!("0.5"));
     ome.insert("plate".to_string(), Value::Object(plate));
@@ -277,6 +296,23 @@ pub fn write_plate(
     attrs.insert("ome".to_string(), Value::Object(ome));
     write_group(store, "/", attrs)?;
     Ok(report)
+}
+
+/// Judge one block of plate metadata as the validator would read it back.
+///
+/// The block is parsed into the model type the reader uses, so what is judged
+/// is the JSON about to be written rather than the spec it was built from.
+/// `at` is the block's pointer inside `attributes.ome`.
+fn judge<T: serde::de::DeserializeOwned + Validate>(
+    block: &serde_json::Map<String, Value>,
+    at: &str,
+    what: &str,
+) -> Result<Vec<petunia_core::Note>> {
+    let model: T = serde_json::from_value(Value::Object(block.clone()))
+        .map_err(|e| Error::Parse(format!("write_plate: the {what} metadata: {e}")))?;
+    let mut judged = crate::model::Report::default();
+    model.validate(&NgffVersion::V05, at, &mut judged);
+    refuse_unless_sound(&judged, what)
 }
 
 /// Row and column labels, taken from the spec or derived from the wells.
@@ -371,6 +407,34 @@ mod tests {
         )
         .expect_err("ozx plates are not readable");
         assert!(format!("{err:?}").contains("ozx"), "{err:?}");
+    }
+
+    /// A plate document the validator rejects is refused before the store is
+    /// opened, so nothing is left on disk. Two acquisitions sharing an id is
+    /// legal by the schema and leaves a field's `acquisition` ambiguous; a row
+    /// named twice breaks the schema outright.
+    #[test]
+    fn a_plate_the_validator_rejects_writes_nothing() {
+        let dup_acquisitions = PlateSpec {
+            acquisitions: vec![
+                Acquisition { id: 1, name: None, maximum_field_count: None, description: None },
+                Acquisition { id: 1, name: None, maximum_field_count: None, description: None },
+            ],
+            ..spec_with(vec![], vec![], &[("A", "1")])
+        };
+        let dup_rows = spec_with(vec!["A", "A"], vec!["1"], &[("A", "1")]);
+        for (tag, spec, rule) in [
+            ("acquisitions", dup_acquisitions, "acquisition-ids-unique"),
+            ("rows", dup_rows, "plate-row-names-unique"),
+        ] {
+            let dst = std::env::temp_dir()
+                .join(format!("petunia-refused-plate-{tag}-{}.ome.zarr", std::process::id()));
+            let err = write_plate(&dst, &spec, &EncodeOptions::default(), &WriteOptions::default())
+                .expect_err("the plate document does not validate");
+            assert!(err.to_string().contains("plate does not validate"), "{tag}: {err}");
+            assert!(err.to_string().contains(rule), "{tag}: {err}");
+            assert!(!dst.exists(), "{tag}: a refused plate must leave nothing behind");
+        }
     }
 
     #[test]
