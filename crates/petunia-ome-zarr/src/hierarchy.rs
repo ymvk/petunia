@@ -23,8 +23,8 @@
 //! rejected a store whose `datasets[].path` resolves to nothing would reject
 //! every store upstream calls **valid**. Rejecting a conforming document is the
 //! one failure with no defence, so these findings sit at
-//! [`crate::model::Severity::Semantic`], where `--sound` picks them up and a
-//! conformance run does not.
+//! [`crate::model::Severity::Semantic`], which `petunia validate` counts by
+//! default and a conformance run, passing `--schema-only`, does not.
 //!
 //! That also means this tier moves the conformance number by zero, and says so
 //! rather than claiming credit. It is checked against petunia's own fixtures.
@@ -452,6 +452,7 @@ pub fn judge_store(
         check_plate_wells(&store, &nodes, node_path, &ome, &at, &mut report);
         check_datasets_resolve(&nodes, node_path, &ome, &at, &mut report);
     }
+    check_ancestor_groups(&nodes, &mut report);
 
     Ok(StoreReport { report, kinds, groups })
 }
@@ -619,6 +620,51 @@ fn check_datasets_resolve(
     }
 }
 
+/// Every path between the store root and a v3 node must hold a group node.
+///
+/// Zarr v3 has no implicit groups, so each group must have a `zarr.json` of
+/// its own. A node under a path that has none can still be read by a reader told
+/// its path, which is how a `datasets[].path` reaches it, but a walk of the
+/// hierarchy never finds it. Reported once per missing group, however many
+/// nodes sit under it.
+///
+/// Only a gap counts, meaning a missing group with a node somewhere above it.
+/// A directory holding several stores, at any depth, has nothing above them
+/// and is not wrong for it. A v2 node is left alone, as this rule is not about
+/// v2.
+fn check_ancestor_groups(nodes: &BTreeMap<String, Node>, report: &mut Report) {
+    let mut missing: BTreeMap<&str, &str> = BTreeMap::new();
+    for (path, node) in nodes {
+        if node.doc.get("zarr_format").and_then(Value::as_u64) != Some(3) {
+            continue;
+        }
+        // Missing groups met on the way up, confirmed as gaps once a node
+        // turns up above them.
+        let mut pending: Vec<&str> = Vec::new();
+        let mut ancestor = path.as_str();
+        while !ancestor.is_empty() {
+            ancestor = ancestor.rsplit_once('/').map_or("", |(head, _)| head);
+            if nodes.contains_key(ancestor) {
+                for gap in pending.drain(..) {
+                    missing.entry(gap).or_insert(path.as_str());
+                }
+            } else if !ancestor.is_empty() {
+                pending.push(ancestor);
+            }
+        }
+    }
+    for (group, below) in missing {
+        report.diagnostics.push(Diagnostic::semantic(
+            pointer_for(group),
+            "ancestor-group-exists",
+            format!(
+                "{group:?} holds {below:?} but has no `zarr.json`, and a Zarr v3 \
+                 group needs one of its own"
+            ),
+        ));
+    }
+}
+
 /// Per-axis vector lengths in one transformation, a sequence's included.
 ///
 /// A 0.6 dataset puts its scale inside a `sequence`, so the nesting has to be
@@ -758,6 +804,71 @@ mod tests {
         let kinds =
             judge_document(&ome, &NgffVersion::V05, Profile::Base, "", &mut report);
         assert_eq!(kinds, ["labels"]);
+        assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
+    }
+
+    fn v3(node_type: &str) -> Node {
+        Node {
+            doc: serde_json::json!({"zarr_format": 3, "node_type": node_type}),
+            is_array: node_type == "array",
+            rank: None,
+        }
+    }
+
+    /// An image under `label/` with no `label/zarr.json` is reported at
+    /// `label`, once, however many levels sit beneath it, and a group two
+    /// paths up is reported as well as the one above it.
+    #[test]
+    fn a_v3_node_under_a_path_with_no_group_is_reported() {
+        let nodes: BTreeMap<String, Node> = [
+            ("", v3("group")),
+            ("0", v3("array")),
+            ("label/0", v3("array")),
+            ("label/1", v3("array")),
+            ("a/b/0", v3("array")),
+        ]
+        .into_iter()
+        .map(|(p, n)| (p.to_string(), n))
+        .collect();
+        let mut report = Report::default();
+        check_ancestor_groups(&nodes, &mut report);
+        let found: Vec<(&str, &str)> = report
+            .diagnostics
+            .iter()
+            .map(|d| (d.pointer.as_str(), d.rule))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("/a", "ancestor-group-exists"),
+                ("/a/b", "ancestor-group-exists"),
+                ("/label", "ancestor-group-exists"),
+            ]
+        );
+        assert!(report.is_valid() && !report.is_sound());
+    }
+
+    /// A slot that is a group satisfies the rule, folders holding stores at
+    /// any depth have no node above them to make a gap, and a v2 node is left
+    /// alone.
+    #[test]
+    fn explicit_groups_store_folders_and_v2_nodes_are_not_reported() {
+        let nodes: BTreeMap<String, Node> = [
+            ("one.ome.zarr", v3("group")),
+            ("one.ome.zarr/label", v3("group")),
+            ("one.ome.zarr/label/0", v3("array")),
+            ("batch/two.ome.zarr", v3("group")),
+            ("batch/two.ome.zarr/0", v3("array")),
+            (
+                "A/1",
+                Node { doc: serde_json::json!({"well": {}}), is_array: false, rank: None },
+            ),
+        ]
+        .into_iter()
+        .map(|(p, n)| (p.to_string(), n))
+        .collect();
+        let mut report = Report::default();
+        check_ancestor_groups(&nodes, &mut report);
         assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
     }
 }
