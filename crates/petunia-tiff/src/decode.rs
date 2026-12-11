@@ -939,7 +939,13 @@ impl InnerLevel {
     }
 
     fn finish_webp(&self, spec: UnitSpec, bytes: &[u8], tw: u32, th: u32) -> Result<Array> {
-        let img = petunia_codec::webp::decode(bytes)?;
+        // An all-opaque tile of an RGBA image carries no alpha flag, so a
+        // four-sample level decodes every tile as RGBA.
+        let img = if spec.spp == 4 {
+            petunia_codec::webp::decode_rgba(bytes)?
+        } else {
+            petunia_codec::webp::decode(bytes)?
+        };
         if img.sample_type() != SampleType::U8 {
             return Err(Error::UnsupportedFormat("WebP tile is not 8-bit".into()));
         }
