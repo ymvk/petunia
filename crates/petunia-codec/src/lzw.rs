@@ -54,7 +54,12 @@ pub fn decode_tiff(input: &[u8]) -> Result<Vec<u8>> {
 ///
 /// [`Error::Decode`] when the stream fails before producing any output.
 pub fn decode_tiff_sized(input: &[u8], len: usize) -> Result<Vec<u8>> {
-    let mut out = vec![0u8; len];
+    // Every code is at least 9 bits and stands for at most MAX_STRING bytes,
+    // so no stream holds more than MAX_STRING times its own length. A size
+    // past that, which a damaged file may state, is not set aside; the result
+    // comes back short for the caller's size check, as a short stream does.
+    let possible = input.len().saturating_mul(MAX_STRING).saturating_add(MAX_STRING);
+    let mut out = vec![0u8; len.min(possible)];
     let n = decode_tiff_into(input, &mut out)?;
     out.truncate(n);
     Ok(out)

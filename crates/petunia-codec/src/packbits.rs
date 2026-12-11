@@ -30,6 +30,16 @@ use petunia_core::{Error, Result};
 /// [`Error::InvalidFormat`] when the stream ends mid-run or cannot reach
 /// `expected_len`.
 pub fn decode(input: &[u8], expected_len: usize) -> Result<Vec<u8>> {
+    // Two bytes of input repeat one byte at most 128 times, so a stream cannot
+    // fill more than 64 times its own length. A size past that, which a
+    // damaged file may state, is refused before it is set aside.
+    let possible = input.len().saturating_mul(64).saturating_add(128);
+    if expected_len > possible {
+        return Err(Error::InvalidFormat(format!(
+            "packbits: {} bytes of input cannot decode to {expected_len}",
+            input.len()
+        )));
+    }
     let mut out = vec![0u8; expected_len];
     decode_into(input, &mut out)?;
     Ok(out)
