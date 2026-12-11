@@ -126,4 +126,7 @@ petunia_macros::x86_v3_copy! {
     /// Decode a raw codestream or a JP2 file into per-component samples at
     /// their native grid.
     pub fn decode_any = decode::decode_any;
+    /// One level of the inverse 5-3 transform from its subbands
+    /// `[ll, hl, lh, hh]` into `out`, as [`dwt::inverse_level_53_into`].
+    pub fn inverse_level_53_into = dwt::inverse_level_53_into;
 }

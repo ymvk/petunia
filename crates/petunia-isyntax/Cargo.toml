@@ -26,7 +26,15 @@ petunia-jpeg2000 = { path = "../petunia-jpeg2000", version = "0.1.2" }
 # Threads kept between calls, for the three components a read decodes side by side.
 petunia-kernels = { path = "../petunia-kernels", version = "0.1.2" }
 
+# Compiles the colour conversion a second time for x86-64-v3.
+petunia-macros = { path = "../petunia-macros", version = "0.1.2" }
+
 # The label / macro payloads and the ICC profile are base64 inside the XML.
 # Already in the workspace graph (petunia-scn uses it for SCN barcodes), so it
 # costs nothing new.
 base64 = "0.22"
+
+[lints.rust]
+# `--cfg petunia_poison_reuse` fills every reused sample buffer with a value
+# that changes per call (src/scratch.rs), so a read before a write shows.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(petunia_poison_reuse)"] }

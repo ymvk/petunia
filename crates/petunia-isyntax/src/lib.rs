@@ -61,12 +61,30 @@
 //! bitplanes and each block's bitmask records which survive, and it is reported
 //! as `isyntax.lossy`.
 
+// The modules `x86_v3_copy!` compiles a second time wrap their items in
+// this. Here it passes them through; inside the copy it stamps them.
+macro_rules! x86_v3_items {
+    ($($items:tt)*) => { $($items)* };
+}
+
 pub mod blocks;
 pub mod codec;
+mod color;
 pub mod header;
 pub mod scan;
+mod scratch;
 pub mod wsi;
 pub mod xml;
+
+petunia_macros::x86_v3_copy! {
+    mod v3 = [color];
+    /// Convert `Y`, `Co` and `Cg` planes to interleaved RGB bytes, as
+    /// [`color::ycocg_rgb_interleaved`].
+    fn ycocg_rgb_interleaved = color::ycocg_rgb_interleaved;
+    /// Convert `Y`, `Co` and `Cg` planes to RGB planes, as
+    /// [`color::ycocg_rgb_planar`].
+    fn ycocg_rgb_planar = color::ycocg_rgb_planar;
+}
 
 pub use blocks::{BlockIndex, BlockTemplate, Codeblock};
 pub use codec::{BitReader, BlockHeader, Compressor, HuffmanTree};

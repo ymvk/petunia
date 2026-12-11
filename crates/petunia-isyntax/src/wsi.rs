@@ -54,10 +54,11 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use petunia_core::{ChannelStorage, Error, Result};
-use petunia_jpeg2000::dwt::inverse_2d_53;
 
 use crate::blocks::{BlockIndex, Codeblock};
 use crate::codec::{Compressor, FlatCoefficients, decode_block_flat};
+use crate::color::Scale;
+use crate::scratch;
 
 /// Pixels of margin the encoder adds per scale.
 const PER_SCALE_PADDING: u32 = 3;
@@ -749,7 +750,8 @@ fn prefetch_blocks(
     Ok(())
 }
 
-/// Gather the top-scale `LL` band of one component into `out`.
+/// Gather the top-scale `LL` band of one component into `out`, the window's
+/// `w * h` samples row-major, with `fill` where no block is stored.
 #[allow(clippy::too_many_arguments)]
 fn scatter_ll(
     src: &dyn Blocks,
@@ -760,11 +762,10 @@ fn scatter_ll(
     fill: i32,
     cache: &mut Decoded<'_>,
     spare: usize,
-    out: &mut Vec<i32>,
+    out: &mut [i32],
 ) -> Result<()> {
-    let (w, h) = (win.width(), win.height());
-    out.resize(w * h, fill);
-    out[..w * h].fill(fill);
+    let w = win.width();
+    out.fill(fill);
     let mut hits: Vec<(i64, i64, Codeblock)> = Vec::new();
     for (by, bx, b) in index.band_rows(component, scale, true, win.y0) {
         if by >= win.y1 {
@@ -804,10 +805,15 @@ fn scatter_ll(
 
 /// Reconstruct one colour component over `want` at `level`.
 ///
+/// The component is the first `want.width() * want.height()` samples of the
+/// returned buffer, row-major. The buffer comes from [`scratch::take`], and the
+/// caller gives it back.
+///
 /// Walks up to the top of the pyramid collecting the window each scale needs,
-/// then back down running the inverse transform using two ping-pong buffers and
-/// a single block walk per scale scattering HL, LH, and HH directly into the
-/// interleaved wavelet grid.
+/// then back down. At each scale the high-pass blocks fill the window's `HL`,
+/// `LH` and `HH` planes, the scale above gives its `LL` plane, and one level of
+/// the inverse transform rebuilds the window, which the next scale's window is
+/// cut from.
 #[allow(clippy::too_many_arguments)]
 fn component_at(
     src: &dyn Blocks,
@@ -829,40 +835,37 @@ fn component_at(
         let parent = windows[windows.len() - 1].parent(i64::from(pw), i64::from(ph));
         windows.push(parent);
     }
-
     let ll_win = windows[windows.len() - 1];
-    let mut data: Vec<i32> = Vec::new();
-    let mut buf: Vec<i32> = Vec::new();
+
+    // Each buffer is taken once, at the size of the largest scale it serves.
+    let (mut band_len, mut ll_len) = (0, ll_win.width() * ll_win.height());
+    let mut cur = ll_win;
+    for s in (level..=top).rev() {
+        let out_win = windows[(s - level) as usize];
+        band_len = band_len.max(cur.width() * cur.height());
+        ll_len = ll_len.max(out_win.width() * out_win.height());
+        cur = out_win;
+    }
+    let mut ll = scratch::take(ll_len);
+    let mut bands = [scratch::take(band_len), scratch::take(band_len), scratch::take(band_len)];
+    let mut grid = scratch::take(4 * band_len);
+
     let mut hits: Vec<(i64, i64, Codeblock)> = Vec::new();
-    scatter_ll(src, index, component, top, ll_win, white, cache, spare, &mut data)?;
+    let top_len = ll_win.width() * ll_win.height();
+    scatter_ll(src, index, component, top, ll_win, white, cache, spare, &mut ll[..top_len])?;
     let mut cur = ll_win;
 
     for s in (level..=top).rev() {
         let out_win = windows[(s - level) as usize];
-        let grid_x0 = cur.x0 * 2;
-        let grid_y0 = cur.y0 * 2;
-        let lw = cur.width();
-        let lh = cur.height();
-        let gw = lw * 2;
-        let gh = lh * 2;
-        let grid_len = gw * gh;
-        if buf.len() < grid_len {
-            buf.resize(grid_len, 0);
-        }
-        let grid_buf = &mut buf[..grid_len];
-        grid_buf.fill(0);
-
-        // Low-pass sits on odd samples `(2*x + 1, 2*y + 1)` of the grid.
-        for y in 0..lh {
-            let src_row = &data[y * lw..(y + 1) * lw];
-            let dst_row = &mut grid_buf[(2 * y + 1) * gw..(2 * y + 2) * gw];
-            for (x, &v) in src_row.iter().enumerate() {
-                dst_row[2 * x + 1] = v;
-            }
+        let (lw, lh) = (cur.width(), cur.height());
+        let (gw, gh) = (2 * lw, 2 * lh);
+        let n = lw * lh;
+        // `bands` holds `[HL, LH, HH]`, each `lw x lh`. A high-pass block the
+        // index does not store is zero.
+        for band in &mut bands {
+            band[..n].fill(0);
         }
 
-        // Single walk over scale `s` high-pass blocks scattering HL, LH, and HH
-        // directly into `grid_buf`.
         hits.clear();
         for (by, bx, b) in index.band_rows(component, s, false, cur.y0) {
             if by >= cur.y1 {
@@ -887,75 +890,47 @@ fn component_at(
             let bw_u = bw as usize;
             let dst_x0 = (bx + x_from as i64 - cur.x0) as usize;
             let span = x_to - x_from;
-            if let (Some(hl), Some(lh), Some(hh)) = (
-                planes.plane(order.hl),
-                planes.plane(order.lh),
-                planes.plane(order.hh),
-            ) {
+            for (band, which) in bands.iter_mut().zip([order.hl, order.lh, order.hh]) {
+                let Some(p) = planes.plane(which) else { continue };
                 for y in y_from..y_to {
                     let dst_y = (by + y as i64 - cur.y0) as usize;
-                    let src_off = y * bw_u + x_from;
-                    let hh_s = &hh[src_off..src_off + span];
-                    let lh_s = &lh[src_off..src_off + span];
-                    let hl_s = &hl[src_off..src_off + span];
-                    let even_start = (2 * dst_y) * gw + 2 * dst_x0;
-                    let even = &mut grid_buf[even_start..even_start + 2 * span];
-                    for k in 0..span {
-                        even[2 * k] = i32::from(hh_s[k]);
-                        even[2 * k + 1] = i32::from(lh_s[k]);
-                    }
-                    let odd_start = (2 * dst_y + 1) * gw + 2 * dst_x0;
-                    let odd = &mut grid_buf[odd_start..odd_start + 2 * span];
-                    for k in 0..span {
-                        odd[2 * k] = i32::from(hl_s[k]);
-                    }
-                }
-            } else {
-                for (plane_opt, dx, dy) in [
-                    (planes.plane(order.hl), 0usize, 1usize),
-                    (planes.plane(order.lh), 1, 0),
-                    (planes.plane(order.hh), 0, 0),
-                ] {
-                    let Some(p) = plane_opt else { continue };
-                    for y in y_from..y_to {
-                        let dst_y = (by + y as i64 - cur.y0) as usize;
-                        let src_off = y * bw_u + x_from;
-                        let row_start = (2 * dst_y + dy) * gw;
-                        let dst_row = &mut grid_buf[row_start..row_start + gw];
-                        for k in 0..span {
-                            dst_row[2 * (dst_x0 + k) + dx] = i32::from(p[src_off + k]);
-                        }
+                    let from = &p[y * bw_u + x_from..y * bw_u + x_from + span];
+                    let to = &mut band[dst_y * lw + dst_x0..dst_y * lw + dst_x0 + span];
+                    for (d, &v) in to.iter_mut().zip(from) {
+                        *d = i32::from(v);
                     }
                 }
             }
         }
 
-        inverse_2d_53(grid_buf, gw, gh, 1, 1);
+        // The low-pass half of each axis sits on odd samples of the level, so
+        // both origins have parity 1.
+        let [hl, lh_band, hh] = &bands;
+        let level_bands = [&ll[..n], &hl[..n], &lh_band[..n], &hh[..n]];
+        if !petunia_jpeg2000::inverse_level_53_into(level_bands, gw, gh, 1, 1, &mut grid[..gw * gh]) {
+            return Err(Error::InvalidFormat("iSyntax: wavelet bands do not fit their level".into()));
+        }
 
         // Grid sample `g` is level-`s` coordinate `2 * cur.x0 + 1 + g`.
-        let g_x0 = grid_x0 + 1;
+        let g_x0 = cur.x0 * 2 + 1;
         let g_x1 = g_x0 + gw as i64;
-        let g_y0 = grid_y0 + 1;
+        let g_y0 = cur.y0 * 2 + 1;
         let g_y1 = g_y0 + gh as i64;
 
         let cw = out_win.width();
         let ch = out_win.height();
-        let out_len = cw * ch;
-        if data.len() < out_len {
-            data.resize(out_len, 0);
-        }
-        let dst = &mut data[..out_len];
+        let dst = &mut ll[..cw * ch];
         if out_win.x0 >= g_x0 && out_win.x1 <= g_x1 && out_win.y0 >= g_y0 && out_win.y1 <= g_y1 {
             let ox = (out_win.x0 - g_x0) as usize;
             let oy = (out_win.y0 - g_y0) as usize;
             for y in 0..ch {
                 let src_start = (oy + y) * gw + ox;
-                dst[y * cw..(y + 1) * cw].copy_from_slice(&grid_buf[src_start..src_start + cw]);
+                dst[y * cw..(y + 1) * cw].copy_from_slice(&grid[src_start..src_start + cw]);
             }
         } else {
             for y in 0..ch {
                 let sy = (out_win.y0 + y as i64 - g_y0).clamp(0, gh as i64 - 1) as usize;
-                let src_row = &grid_buf[sy * gw..(sy + 1) * gw];
+                let src_row = &grid[sy * gw..(sy + 1) * gw];
                 let dst_row = &mut dst[y * cw..(y + 1) * cw];
                 for (x, d) in dst_row.iter_mut().enumerate().take(cw) {
                     let sx = (out_win.x0 + x as i64 - g_x0).clamp(0, gw as i64 - 1) as usize;
@@ -963,10 +938,13 @@ fn component_at(
                 }
             }
         }
-        data.truncate(out_len);
         cur = out_win;
     }
-    Ok(data)
+    let [hl, lh_band, hh] = bands;
+    for v in [hl, lh_band, hh, grid] {
+        scratch::give(v);
+    }
+    Ok(ll)
 }
 
 /// The luminance of the slide's glass, which is what 255 means.
@@ -1031,66 +1009,6 @@ fn percentile(hist: &[u32], total: u64, p: f64) -> i32 {
     (hist.len() - 1) as i32
 }
 
-/// Map a reconstructed sample onto 8 bits, with the slide's own white at 255.
-///
-/// The reconstruction is not 8-bit. `test_002` states 9 bits stored and
-/// reconstructs `Y` up to 497; `test_001` states *16* and reconstructs up to
-/// about 314, which is neither 16 bits nor 8. `DICOM_BITS_STORED` is not usable
-/// here, because it describes the coefficient container on one version and the
-/// pixels on the other, and neither declared depth is the value a slide's glass
-/// has.
-///
-/// So the scale is the same measured white the sparse fill uses, which makes
-/// the two agree by construction, and an unstored background block and a stored
-/// one both come out at 255. Clamping at 255 instead saturates every slide
-/// whose white sits above 255 and turns the pale ones almost entirely white,
-/// which is what `test_003` and `test_004` would look like.
-/// Precomputed fixed-point scaling matching [`to_u8`] bit-for-bit without
-/// per-pixel integer divisions.
-#[derive(Clone, Copy)]
-enum WhiteScale {
-    Clamp,
-    Fixed { white: i32, half: u64, mul: u64 },
-    General(i32),
-}
-
-impl WhiteScale {
-    fn new(white: i32) -> Self {
-        if white <= 0 || white == 255 {
-            WhiteScale::Clamp
-        } else if white <= 32_767 {
-            let w = white as u64;
-            WhiteScale::Fixed {
-                white,
-                half: w / 2,
-                mul: (1u64 << 40) / w + 1,
-            }
-        } else {
-            WhiteScale::General(white)
-        }
-    }
-
-    #[inline(always)]
-    fn map(self, v: i32) -> u8 {
-        match self {
-            WhiteScale::Clamp => v.clamp(0, 255) as u8,
-            WhiteScale::Fixed { white, half, mul } => {
-                let c = v.clamp(0, white) as u64;
-                (((c * 255 + half) * mul) >> 40) as u8
-            }
-            WhiteScale::General(white) => to_u8(v, white),
-        }
-    }
-}
-
-#[inline]
-fn to_u8(v: i32, white: i32) -> u8 {
-    if white <= 0 {
-        return v.clamp(0, 255) as u8;
-    }
-    (((v.max(0) as i64 * 255 + i64::from(white) / 2) / i64::from(white)).min(255)) as u8
-}
-
 /// Inverse YCoCg, the lifting form iSyntax uses.
 ///
 /// `Y` is unsigned and `Co` and `Cg` are signed, which the bitmasks confirm,
@@ -1103,39 +1021,6 @@ pub fn ycocg_to_rgb(y: i32, co: i32, cg: i32) -> (i32, i32, i32) {
     let g = tmp + cg;
     let b = tmp - co / 2;
     (b + co, g, b)
-}
-
-/// Convert YCoCg planes over `y[..n]`, `co[..n]`, `cg[..n]` into interleaved
-/// RGB8 bytes in `out[..3 * n]`.
-#[inline]
-fn ycocg_to_rgb_interleaved(y: &[i32], co: &[i32], cg: &[i32], scale: WhiteScale, out: &mut [u8]) {
-    let n = y.len();
-    match scale {
-        WhiteScale::Clamp => {
-            for (i, px) in out[..n * 3].as_chunks_mut::<3>().0.iter_mut().enumerate() {
-                let (r, g, b) = ycocg_to_rgb(y[i], co[i], cg[i]);
-                px[0] = r.clamp(0, 255) as u8;
-                px[1] = g.clamp(0, 255) as u8;
-                px[2] = b.clamp(0, 255) as u8;
-            }
-        }
-        WhiteScale::Fixed { white, half, mul } => {
-            for (i, px) in out[..n * 3].as_chunks_mut::<3>().0.iter_mut().enumerate() {
-                let (r, g, b) = ycocg_to_rgb(y[i], co[i], cg[i]);
-                px[0] = (((r.clamp(0, white) as u64 * 255 + half) * mul) >> 40) as u8;
-                px[1] = (((g.clamp(0, white) as u64 * 255 + half) * mul) >> 40) as u8;
-                px[2] = (((b.clamp(0, white) as u64 * 255 + half) * mul) >> 40) as u8;
-            }
-        }
-        WhiteScale::General(white) => {
-            for (i, px) in out[..n * 3].as_chunks_mut::<3>().0.iter_mut().enumerate() {
-                let (r, g, b) = ycocg_to_rgb(y[i], co[i], cg[i]);
-                px[0] = to_u8(r, white);
-                px[1] = to_u8(g, white);
-                px[2] = to_u8(b, white);
-            }
-        }
-    }
 }
 
 /// Read an RGB region of the WSI.
@@ -1252,31 +1137,35 @@ pub(crate) fn read_region_into(
         (0..3u32).map(one).collect::<Result<_>>()?
     };
 
-    let (yp, cop, cgp) = (planes[0].as_slice(), planes[1].as_slice(), planes[2].as_slice());
-    let scale = WhiteScale::new(white);
+    let done = write_rgb([&planes[0][..n], &planes[1][..n], &planes[2][..n]], white, budget, channels, layout, out);
+    for p in planes {
+        scratch::give(p);
+    }
+    done
+}
+
+/// Convert the `Y`, `Co` and `Cg` planes of `n` samples each to channels
+/// `channels.0..channels.1` of RGB, into `out` in `layout`.
+fn write_rgb(
+    [yp, cop, cgp]: [&[i32]; 3],
+    white: i32,
+    budget: usize,
+    channels: (u32, u32),
+    layout: ChannelStorage,
+    out: &mut [u8],
+) -> Result<()> {
+    let n = yp.len();
+    let nc = (channels.1 - channels.0) as usize;
     let color_threads = if n >= 32_768 { budget } else { 1 };
 
     let grain = petunia_kernels::pool::Grain { align: 1, least: 4096 };
     if channels == (0, 3) && layout == ChannelStorage::Interleaved {
         if color_threads > 1 {
-            petunia_kernels::pool::for_range_into(
-                out,
-                0,
-                3,
-                grain,
-                color_threads,
-                |range, chunk| {
-                    ycocg_to_rgb_interleaved(
-                        &yp[range.clone()],
-                        &cop[range.clone()],
-                        &cgp[range],
-                        scale,
-                        chunk,
-                    );
-                },
-            );
+            petunia_kernels::pool::for_range_into(out, 0, 3, grain, color_threads, |range, chunk| {
+                crate::ycocg_rgb_interleaved(&yp[range.clone()], &cop[range.clone()], &cgp[range], white, chunk);
+            });
         } else {
-            ycocg_to_rgb_interleaved(yp, cop, cgp, scale, out);
+            crate::ycocg_rgb_interleaved(yp, cop, cgp, white, out);
         }
         return Ok(());
     }
@@ -1286,37 +1175,17 @@ pub(crate) fn read_region_into(
         let (gp, bp) = rest.split_at_mut(n);
         if color_threads > 1 {
             let mut dsts: [&mut [u8]; 3] = [rp, gp, bp];
-            petunia_kernels::pool::for_range_into_each(
-                &mut dsts,
-                0,
-                1,
-                grain,
-                color_threads,
-                |range, chunks| {
-                    let count = range.len();
-                    let (r_out, rest) = chunks.split_at_mut(1);
-                    let (g_out, b_out) = rest.split_at_mut(1);
-                    let (r_s, g_s, b_s) = (&mut r_out[0], &mut g_out[0], &mut b_out[0]);
-                    for k in 0..count {
-                        let i = range.start + k;
-                        let (r, g, b) = ycocg_to_rgb(yp[i], cop[i], cgp[i]);
-                        r_s[k] = scale.map(r);
-                        g_s[k] = scale.map(g);
-                        b_s[k] = scale.map(b);
-                    }
-                },
-            );
+            petunia_kernels::pool::for_range_into_each(&mut dsts, 0, 1, grain, color_threads, |range, chunks| {
+                let [r, g, b] = chunks else { unreachable!("three planes") };
+                crate::ycocg_rgb_planar(&yp[range.clone()], &cop[range.clone()], &cgp[range], white, r, g, b);
+            });
         } else {
-            for i in 0..n {
-                let (r, g, b) = ycocg_to_rgb(yp[i], cop[i], cgp[i]);
-                rp[i] = scale.map(r);
-                gp[i] = scale.map(g);
-                bp[i] = scale.map(b);
-            }
+            crate::ycocg_rgb_planar(yp, cop, cgp, white, rp, gp, bp);
         }
         return Ok(());
     }
 
+    let scale = Scale::new(white);
     // Channel subset (1 or 2 channels) in either layout.
     let (c0, c1) = (channels.0 as usize, channels.1 as usize);
     match layout {
@@ -1370,17 +1239,6 @@ mod tests {
         cache.clear();
         assert_eq!(cache.bytes(), 0);
         assert!(cache.get(fits as u64 + 9).is_none());
-    }
-
-    #[test]
-    fn fixed_point_white_scale_matches_exact_division() {
-        for white in [-1, 0, 1, 2, 127, 254, 255, 256, 314, 404, 415, 497, 1023, 4095, 32_767, 40_000] {
-            let scale = WhiteScale::new(white);
-            let hi = white.max(300) + 16;
-            for v in -32..=hi {
-                assert_eq!(scale.map(v), to_u8(v, white), "white={white} v={v}");
-            }
-        }
     }
 
     fn geom() -> Geometry {
