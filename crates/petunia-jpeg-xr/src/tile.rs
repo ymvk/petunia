@@ -164,7 +164,9 @@ pub fn parse_band_packets(ci: &CodedImage, codestream: &[u8]) -> Result<Vec<Band
             let Some(off) = ci.index_offset_tile[tile * num_bands + b] else {
                 continue;
             };
-            let start = ci.coded_tiles_start + off as usize;
+            // An offset past the end, however large, is a seek the next read
+            // reports as truncated.
+            let start = ci.coded_tiles_start.saturating_add(usize::try_from(off).unwrap_or(usize::MAX));
             let mut r = BitReader::new(codestream);
             r.seek_byte(start);
             let (quant, trim_flexbits) = parse_band_header(&mut r, ci, band)?;

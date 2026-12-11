@@ -566,12 +566,12 @@ fn store_block_row_line(x: &Lanes<4>, r: usize, run: &mut [i32]) {
 /// coefficients are all zero, matching `ipct_4x4([dc, 0, ..., 0])` bit-for-bit.
 #[inline(always)]
 fn store_dc_only_block(dc: i32, samples: &mut [i32], base: usize, plane_w: usize) {
-    let t1 = (dc + 1) >> 1;
-    let a0 = dc - t1;
+    let t1 = dc.wrapping_add(1) >> 1;
+    let a0 = dc.wrapping_sub(t1);
     let q0 = a0 >> 1;
-    let p0 = a0 - q0;
+    let p0 = a0.wrapping_sub(q0);
     let q1 = t1 >> 1;
-    let p1 = t1 - q1;
+    let p1 = t1.wrapping_sub(q1);
     let r0 = &mut samples[base..base + 4];
     r0[0] = p0;
     r0[1] = p1;
@@ -616,7 +616,7 @@ fn transform_mb_row(
             ipct_4x4(&mut block_dc);
             if chroma_scale {
                 for dc in &mut block_dc {
-                    *dc *= 2;
+                    *dc = dc.wrapping_mul(2);
                 }
             }
             let Some(hp) = coeffs.hp_comp(mbx, mby, i) else {
@@ -704,7 +704,7 @@ fn transform_mb_row_bottom2(
             ipct_4x4(&mut block_dc);
             if chroma_scale {
                 for dc in &mut block_dc {
-                    *dc *= 2;
+                    *dc = dc.wrapping_mul(2);
                 }
             }
             let hp_comp = coeffs.hp_comp(mbx, mby, i);
@@ -735,15 +735,28 @@ fn transform_rows(
 
 /// `floor(x / 2)`, which is not `x / 2` for negative `x` in Rust any more than
 /// in C.
-#[inline]
+#[inline(always)]
 fn floor_div2(x: i32) -> i32 {
     x >> 1
 }
 
 /// `ceil(x / 2)`.
-#[inline]
+#[inline(always)]
 fn ceil_div2(x: i32) -> i32 {
-    -((-x) >> 1)
+    (x.wrapping_neg() >> 1).wrapping_neg()
+}
+
+/// The inverse colour transform (9.10.2), YUV to RGB.
+///
+/// Wraps, as the inverse transforms in [`crate::transform`] do. A conforming
+/// stream never leaves the 32-bit range here, and a crafted one gets wrapped
+/// samples, the same in every build.
+#[inline(always)]
+fn yuv_to_rgb(yy: i32, u: i32, v: i32) -> (i32, i32, i32) {
+    let g = yy.wrapping_sub(floor_div2(u.wrapping_neg()));
+    let r = g.wrapping_sub(u).wrapping_sub(ceil_div2(v));
+    let b = v.wrapping_add(r);
+    (r, g, b)
 }
 
 /// Output formatting parameters derived from the image and plane headers.
@@ -989,19 +1002,19 @@ fn stream_band_u8(
     match (params.bitdepth, scale, shift) {
         (OutputBitDepth::Bd8, 0, 0) => stream_band(
             ci, cover, window, plane_w, plane_h, x0, y0, w, h, overlap, params.colour, band, out_oy0, out,
-            |s| (s + add).clamp(low, high) as u8,
+            |s| s.wrapping_add(add).clamp(low, high) as u8,
         ),
         (OutputBitDepth::Bd8, 3, 0) => stream_band(
             ci, cover, window, plane_w, plane_h, x0, y0, w, h, overlap, params.colour, band, out_oy0, out,
-            |s| ((s + add) >> 3).clamp(low, high) as u8,
+            |s| (s.wrapping_add(add) >> 3).clamp(low, high) as u8,
         ),
         (OutputBitDepth::Bd5, _, _) => stream_band(
             ci, cover, window, plane_w, plane_h, x0, y0, w, h, overlap, params.colour, band, out_oy0, out,
-            |s| widen5((((s + add) >> scale) << shift).clamp(low, high) as u8),
+            |s| widen5(((s.wrapping_add(add) >> scale) << shift).clamp(low, high) as u8),
         ),
         _ => stream_band(
             ci, cover, window, plane_w, plane_h, x0, y0, w, h, overlap, params.colour, band, out_oy0, out,
-            |s| (((s + add) >> scale) << shift).clamp(low, high) as u8,
+            |s| ((s.wrapping_add(add) >> scale) << shift).clamp(low, high) as u8,
         ),
     }
 }
@@ -1031,19 +1044,19 @@ fn stream_band_u16(
     match (params.bitdepth, scale, shift) {
         (OutputBitDepth::Bd16, 0, 0) => stream_band(
             ci, cover, window, plane_w, plane_h, x0, y0, w, h, overlap, params.colour, band, out_oy0, out,
-            |s| (s + add).clamp(low, high) as u16,
+            |s| s.wrapping_add(add).clamp(low, high) as u16,
         ),
         (OutputBitDepth::Bd16, 3, 0) => stream_band(
             ci, cover, window, plane_w, plane_h, x0, y0, w, h, overlap, params.colour, band, out_oy0, out,
-            |s| ((s + add) >> 3).clamp(low, high) as u16,
+            |s| (s.wrapping_add(add) >> 3).clamp(low, high) as u16,
         ),
         (OutputBitDepth::Bd10, _, _) => stream_band(
             ci, cover, window, plane_w, plane_h, x0, y0, w, h, overlap, params.colour, band, out_oy0, out,
-            |s| widen10((((s + add) >> scale) << shift).clamp(low, high) as u16),
+            |s| widen10(((s.wrapping_add(add) >> scale) << shift).clamp(low, high) as u16),
         ),
         _ => stream_band(
             ci, cover, window, plane_w, plane_h, x0, y0, w, h, overlap, params.colour, band, out_oy0, out,
-            |s| (((s + add) >> scale) << shift).clamp(low, high) as u16,
+            |s| ((s.wrapping_add(add) >> scale) << shift).clamp(low, high) as u16,
         ),
     }
 }
@@ -1181,9 +1194,7 @@ fn format_one_row<T: Copy, F: Fn(i32) -> T>(
         let c1 = &strip[comp_stride + offset..comp_stride + offset + w];
         let c2 = &strip[2 * comp_stride + offset..2 * comp_stride + offset + w];
         for (((px, &yy), &u), &v) in out_row.as_chunks_mut::<3>().0.iter_mut().zip(c0).zip(c1).zip(c2) {
-            let g = yy - floor_div2(-u);
-            let r = g - u - ceil_div2(v);
-            let b = v + r;
+            let (r, g, b) = yuv_to_rgb(yy, u, v);
             px[0] = finish(r);
             px[1] = finish(g);
             px[2] = finish(b);
@@ -1199,9 +1210,7 @@ fn format_one_row<T: Copy, F: Fn(i32) -> T>(
         let c2 = &strip[2 * comp_stride + offset..2 * comp_stride + offset + w];
         for (x, px) in out_row.chunks_exact_mut(nc).enumerate() {
             let (yy, u, v) = (c0[x], c1[x], c2[x]);
-            let g = yy - floor_div2(-u);
-            let r = g - u - ceil_div2(v);
-            let b = v + r;
+            let (r, g, b) = yuv_to_rgb(yy, u, v);
             px[0] = finish(r);
             px[1] = finish(g);
             px[2] = finish(b);
@@ -1235,35 +1244,35 @@ fn format_from_components(
     match (params.bitdepth, scale, shift) {
         (OutputBitDepth::Bd16, 0, 0) => Samples::U16(write_pixels_comps(
             comps, plane_w, w, h, x0, y0, params.colour,
-            |s| (s + add).clamp(low, high) as u16,
+            |s| s.wrapping_add(add).clamp(low, high) as u16,
         )),
         (OutputBitDepth::Bd16, 3, 0) => Samples::U16(write_pixels_comps(
             comps, plane_w, w, h, x0, y0, params.colour,
-            |s| ((s + add) >> 3).clamp(low, high) as u16,
+            |s| (s.wrapping_add(add) >> 3).clamp(low, high) as u16,
         )),
         (OutputBitDepth::Bd16, _, _) => Samples::U16(write_pixels_comps(
             comps, plane_w, w, h, x0, y0, params.colour,
-            |s| (((s + add) >> scale) << shift).clamp(low, high) as u16,
+            |s| ((s.wrapping_add(add) >> scale) << shift).clamp(low, high) as u16,
         )),
         (OutputBitDepth::Bd10, _, _) => Samples::U16(write_pixels_comps(
             comps, plane_w, w, h, x0, y0, params.colour,
-            |s| widen10((((s + add) >> scale) << shift).clamp(low, high) as u16),
+            |s| widen10(((s.wrapping_add(add) >> scale) << shift).clamp(low, high) as u16),
         )),
         (OutputBitDepth::Bd5, _, _) => Samples::U8(write_pixels_comps(
             comps, plane_w, w, h, x0, y0, params.colour,
-            |s| widen5((((s + add) >> scale) << shift).clamp(low, high) as u8),
+            |s| widen5(((s.wrapping_add(add) >> scale) << shift).clamp(low, high) as u8),
         )),
         (_, 0, 0) => Samples::U8(write_pixels_comps(
             comps, plane_w, w, h, x0, y0, params.colour,
-            |s| (s + add).clamp(low, high) as u8,
+            |s| s.wrapping_add(add).clamp(low, high) as u8,
         )),
         (_, 3, 0) => Samples::U8(write_pixels_comps(
             comps, plane_w, w, h, x0, y0, params.colour,
-            |s| ((s + add) >> 3).clamp(low, high) as u8,
+            |s| (s.wrapping_add(add) >> 3).clamp(low, high) as u8,
         )),
         _ => Samples::U8(write_pixels_comps(
             comps, plane_w, w, h, x0, y0, params.colour,
-            |s| (((s + add) >> scale) << shift).clamp(low, high) as u8,
+            |s| ((s.wrapping_add(add) >> scale) << shift).clamp(low, high) as u8,
         )),
     }
 }
@@ -1307,9 +1316,7 @@ fn write_pixels_comps<T: Copy + Default, F: Fn(i32) -> T>(
             let c1 = &comps[1][start..start + w];
             let c2 = &comps[2][start..start + w];
             for (((px, &yy), &u), &v) in out_row.as_chunks_mut::<3>().0.iter_mut().zip(c0).zip(c1).zip(c2) {
-                let g = yy - floor_div2(-u);
-                let r = g - u - ceil_div2(v);
-                let b = v + r;
+                let (r, g, b) = yuv_to_rgb(yy, u, v);
                 px[0] = finish(r);
                 px[1] = finish(g);
                 px[2] = finish(b);
@@ -1326,9 +1333,7 @@ fn write_pixels_comps<T: Copy + Default, F: Fn(i32) -> T>(
                 let (c0, c1, c2) = (rows[0], rows[1], rows[2]);
                 for (x, px) in out_row.chunks_exact_mut(nc).enumerate() {
                     let (yy, u, v) = (c0[x], c1[x], c2[x]);
-                    let g = yy - floor_div2(-u);
-                    let r = g - u - ceil_div2(v);
-                    let b = v + r;
+                    let (r, g, b) = yuv_to_rgb(yy, u, v);
                     px[0] = finish(r);
                     px[1] = finish(g);
                     px[2] = finish(b);

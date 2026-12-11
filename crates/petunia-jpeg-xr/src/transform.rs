@@ -19,6 +19,12 @@
 //! as separate references, because the overlap filters straddle block and
 //! macroblock boundaries by design, so their sixteen inputs scatter across the
 //! sample plane rather than sitting contiguous.
+//!
+//! The arithmetic wraps, through [`Wrapping`]. A conforming stream keeps
+//! every value far inside the 32-bit range, but a crafted one can carry
+//! coefficients whose lifting steps leave it. The specification gives no
+//! result for that case, so the decoder produces wrapped, deterministic
+//! samples rather than panicking, and does so the same way in every build.
 
 // Each lifting step is written once, as a function of the values it reads
 // (`*_v`), and applied two ways: to positions of one buffer (the indexed
@@ -27,6 +33,11 @@
 // independent, so the second form computes exactly what the first computes on
 // each of them, and its loop over lanes is one the compiler turns into vector
 // instructions.
+
+use std::num::Wrapping;
+
+/// Shorthand for the wrapping arithmetic every lifting step uses.
+use Wrapping as W;
 
 /// `L` windows or blocks of sixteen values each, transformed side by side;
 /// value `n` of lane `l` is `x[n][l]`.
@@ -73,14 +84,15 @@ fn at2(v: &mut [i32], [ia, ib]: [usize; 2], f: impl Fn(i32, i32) -> (i32, i32)) 
 ///
 /// `round` is the rounding term; only the first stage of [`ipct_4x4`] uses 1.
 #[inline(always)]
-fn t2x2h_v(mut a: i32, mut b: i32, c: i32, d: i32, round: i32) -> (i32, i32, i32, i32) {
+fn t2x2h_v(a: i32, b: i32, c: i32, d: i32, round: i32) -> (i32, i32, i32, i32) {
+    let (mut a, mut b, c, d) = (W(a), W(b), W(c), W(d));
     a += d;
     b -= c;
-    let t1 = (a - b + round) >> 1;
+    let t1 = (a - b + W(round)) >> 1;
     let (nc, nd) = (t1 - d, t1 - c);
     a -= nd;
     b += nc;
-    (a, b, nc, nd)
+    (a.0, b.0, nc.0, nd.0)
 }
 
 #[inline]
@@ -90,35 +102,37 @@ fn t2x2h(v: &mut [i32], idx: [usize; 4], round: i32) {
 
 /// The post-filtering variant of the 2x2 butterfly, `2x2T_h_POST()`.
 #[inline(always)]
-fn t2x2h_post_v(mut a: i32, mut b: i32, c: i32, mut d: i32) -> (i32, i32, i32, i32) {
+fn t2x2h_post_v(a: i32, b: i32, c: i32, d: i32) -> (i32, i32, i32, i32) {
+    let (mut a, mut b, c, mut d) = (W(a), W(b), W(c), W(d));
     b -= c;
-    a += (d * 3 + 4) >> 3;
+    a += (d * W(3) + W(4)) >> 3;
     d -= b >> 1;
     let t1 = ((a - b) >> 1) - c;
     let (nc, nd) = (d, t1);
     a -= nd;
     b += nc;
-    (a, b, nc, nd)
+    (a.0, b.0, nc.0, nd.0)
 }
 
 /// The inverse of the odd-frequency rotation, `InvT_odd()`.
 #[inline(always)]
-fn inv_t_odd_v(mut a: i32, mut b: i32, mut c: i32, mut d: i32) -> (i32, i32, i32, i32) {
+fn inv_t_odd_v(a: i32, b: i32, c: i32, d: i32) -> (i32, i32, i32, i32) {
+    let (mut a, mut b, mut c, mut d) = (W(a), W(b), W(c), W(d));
     b += d;
     a -= c;
     d -= b >> 1;
-    c += (a + 1) >> 1;
+    c += (a + W(1)) >> 1;
 
-    a -= (b * 3 + 4) >> 3;
-    b += (a * 3 + 4) >> 3;
-    c -= (d * 3 + 4) >> 3;
-    d += (c * 3 + 4) >> 3;
+    a -= (b * W(3) + W(4)) >> 3;
+    b += (a * W(3) + W(4)) >> 3;
+    c -= (d * W(3) + W(4)) >> 3;
+    d += (c * W(3) + W(4)) >> 3;
 
-    c -= (b + 1) >> 1;
-    d = ((a + 1) >> 1) - d;
+    c -= (b + W(1)) >> 1;
+    d = ((a + W(1)) >> 1) - d;
     b += c;
     a -= d;
-    (a, b, c, d)
+    (a.0, b.0, c.0, d.0)
 }
 
 /// The inverse of the odd-odd rotation, `InvT_odd_odd()`.
@@ -126,7 +140,8 @@ fn inv_t_odd_v(mut a: i32, mut b: i32, mut c: i32, mut d: i32) -> (i32, i32, i32
 /// Note the final sign flips on `b` and `c`, which the `_POST` variant does not
 /// have.
 #[inline(always)]
-fn inv_t_odd_odd_v(mut a: i32, mut b: i32, mut c: i32, mut d: i32) -> (i32, i32, i32, i32) {
+fn inv_t_odd_odd_v(a: i32, b: i32, c: i32, d: i32) -> (i32, i32, i32, i32) {
+    let (mut a, mut b, mut c, mut d) = (W(a), W(b), W(c), W(d));
     d += a;
     c -= b;
     let t1 = d >> 1;
@@ -134,15 +149,15 @@ fn inv_t_odd_odd_v(mut a: i32, mut b: i32, mut c: i32, mut d: i32) -> (i32, i32,
     a -= t1;
     b += t2;
 
-    a -= (b * 3 + 3) >> 3;
-    b += (a * 3 + 3) >> 2;
-    a -= (b * 3 + 4) >> 3;
+    a -= (b * W(3) + W(3)) >> 3;
+    b += (a * W(3) + W(3)) >> 2;
+    a -= (b * W(3) + W(4)) >> 3;
 
     b -= t2;
     a += t1;
     c += b;
     d -= a;
-    (a, -b, -c, d)
+    (a.0, (-b).0, (-c).0, d.0)
 }
 
 /// The post-filtering variant, `InvT_odd_odd_POST()`.
@@ -150,7 +165,8 @@ fn inv_t_odd_odd_v(mut a: i32, mut b: i32, mut c: i32, mut d: i32) -> (i32, i32,
 /// Beyond dropping the sign flips, its three lifting constants round
 /// differently (`+6`, `+2`, `+4` against `+3`, `+3`, `+4`).
 #[inline(always)]
-fn inv_t_odd_odd_post_v(mut a: i32, mut b: i32, mut c: i32, mut d: i32) -> (i32, i32, i32, i32) {
+fn inv_t_odd_odd_post_v(a: i32, b: i32, c: i32, d: i32) -> (i32, i32, i32, i32) {
+    let (mut a, mut b, mut c, mut d) = (W(a), W(b), W(c), W(d));
     d += a;
     c -= b;
     let t1 = d >> 1;
@@ -158,28 +174,29 @@ fn inv_t_odd_odd_post_v(mut a: i32, mut b: i32, mut c: i32, mut d: i32) -> (i32,
     a -= t1;
     b += t2;
 
-    a -= (b * 3 + 6) >> 3;
-    b += (a * 3 + 2) >> 2;
-    a -= (b * 3 + 4) >> 3;
+    a -= (b * W(3) + W(6)) >> 3;
+    b += (a * W(3) + W(2)) >> 2;
+    a -= (b * W(3) + W(4)) >> 3;
 
     b -= t2;
     a += t1;
     c += b;
     d -= a;
-    (a, b, c, d)
+    (a.0, b.0, c.0, d.0)
 }
 
 /// `InvRotate()`.
 #[inline(always)]
-fn inv_rotate_v(mut a: i32, mut b: i32) -> (i32, i32) {
-    a -= (b + 1) >> 1;
-    b += (a + 1) >> 1;
-    (a, b)
+fn inv_rotate_v(a: i32, b: i32) -> (i32, i32) {
+    let (a, b) = inv_rotate_w(W(a), W(b));
+    (a.0, b.0)
 }
 
-#[inline]
-fn inv_rotate(v: &mut [i32], idx: [usize; 2]) {
-    at2(v, idx, inv_rotate_v);
+#[inline(always)]
+fn inv_rotate_w(mut a: W<i32>, mut b: W<i32>) -> (W<i32>, W<i32>) {
+    a -= (b + W(1)) >> 1;
+    b += (a + W(1)) >> 1;
+    (a, b)
 }
 
 /// The overlap filters' scaling step, `InvScale()`.
@@ -187,28 +204,29 @@ fn inv_rotate(v: &mut [i32], idx: [usize; 2]) {
 /// The three successive shifts of `a` approximate an irrational scale factor;
 /// they are not a single shift in disguise.
 #[inline(always)]
-fn inv_scale_v(mut a: i32, mut b: i32) -> (i32, i32) {
-    a += b;
-    b = (a >> 1) - b;
-    a += (b * 3) >> 3;
-    b -= a >> 10;
-    b += a >> 7;
-    b += (a * 3) >> 4;
-    (a, b)
+fn inv_scale_v(a: i32, b: i32) -> (i32, i32) {
+    let (a, b) = inv_scale_w(W(a), W(b));
+    (a.0, b.0)
 }
 
-#[inline]
-fn inv_scale(v: &mut [i32], idx: [usize; 2]) {
-    at2(v, idx, inv_scale_v);
+#[inline(always)]
+fn inv_scale_w(mut a: W<i32>, mut b: W<i32>) -> (W<i32>, W<i32>) {
+    a += b;
+    b = (a >> 1) - b;
+    a += (b * W(3)) >> 3;
+    b -= a >> 10;
+    b += a >> 7;
+    b += (a * W(3)) >> 4;
+    (a, b)
 }
 
 /// The two-point lifting transform subsampled chroma uses, `2ptT()`.
 #[inline]
 pub fn t2pt(v: &mut [i32], [ia, ib]: [usize; 2]) {
-    let (mut a, mut b) = (v[ia], v[ib]);
-    a -= (b + 1) >> 1;
+    let (mut a, mut b) = (W(v[ia]), W(v[ib]));
+    a -= (b + W(1)) >> 1;
     b += a;
-    (v[ia], v[ib]) = (a, b);
+    (v[ia], v[ib]) = (a.0, b.0);
 }
 
 /// The two-point inverse permutation `InvPermute2pt()`, which is a plain swap.
@@ -330,62 +348,68 @@ pub fn overlap_filter_4x4_lanes<const L: usize>(x: &mut Lanes<L>) {
 
 /// The edge overlap filter `OverlapFilter4()` (9.9.7), applied across four
 /// samples along an image boundary where the 4x4 window would fall outside.
-pub fn overlap_filter_4(v: &mut [i32], [a, b, c, d]: [usize; 4]) {
-    v[a] += v[d];
-    v[b] += v[c];
-    v[d] -= (v[a] + 1) >> 1;
-    v[c] -= (v[b] + 1) >> 1;
+pub fn overlap_filter_4(v: &mut [i32], [ia, ib, ic, id]: [usize; 4]) {
+    let (mut a, mut b, mut c, mut d) = (W(v[ia]), W(v[ib]), W(v[ic]), W(v[id]));
+    a += d;
+    b += c;
+    d -= (a + W(1)) >> 1;
+    c -= (b + W(1)) >> 1;
 
-    inv_scale(v, [a, d]);
-    inv_scale(v, [b, c]);
+    (a, d) = inv_scale_w(a, d);
+    (b, c) = inv_scale_w(b, c);
 
-    v[a] += (v[d] * 3 + 4) >> 3;
-    v[b] += (v[c] * 3 + 4) >> 3;
-    v[d] -= v[a] >> 1;
-    v[c] -= v[b] >> 1;
-    v[a] += v[d];
-    v[b] += v[c];
-    v[d] = -v[d];
-    v[c] = -v[c];
+    a += (d * W(3) + W(4)) >> 3;
+    b += (c * W(3) + W(4)) >> 3;
+    d -= a >> 1;
+    c -= b >> 1;
+    a += d;
+    b += c;
+    d = -d;
+    c = -c;
 
-    inv_rotate(v, [c, d]);
+    (c, d) = inv_rotate_w(c, d);
 
-    v[d] += (v[a] + 1) >> 1;
-    v[c] += (v[b] + 1) >> 1;
-    v[a] -= v[d];
-    v[b] -= v[c];
+    d += (a + W(1)) >> 1;
+    c += (b + W(1)) >> 1;
+    a -= d;
+    b -= c;
+    (v[ia], v[ib], v[ic], v[id]) = (a.0, b.0, c.0, d.0);
 }
 
 /// The corner overlap filter, `OverlapFilter2x2()` (9.9.7).
-pub fn overlap_filter_2x2(v: &mut [i32], [a, b, c, d]: [usize; 4]) {
-    v[a] += v[d];
-    v[b] += v[c];
-    v[d] -= (v[a] + 1) >> 1;
-    v[c] -= (v[b] + 1) >> 1;
+pub fn overlap_filter_2x2(v: &mut [i32], [ia, ib, ic, id]: [usize; 4]) {
+    let (mut a, mut b, mut c, mut d) = (W(v[ia]), W(v[ib]), W(v[ic]), W(v[id]));
+    a += d;
+    b += c;
+    d -= (a + W(1)) >> 1;
+    c -= (b + W(1)) >> 1;
 
-    v[b] += (v[a] + 2) >> 2;
-    v[a] += (v[b] + 1) >> 1;
+    b += (a + W(2)) >> 2;
+    a += (b + W(1)) >> 1;
     // Three descending shifts, not one: together they approximate the scale
     // factor the 2-point filter needs.
-    v[a] += v[b] >> 5;
-    v[a] += v[b] >> 9;
-    v[a] += v[b] >> 13;
-    v[b] += (v[a] + 2) >> 2;
+    a += b >> 5;
+    a += b >> 9;
+    a += b >> 13;
+    b += (a + W(2)) >> 2;
 
-    v[d] += (v[a] + 1) >> 1;
-    v[c] += (v[b] + 1) >> 1;
-    v[a] -= v[d];
-    v[b] -= v[c];
+    d += (a + W(1)) >> 1;
+    c += (b + W(1)) >> 1;
+    a -= d;
+    b -= c;
+    (v[ia], v[ib], v[ic], v[id]) = (a.0, b.0, c.0, d.0);
 }
 
 /// The two-sample edge filter, `OverlapFilter2()` (9.9.7).
-pub fn overlap_filter_2(v: &mut [i32], [a, b]: [usize; 2]) {
-    v[b] += (v[a] + 2) >> 2;
-    v[a] += (v[b] + 1) >> 1;
-    v[a] += v[b] >> 5;
-    v[a] += v[b] >> 9;
-    v[a] += v[b] >> 13;
-    v[b] += (v[a] + 2) >> 2;
+pub fn overlap_filter_2(v: &mut [i32], [ia, ib]: [usize; 2]) {
+    let (mut a, mut b) = (W(v[ia]), W(v[ib]));
+    b += (a + W(2)) >> 2;
+    a += (b + W(1)) >> 1;
+    a += b >> 5;
+    a += b >> 9;
+    a += b >> 13;
+    b += (a + W(2)) >> 2;
+    (v[ia], v[ib]) = (a.0, b.0);
 }
 
 #[cfg(test)]

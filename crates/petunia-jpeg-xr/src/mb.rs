@@ -777,10 +777,12 @@ fn decode_flex(r: &mut BitReader, coeff: &mut i32, flexbits: u32, trim: u32) -> 
     let flex_ref = r.u32_nz(flexbits, "FLEX_REF")?;
     let refinement = (flex_ref << trim) as i32;
     let c = *coeff;
+    // Wraps like the branchless path in `mb_flexbits`: a coefficient the
+    // stream already pushed to the edge of the range is a crafted one.
     *coeff = if c > 0 {
-        c + refinement
+        c.wrapping_add(refinement)
     } else if c < 0 {
-        c - refinement
+        c.wrapping_sub(refinement)
     } else if flex_ref != 0 && r.flag("SIGN_FLAG")? {
         // A coefficient the highpass band left at zero takes its sign from an
         // explicit flag, which is only present when the refinement is nonzero.
@@ -882,9 +884,9 @@ pub fn mb_flexbits(
 fn refine_lp(r: &mut BitReader, coeff: i32, model_bits: i32) -> Result<i32> {
     let coeff_ref = r.u32_nz(model_bits as u32, "COEFF_REF")? as i32;
     Ok(if coeff > 0 {
-        (coeff << model_bits) + coeff_ref
+        (coeff << model_bits).wrapping_add(coeff_ref)
     } else if coeff < 0 {
-        (coeff << model_bits) - coeff_ref
+        (coeff << model_bits).wrapping_sub(coeff_ref)
     } else if coeff_ref != 0 && r.flag("SIGN_FLAG")? {
         -coeff_ref
     } else {
@@ -976,11 +978,22 @@ pub fn mb_lp(
                 } else {
                     6
                 };
+                // A run that steps past the 14 interleaved positions belongs
+                // to a desynced or corrupt stream, like an HP run past 15.
                 let mut i = 0usize;
                 for k in 0..num_non_zero {
-                    i += rl_coeffs[k * 2] as usize;
-                    temp[i] = rl_coeffs[k * 2 + 1];
-                    i += 1;
+                    let Some(pos) = usize::try_from(rl_coeffs[k * 2])
+                        .ok()
+                        .and_then(|run| i.checked_add(run))
+                        .filter(|&p| p < temp.len())
+                    else {
+                        return Err(DecodeError::OutOfRange(format!(
+                            "chroma LP scan position past {} (desynced bitstream)",
+                            temp.len() - 1
+                        )));
+                    };
+                    temp[pos] = rl_coeffs[k * 2 + 1];
+                    i = pos + 1;
                 }
                 for k in 0..count_chr {
                     // The offset indexes iRemapArr, it does not shift its

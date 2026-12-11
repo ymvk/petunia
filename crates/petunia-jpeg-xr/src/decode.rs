@@ -294,10 +294,12 @@ fn calc_dc_pred_mode(
     let top = plane.pred(mbx, mby - 1, 0, 0);
     let top_left = plane.pred(mbx - 1, mby - 1, 0, 0);
 
+    // The strengths are summed in 64 bits. A crafted stream can carry DC
+    // values whose differences, scaled and summed, leave the 32-bit range,
+    // and the mode chosen must not depend on how a wrapped sum came out.
+    let d = |a: i32, b: i32| (i64::from(a) - i64::from(b)).abs();
     let (str_hor, str_ver) = match clr_fmt {
-        InternalClrFmt::YOnly | InternalClrFmt::NComponent => {
-            ((top_left - left).abs(), (top_left - top).abs())
-        }
+        InternalClrFmt::YOnly | InternalClrFmt::NComponent => (d(top_left, left), d(top_left, top)),
         _ => {
             let left_u = plane.pred(mbx - 1, mby, 1, 0);
             let top_u = plane.pred(mbx, mby - 1, 1, 0);
@@ -305,23 +307,19 @@ fn calc_dc_pred_mode(
             let left_v = plane.pred(mbx - 1, mby, 2, 0);
             let top_v = plane.pred(mbx, mby - 1, 2, 0);
             let top_left_v = plane.pred(mbx - 1, mby - 1, 2, 0);
-            let scale = match clr_fmt {
+            let scale: i64 = match clr_fmt {
                 InternalClrFmt::Yuv420 => 8,
                 InternalClrFmt::Yuv422 => 4,
                 _ => 2,
             };
             (
-                (top_left - left).abs() * scale
-                    + (top_left_u - left_u).abs()
-                    + (top_left_v - left_v).abs(),
-                (top_left - top).abs() * scale
-                    + (top_left_u - top_u).abs()
-                    + (top_left_v - top_v).abs(),
+                d(top_left, left) * scale + d(top_left_u, left_u) + d(top_left_v, left_v),
+                d(top_left, top) * scale + d(top_left_u, top_u) + d(top_left_v, top_v),
             )
         }
     };
 
-    const OR_WT: i32 = 4;
+    const OR_WT: i64 = 4;
     if str_hor * OR_WT < str_ver {
         DcPredMode::Top
     } else if str_ver * OR_WT < str_hor {
@@ -354,8 +352,8 @@ fn dc_prediction_general(
         for i in 0..plane.num_components {
             let cur = plane.get(mbx, mby, i, 0);
             let updated = match mode {
-                DcPredMode::Left => cur + plane.pred(mbx - 1, mby, i, 0),
-                DcPredMode::Top => cur + plane.pred(mbx, mby - 1, i, 0),
+                DcPredMode::Left => cur.wrapping_add(plane.pred(mbx - 1, mby, i, 0)),
+                DcPredMode::Top => cur.wrapping_add(plane.pred(mbx, mby - 1, i, 0)),
                 DcPredMode::Both => {
                     let left = plane.pred(mbx - 1, mby, i, 0);
                     let top = plane.pred(mbx, mby - 1, i, 0);
@@ -363,9 +361,9 @@ fn dc_prediction_general(
                     // luma and all non-subsampled formats round down.
                     if i == 0 || !matches!(clr_fmt, InternalClrFmt::Yuv420 | InternalClrFmt::Yuv422)
                     {
-                        cur + ((top + left) >> 1)
+                        cur.wrapping_add(top.wrapping_add(left) >> 1)
                     } else {
-                        cur + ((top + left + 1) >> 1)
+                        cur.wrapping_add(top.wrapping_add(left).wrapping_add(1) >> 1)
                     }
                 }
                 DcPredMode::None => unreachable!(),
@@ -414,10 +412,14 @@ pub fn decode_dc_band(
 
     let cols = ih.num_tile_cols();
     // The macroblocks of the tiles read, which every later band and the
-    // reconstruction stay within.
+    // reconstruction stay within. Every band's tiles count, not just the DC
+    // band's. An index table can leave a tile's DC packet absent and still
+    // locate its other bands, and those bands must land inside the plane. The
+    // tile's DC values are then zero, which is what NOTE 1 of 8.7.10.1
+    // suggests for a tile packet the decoder cannot use.
     let mut rows = (usize::MAX, 0);
     let mut spans = (usize::MAX, 0);
-    for packet in packets.iter().filter(|p| p.band == Band::Dc) {
+    for packet in packets {
         let (row, col) = (packet.tile / cols, packet.tile % cols);
         rows = (rows.0.min(row), rows.1.max(row + 1));
         spans = (spans.0.min(col), spans.1.max(col + 1));
@@ -686,7 +688,7 @@ fn lp_prediction(
             LpPredMode::None => (&[][..], 0, 0),
         };
         for &(slot, index) in pairs {
-            let v = plane.get(mbx, mby, i, slot) + plane.pred(mbx - dx, mby - dy, i, index);
+            let v = plane.get(mbx, mby, i, slot).wrapping_add(plane.pred(mbx - dx, mby - dy, i, index));
             plane.set(mbx, mby, i, slot, v);
         }
 
@@ -696,7 +698,7 @@ fn lp_prediction(
         // Top; since Top implies `MBDCMode` Top and Left excludes it, the
         // condition reduces to "`MBDCMode` is Top".
         if i > 0 && clr_fmt == InternalClrFmt::Yuv422 && dc_mode == DcPredMode::Top {
-            let v = plane.get(mbx, mby, i, 5) + plane.get(mbx, mby, i, 1);
+            let v = plane.get(mbx, mby, i, 5).wrapping_add(plane.get(mbx, mby, i, 1));
             plane.set(mbx, mby, i, 5, v);
         }
 
@@ -779,7 +781,7 @@ fn calc_hp_pred_mode(
     mby: usize,
     clr_fmt: InternalClrFmt,
 ) -> HpPredMode {
-    let lp = |i: usize, j: usize| i64::from(plane.get(mbx, mby, i, j).abs());
+    let lp = |i: usize, j: usize| i64::from(plane.get(mbx, mby, i, j)).abs();
     // Slots 1, 2, 3 are the top row of the luma block array and 4, 8, 12 its
     // left column.
     let mut hor = lp(0, 1) + lp(0, 2) + lp(0, 3);
@@ -1088,9 +1090,9 @@ pub fn propagate_hp_predictions(ci: &CodedImage, plane: &mut CoeffPlane) {
                         for bc in 1..4 {
                             let cur = row_base + bc * 15;
                             let prev = cur - 15;
-                            hp[cur + 3] += hp[prev + 3];
-                            hp[cur + 7] += hp[prev + 7];
-                            hp[cur + 11] += hp[prev + 11];
+                            hp[cur + 3] = hp[prev + 3].wrapping_add(hp[cur + 3]);
+                            hp[cur + 7] = hp[prev + 7].wrapping_add(hp[cur + 7]);
+                            hp[cur + 11] = hp[prev + 11].wrapping_add(hp[cur + 11]);
                         }
                     }
                 }
@@ -1098,9 +1100,9 @@ pub fn propagate_hp_predictions(ci: &CodedImage, plane: &mut CoeffPlane) {
                     for block in 4..16 {
                         let cur = plane_base + block * 15;
                         let prev = cur - 60;
-                        hp[cur] += hp[prev];
-                        hp[cur + 1] += hp[prev + 1];
-                        hp[cur + 2] += hp[prev + 2];
+                        hp[cur] = hp[prev].wrapping_add(hp[cur]);
+                        hp[cur + 1] = hp[prev + 1].wrapping_add(hp[cur + 1]);
+                        hp[cur + 2] = hp[prev + 2].wrapping_add(hp[cur + 2]);
                     }
                 }
                 _ => {
@@ -1117,7 +1119,7 @@ pub fn propagate_hp_predictions(ci: &CodedImage, plane: &mut CoeffPlane) {
                         for &k in slots {
                             let cur = plane_base + block * 15 + k;
                             let prev = plane_base + (block - step) * 15 + k;
-                            hp[cur] += hp[prev];
+                            hp[cur] = hp[prev].wrapping_add(hp[cur]);
                         }
                     }
                 }
@@ -1234,13 +1236,13 @@ pub fn dequantize(ci: &CodedImage, packets: &[BandPacket], plane: &mut CoeffPlan
                         let comp = dclp_base + i * 16;
                         let df = dc_factors[i];
                         if df != 1 {
-                            plane.dclp[comp] *= df;
+                            plane.dclp[comp] = plane.dclp[comp].wrapping_mul(df);
                         }
                         if any_lp {
                             let lf = lp_factors[lp_k * nc + i];
                             if lf != 1 {
                                 for v in &mut plane.dclp[comp + 1..comp + 16] {
-                                    *v *= lf;
+                                    *v = v.wrapping_mul(lf);
                                 }
                             }
                         }
@@ -1256,7 +1258,7 @@ pub fn dequantize(ci: &CodedImage, packets: &[BandPacket], plane: &mut CoeffPlan
                         if hf != 1 {
                             let base = hp_base + i * HP_PER_COMPONENT;
                             for v in &mut plane.hp[base..base + HP_PER_COMPONENT] {
-                                *v *= hf;
+                                *v = v.wrapping_mul(hf);
                             }
                         }
                     }

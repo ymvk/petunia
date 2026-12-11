@@ -57,9 +57,13 @@ impl<'a> BitReader<'a> {
     }
 
     /// Reposition to an absolute byte offset (the spec's `POS_SEEK()`).
+    ///
+    /// An offset past the end is kept, so the next read reports where the
+    /// stream asked to go. One too large to count in bits saturates, which
+    /// is just as far past the end.
     #[inline(always)]
     pub fn seek_byte(&mut self, byte: usize) {
-        self.bit_pos = byte * 8;
+        self.bit_pos = byte.saturating_mul(8);
     }
 
     /// Reposition to an absolute bit offset.
@@ -94,7 +98,7 @@ impl<'a> BitReader<'a> {
     #[cold]
     #[inline(never)]
     fn u_tail(&mut self, n: u32, at: &'static str) -> Result<u64> {
-        if self.bit_pos + n as usize > self.bytes.len() * 8 {
+        if self.bit_pos.saturating_add(n as usize) > self.bytes.len() * 8 {
             return Err(self.truncated(at));
         }
         let v = self.window_tail() >> (64 - n);
@@ -171,7 +175,7 @@ impl<'a> BitReader<'a> {
     /// [`DecodeError::Truncated`] when fewer than `n` bits remain.
     #[inline]
     pub fn skip(&mut self, n: u32, at: &'static str) -> Result<()> {
-        if self.bit_pos + n as usize > self.bytes.len() * 8 {
+        if self.bit_pos.saturating_add(n as usize) > self.bytes.len() * 8 {
             return Err(self.truncated(at));
         }
         self.bit_pos += n as usize;

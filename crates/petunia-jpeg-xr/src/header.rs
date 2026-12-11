@@ -332,8 +332,14 @@ impl ImageHeader {
         let output_bitdepth = OutputBitDepth::from_u32(r.u32(4, "OUTPUT_BITDEPTH")?)?;
 
         let dim_bits = if short_header { 16 } else { 32 };
-        let width = r.u32(dim_bits, "WIDTH_MINUS1")? + 1;
-        let height = r.u32(dim_bits, "HEIGHT_MINUS1")? + 1;
+        // A 32-bit `*_MINUS1` field can signal 2^32 samples, which no u32 holds.
+        let dim = |minus1: u32, what: &str| {
+            minus1
+                .checked_add(1)
+                .ok_or_else(|| DecodeError::Unsupported(format!("an image {what} of 2^32 samples")))
+        };
+        let width = dim(r.u32(dim_bits, "WIDTH_MINUS1")?, "width")?;
+        let height = dim(r.u32(dim_bits, "HEIGHT_MINUS1")?, "height")?;
 
         // 8.3.23 / 8.3.24: absent tile counts are inferred as 0.
         let (num_ver_tiles_minus1, num_hor_tiles_minus1) = if tiling {
@@ -663,7 +669,7 @@ impl CodedImage {
             // valueAdditionalBytes is 0 in codestreams conforming to this
             // version, but decoders must honour whatever is signalled.
             let additional = (subsequent_bytes as usize).saturating_sub(i_bytes);
-            r.seek_byte(r.byte_pos() + additional); // RESERVED_A_BYTE run
+            r.seek_byte(r.byte_pos().saturating_add(additional)); // RESERVED_A_BYTE run
         }
 
         let coded_tiles_start = r.byte_pos();
