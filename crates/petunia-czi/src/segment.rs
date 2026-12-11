@@ -219,13 +219,15 @@ impl Czi {
         // ZISRAWSUBBLOCK fixed part (after the 32-byte segment header):
         //   MetadataSize(i32) AttachmentSize(i32) DataSize(i64) union[240]
         // -> 256-byte fixed part, then Metadata[MetadataSize], Data[DataSize].
-        let base = entry.file_position + SEG_HEADER as u64;
+        let past = || Error::InvalidFormat("CZI subblock lies past the end of any file".into());
+        let base = entry.file_position.checked_add(SEG_HEADER as u64).ok_or_else(past)?;
         let mut fixed = [0u8; 16];
         self.source.read_at(base, &mut fixed)?;
         let metadata_size = i32_at(&fixed, 0).max(0) as u64;
         let data_size = usize::try_from(u64_at(&fixed, 8))
             .map_err(|_| Error::InvalidFormat("CZI subblock larger than this target can address".into()))?;
-        Ok((base + 256 + metadata_size, data_size))
+        let data = base.checked_add(256 + metadata_size).ok_or_else(past)?;
+        Ok((data, data_size))
     }
 
     /// The subblock's raw (still-compressed) pixel bytes.
@@ -252,9 +254,11 @@ fn entry_layout(entry: &DirEntry) -> Result<(crate::decode::PixelType, crate::de
 fn read_metadata(source: &dyn Source, pos: u64) -> Result<String> {
     // ZISRAWMETADATA: XmlSize(i32) AttachmentSize(i32) spare[248] -> 256 fixed,
     // then XML[XmlSize].
-    let hdr = source.range(pos + SEG_HEADER as u64, 8)?;
+    let past = || Error::InvalidFormat("CZI metadata segment lies past the end of any file".into());
+    let at = pos.checked_add(SEG_HEADER as u64).ok_or_else(past)?;
+    let hdr = source.range(at, 8)?;
     let xml_size = i32_at(&hdr, 0).max(0) as usize;
-    let xml = source.range(pos + SEG_HEADER as u64 + 256, xml_size)?;
+    let xml = source.range(at.checked_add(256).ok_or_else(past)?, xml_size)?;
     Ok(String::from_utf8_lossy(&xml).into_owned())
 }
 

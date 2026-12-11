@@ -661,15 +661,17 @@ fn build_scenes(czi: &Arc<Czi>, meta: &CziMeta) -> Result<Vec<Scene>> {
 
         // Extract coordinates once per entry and group by downsample.
         let (mut ox, mut oy) = (i32::MAX, i32::MAX);
-        let (mut ex, mut ey) = (i32::MIN, i32::MIN);
+        // The far edges in 64 bits: a directory entry's position plus its size
+        // can pass i32::MAX, and only a valid scene is sure not to.
+        let (mut ex, mut ey) = (i64::MIN, i64::MIN);
         let mut by_ds: HashMap<u32, Vec<EntryCoords>> = HashMap::new();
         for &ei in &entries {
             let ec = EntryCoords::from_entry(ei, &czi.directory()[ei]);
             if ec.ds == 1 {
                 ox = ox.min(ec.x);
                 oy = oy.min(ec.y);
-                ex = ex.max(ec.x + ec.size_x);
-                ey = ey.max(ec.y + ec.size_y);
+                ex = ex.max(i64::from(ec.x) + i64::from(ec.size_x));
+                ey = ey.max(i64::from(ec.y) + i64::from(ec.size_y));
             }
             by_ds.entry(ec.ds).or_default().push(ec);
         }
@@ -678,8 +680,12 @@ fn build_scenes(czi: &Arc<Czi>, meta: &CziMeta) -> Result<Vec<Scene>> {
                 "CZI scene {sid} has no base-level subblocks"
             )));
         }
-        let ext_x = (ex - ox).max(0) as u32;
-        let ext_y = (ey - oy).max(0) as u32;
+        let extent = |far: i64, near: i32| {
+            u32::try_from((far - i64::from(near)).max(0))
+                .map_err(|_| Error::InvalidFormat(format!("CZI scene {sid} is more than 2^32 samples across")))
+        };
+        let ext_x = extent(ex, ox)?;
+        let ext_y = extent(ey, oy)?;
 
         let mut downsamples: Vec<u32> = by_ds.keys().copied().collect();
         downsamples.sort_unstable();
