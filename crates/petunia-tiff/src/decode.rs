@@ -449,7 +449,7 @@ impl InnerLevel {
     fn blank_tile(&self, tw: u32, th: u32) -> Result<Array> {
         let spp = self.samples_per_pixel as u32;
         let fill = self.sparse_fill()?;
-        let len = tw as usize * th as usize * self.info.sample_type.bytes() * spp as usize;
+        let len = unit_bytes(tw, th, spp as usize, self.info.sample_type.bytes())?;
         Array::from_raw(
             vec![fill; len],
             [1, 1, th, tw, spp],
@@ -537,10 +537,12 @@ impl InnerLevel {
             )));
         }
         let plane_byte_per_pixel = (self.bits_per_sample as usize / 8).max(1);
-        let mut out = vec![0u8; tw as usize * th as usize * chans * plane_byte_per_pixel];
+        self.planes_can_fill(col, row, 0..chans as u32, tw, th)?;
+        let mut out = vec![0u8; unit_bytes(tw, th, chans, plane_byte_per_pixel)?];
         for c in 0..chans {
             let plane = self.decode_tile_plane(col, row, c as u32)?;
             let plane_stride = plane.channels() as usize * plane.sample_type().bytes();
+            // Fits: `out` above holds this many pixels times the channels.
             let n_pix = tw as usize * th as usize;
             let expected_pixels = plane.as_slice().len() / plane_stride;
             if expected_pixels < n_pix {
@@ -727,7 +729,47 @@ impl InnerLevel {
     /// budget.
     fn decode_tile_planes(&self, col: u32, row: u32, (c0, c1): (u32, u32)) -> Result<Array> {
         let (_, _, tw, th) = self.unit_size(col, row)?;
+        self.planes_can_fill(col, row, c0..c1, tw, th)?;
         stack_tile(tw, th, self.info.sample_type, c1 - c0, |k, out| self.decode_tile_plane_into(col, row, c0 + k, out))
+    }
+
+    /// Refuse a planar tile one of whose planes stores too few bytes to decode
+    /// to a whole plane.
+    ///
+    /// The plane would fail to decode anyway. Refusing it first keeps a damaged
+    /// file from having the whole tile set aside before any plane is read, as
+    /// its size comes from the header alone. A plane that stores nothing is a
+    /// blank one and passes.
+    fn planes_can_fill(&self, col: u32, row: u32, planes: std::ops::Range<u32>, tw: u32, th: u32) -> Result<()> {
+        let plane = unit_bytes(tw, th, 1, self.info.sample_type.bytes())?;
+        for c in planes {
+            let (idx, _, _) = self.plane_unit(col, row, c)?;
+            let stored = self.unit_len(idx)?;
+            if stored > 0 && self.most_decoded(stored) < plane {
+                return Err(Error::InvalidFormat(format!(
+                    "plane {c} of tile ({col}, {row}) stores {stored} bytes, too few to decode to {plane}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The most bytes `stored` bytes of this level's compression decode to.
+    ///
+    /// Exact for the codecs whose expansion is bounded by construction. An
+    /// uncompressed unit is its own size, an LZW code of at least 9 bits stands
+    /// for at most 4096 bytes, DEFLATE expands at most 1032 times, and PackBits
+    /// at most 64 times. Any other compression gets 2^24 times, which no real
+    /// tile approaches.
+    fn most_decoded(&self, stored: usize) -> usize {
+        let ratio = match self.compression {
+            tags::COMP_NONE => 1,
+            tags::COMP_LZW => 4096,
+            tags::COMP_DEFLATE | tags::COMP_DEFLATE_OLD => 1032,
+            tags::COMP_PACKBITS => 64,
+            _ => 1 << 24,
+        };
+        stored.saturating_mul(ratio).saturating_add(4096)
     }
 
     fn decode_compressed(&self, spec: UnitSpec, bytes: &[u8], tw: u32, th: u32) -> Result<Array> {
@@ -815,8 +857,15 @@ impl InnerLevel {
         self.raw_tile_len_spec(self.samples_per_pixel, tw, th)
     }
 
+    /// Saturates where the product passes `usize`, which only the dimensions
+    /// of a damaged file reach. Every use compares it with what a unit decoded
+    /// to, or sizes a decoder's output by it, and a decoder sets aside no more
+    /// than its input can fill, so a saturated length fails as a short unit.
     fn raw_tile_len_spec(&self, spp: u8, tw: u32, th: u32) -> usize {
-        tw as usize * th as usize * self.info.sample_type.bytes() * spp as usize
+        (tw as usize)
+            .saturating_mul(th as usize)
+            .saturating_mul(self.info.sample_type.bytes())
+            .saturating_mul(spp as usize)
     }
 
     /// Byte-stream tile finish, running predictor, endian swab, then invert.
@@ -1124,11 +1173,38 @@ fn grid_jobs<'a>((tw, th): (u32, u32), rect: LevelRect, top: u32, whats: &[What<
     jobs
 }
 
+/// The most bytes one tile or strip may decode to, 4 GiB.
+///
+/// A classic TIFF cannot store a larger uncompressed strip, and no scanner's
+/// tiles come near it. The dimensions a unit is sized by come from the file's
+/// header, so without a ceiling a damaged file of a few hundred bytes could
+/// ask for terabytes before any of its data is read.
+const MAX_UNIT_BYTES: u64 = 1 << 32;
+
+/// The bytes a `tw x th` unit of `n` samples, each `bytes` wide, decodes to,
+/// for a buffer sized from the header alone.
+///
+/// An error past [`MAX_UNIT_BYTES`], or where the product cannot be counted,
+/// rather than a wrapped length, an allocation the system refuses, or a
+/// panic.
+fn unit_bytes(tw: u32, th: u32, n: usize, bytes: usize) -> Result<usize> {
+    (tw as usize)
+        .checked_mul(th as usize)
+        .and_then(|p| p.checked_mul(n))
+        .and_then(|p| p.checked_mul(bytes))
+        .filter(|&b| b as u64 <= MAX_UNIT_BYTES)
+        .ok_or_else(|| {
+            Error::InvalidFormat(format!(
+                "a {tw} x {th} unit of {n} samples is larger than the {MAX_UNIT_BYTES} bytes petunia decodes at once"
+            ))
+        })
+}
+
 /// `n` single-channel planes of one `tw x th` tile as one planar tile. The
 /// planes decode concurrently on the calling thread's budget, each straight
 /// into its slot, and `fill(k, slot)` decodes plane `k`.
 fn stack_tile(tw: u32, th: u32, st: SampleType, n: u32, fill: impl Fn(u32, &mut [u8]) -> Result<()> + Sync) -> Result<Array> {
-    let mut out = vec![0u8; tw as usize * th as usize * n as usize * st.bytes()];
+    let mut out = vec![0u8; unit_bytes(tw, th, n as usize, st.bytes())?];
     fill_planes(&mut out, tw, th, st.bytes(), n, fill)?;
     Array::from_raw(out, [1, 1, th, tw, n], ChannelStorage::Planar, st)
 }
@@ -1174,7 +1250,7 @@ pub fn stitch(canvas: Canvas, jobs: &[Job<Unit<'_>>], bpp: usize) -> Result<()> 
             What::Planes(level, c0, c1) if level.info.sample_type.bytes() * (c1 - c0) as usize == bpp => {
                 let (_, _, tw, th) = level.unit_size(col, row)?;
                 let (n, bytes) = (c1 - c0, level.info.sample_type.bytes());
-                let len = tw as usize * th as usize * bpp;
+                let len = (tw as usize).saturating_mul(th as usize).saturating_mul(bpp);
                 if len <= SCRATCH_MAX {
                     return UNIT_SCRATCH.with(|cell| {
                         let mut buf = cell.borrow_mut();
@@ -1204,7 +1280,7 @@ pub fn stitch(canvas: Canvas, jobs: &[Job<Unit<'_>>], bpp: usize) -> Result<()> 
                 let first = planes[0].level;
                 let (_, _, tw, th) = first.unit_size(col, row)?;
                 let (n, bytes) = (planes.len() as u32, first.info.sample_type.bytes());
-                let len = tw as usize * th as usize * bpp;
+                let len = (tw as usize).saturating_mul(th as usize).saturating_mul(bpp);
                 if len <= SCRATCH_MAX {
                     return UNIT_SCRATCH.with(|cell| {
                         let mut buf = cell.borrow_mut();
@@ -1243,7 +1319,7 @@ fn paste_scratch(
     dst: &mut DstRows,
     fill: impl FnOnce(&mut [u8]) -> Result<()>,
 ) -> Option<Result<()>> {
-    let len = tw as usize * th as usize * bpp;
+    let len = unit_bytes(tw, th, 1, bpp).ok()?;
     if len > SCRATCH_MAX {
         return None;
     }
