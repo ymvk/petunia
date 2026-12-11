@@ -78,7 +78,12 @@ pub trait Source: Send + Sync {
     /// The default grows `buf` with zeros and reads over them. A local file
     /// reads straight into the spare capacity where the platform allows, so
     /// the bytes are written once. On an error `buf` keeps its length.
+    ///
+    /// A range past the end is refused before `buf` grows. A length a damaged
+    /// file states can be far larger than the source, and growing first would
+    /// write that many zeros only to fail the read.
     fn read_append(&self, offset: u64, len: usize, buf: &mut Vec<u8>) -> Result<()> {
+        checked_span(offset, len, self.len())?;
         let old = buf.len();
         buf.resize(old + len, 0);
         let r = self.read_at(offset, &mut buf[old..]);
