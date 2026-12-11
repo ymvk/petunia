@@ -32,6 +32,7 @@
 //! it to a slice of i32 coefficients producing f32s. The reversible
 //! path is a no-op cast.
 
+x86_v3_items! {
 /// Irreversible step parameters for one subband, extracted from the
 /// 16-bit `SPqcd` entry (ε in the high 5 bits, μ in the low 11).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -220,4 +221,5 @@ mod tests {
         assert_eq!(clamp_unsigned(-5, 8), 0);
         assert_eq!(clamp_unsigned(128, 8), 128);
     }
+}
 }

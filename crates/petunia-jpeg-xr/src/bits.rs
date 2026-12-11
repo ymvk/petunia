@@ -14,6 +14,7 @@
 //! `IMAGE_PLANE_HEADER()` and the tile headers fall out of [`BitReader::
 //! is_byte_aligned`] / [`BitReader::align_to_byte`].
 
+x86_v3_items! {
 use crate::error::{DecodeError, Result};
 
 pub struct BitReader<'a> {
@@ -362,4 +363,5 @@ mod tests {
         let mut r = BitReader::new(&[0x00]);
         assert!(r.u(9, "t").is_err());
     }
+}
 }

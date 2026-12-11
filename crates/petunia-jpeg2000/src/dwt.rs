@@ -29,6 +29,7 @@
 //! 2-D inverse DWT step). Looped from the coarsest resolution
 //! upward, this rebuilds the full-resolution sample grid.
 
+x86_v3_items! {
 /// Mirror-extend index `i` into `[0, n)` with symmetric (whole-point)
 /// reflection, for boundary handling inside the 1-D lift.
 fn mirror(i: isize, n: isize) -> usize {
@@ -1124,4 +1125,5 @@ mod tests {
             assert!(v.is_finite());
         }
     }
+}
 }

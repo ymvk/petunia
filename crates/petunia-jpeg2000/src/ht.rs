@@ -74,6 +74,7 @@
 // increment 2; until then they are dead to the rest of the crate.
 #![allow(dead_code)]
 
+x86_v3_items! {
 use crate::error::{DecodeError, Result};
 use crate::ht_tables::{self, CxtVlcMatch};
 
@@ -1533,4 +1534,5 @@ mod tests {
             [0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0]
         );
     }
+}
 }

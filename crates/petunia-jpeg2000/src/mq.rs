@@ -28,6 +28,7 @@
 //!   handling). The reader substitutes on read instead of appending sentinel
 //!   bytes, which keeps the input slice borrowed and copy-free.
 
+x86_v3_items! {
 pub const NUM_CONTEXTS: usize = 19;
 
 /// Slots in a context array: [`NUM_CONTEXTS`] rounded up to a power of two, so
@@ -702,4 +703,5 @@ mod tests {
         assert_eq!(MQ_STATES[92].nmps, 92);
         assert_eq!(MQ_STATES[92].nlps, 92);
     }
+}
 }

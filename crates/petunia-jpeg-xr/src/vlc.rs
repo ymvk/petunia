@@ -16,6 +16,7 @@
 //!
 //! Every table here is transcribed from the normative tables of T.832.
 
+x86_v3_items! {
 use crate::bits::BitReader;
 use crate::error::{DecodeError, Result};
 
@@ -593,4 +594,5 @@ mod tests {
             (0, 0, 0)
         );
     }
+}
 }

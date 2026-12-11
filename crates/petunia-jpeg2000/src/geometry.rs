@@ -24,6 +24,7 @@
 //!   subband formula; 0 at the finest resolution, `NL - 1` at the
 //!   coarsest non-LL level.
 
+x86_v3_items! {
 use crate::codestream::SizSegment;
 
 /// Subband orientation. Matches `ebcot::Subband` but lives here
@@ -317,4 +318,5 @@ mod tests {
         assert_eq!(codeblock_size(sb, 64, 64, 0, 1), (64, 36));
         assert_eq!(codeblock_size(sb, 64, 64, 2, 1), (4, 36));
     }
+}
 }

@@ -11,6 +11,7 @@
 //! Compiled a second time for x86-64-v3 on x86_64 (see the crate root) so
 //! floating-point rescaling and integer min/max vectorise with AVX2/FMA.
 
+x86_v3_items! {
 use crate::pixel::SampleType;
 
 /// Find `(min, max)` across all samples in `src` as `f64`.
@@ -160,4 +161,5 @@ pub fn rescale_slice(
         SampleType::F32 => dispatch_dst!(f32, bytemuck::cast_slice(src)),
         SampleType::F64 => dispatch_dst!(f64, bytemuck::cast_slice(src)),
     }
+}
 }

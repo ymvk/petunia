@@ -13,6 +13,7 @@
 //! crate root), and the crate root's `resample_rows` runs that copy where the
 //! CPU has it.
 
+x86_v3_items! {
 use crate::pixel::SampleType;
 use crate::resample::{Acc, AxisPlan, Sample, Scratch};
 
@@ -426,4 +427,5 @@ fn nearest_copy<S: Sample>(
             orow[i * nc..i * nc + nc].copy_from_slice(&srow[sx * nc..sx * nc + nc]);
         }
     }
+}
 }

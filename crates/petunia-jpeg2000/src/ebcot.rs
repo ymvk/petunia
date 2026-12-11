@@ -34,6 +34,7 @@
 //! absolute value sits in the low bits, and negativity is carried by negating
 //! the magnitude on emit.
 
+x86_v3_items! {
 use crate::error::Result;
 use crate::mq::MqDecoder;
 
@@ -1380,4 +1381,5 @@ mod tests {
         assert_eq!(out.width, 4);
         assert_eq!(out.height, 4);
     }
+}
 }

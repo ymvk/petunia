@@ -14,6 +14,7 @@
 //! spec's own indexing. The transcription risk of re-basing them outweighs
 //! the one wasted element.
 
+x86_v3_items! {
 use crate::header::InternalClrFmt;
 
 // ---------------------------------------------------------------------------
@@ -513,4 +514,5 @@ mod tests {
         }
         assert_eq!(s.order[1], first);
     }
+}
 }

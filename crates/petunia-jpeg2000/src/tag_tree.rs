@@ -24,6 +24,7 @@
 //! stopped, so the total bits read is bounded by the true value plus the tree
 //! depth.
 
+x86_v3_items! {
 use smallvec::SmallVec;
 
 use crate::bit_reader::BitReader;
@@ -160,4 +161,5 @@ mod tests {
         assert_eq!(&tt.levels[..tt.depth as usize], &[(0, 1)]);
         assert_eq!(tt.nodes.len(), 1);
     }
+}
 }

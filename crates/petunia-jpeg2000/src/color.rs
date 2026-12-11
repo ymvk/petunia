@@ -21,6 +21,7 @@
 //! and 2 is ICT. The transform is only valid when
 //! exactly three components share the same bit-depth and subsampling.
 
+x86_v3_items! {
 /// Undo RCT for a single RGB triple (in Y/Cb/Cr order as stored).
 ///
 /// `G = Y - floor((Cb + Cr) / 4)`, `R = Cr + G`, `B = Cb + G`.
@@ -327,4 +328,5 @@ mod tests {
             assert_eq!((y[i], cb[i], cr[i]), scalar[i]);
         }
     }
+}
 }

@@ -21,6 +21,7 @@
 //! sample plane instead. The filter windows become a plain stride-4 walk over
 //! the plane rather than a case analysis over strip pointers.
 
+x86_v3_items! {
 use std::sync::{Mutex, PoisonError};
 
 use petunia_kernels::pool::{self, Grain};
@@ -1497,4 +1498,5 @@ mod tests {
             assert_eq!(fast_out, ref_out, "mismatch for dc={dc}");
         }
     }
+}
 }

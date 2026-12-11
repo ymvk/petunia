@@ -32,6 +32,7 @@
 //! reasons. It publishes exactly the seven slots prediction propagates, under
 //! indices that do not match the slot numbers.
 
+x86_v3_items! {
 use crate::bits::BitReader;
 use crate::error::{DecodeError, Result};
 use crate::header::{CodedImage, InternalClrFmt, QpSet};
@@ -1406,4 +1407,5 @@ mod tests {
             DcPredMode::Left
         );
     }
+}
 }

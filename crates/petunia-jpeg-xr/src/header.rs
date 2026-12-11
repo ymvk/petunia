@@ -11,6 +11,7 @@
 //! `INDEX_TABLE_TILES()` (8.5) and `PROFILE_LEVEL_INFO()` (8.6), plus the
 //! derived geometry of 6.2 and 6.4.
 
+x86_v3_items! {
 use crate::bits::BitReader;
 use crate::error::{DecodeError, Result};
 
@@ -683,4 +684,5 @@ impl CodedImage {
             coded_tiles_start,
         })
     }
+}
 }

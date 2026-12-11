@@ -34,6 +34,7 @@
 // crate until that pass is wired into `decode`.
 #![allow(dead_code)]
 
+x86_v3_items! {
 /// One CxtVLC entry, being `(c_q, ρ_q, u_off, ε^k, ε^1, w, l_w)`.
 pub(crate) type CxtVlcRow = (u8, u8, u8, u8, u8, u8, u8);
 
@@ -623,4 +624,5 @@ mod tests {
         // A wrong length does not match.
         assert!(get_match(CXT_VLC_TABLE_0, 0, 0x06, 3).is_none());
     }
+}
 }

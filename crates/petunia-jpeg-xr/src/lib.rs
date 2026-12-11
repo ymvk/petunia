@@ -47,6 +47,12 @@
 //! x86-64-v3 (AVX2, BMI2, LZCNT and the rest), and each codestream decodes on
 //! the second where the CPU has those features.
 
+// The modules `x86_v3_copy!` compiles a second time wrap their items in
+// this. Here it passes them through; inside the copy it stamps them.
+macro_rules! x86_v3_items {
+    ($($items:tt)*) => { $($items)* };
+}
+
 pub mod bits;
 mod codestream;
 pub mod container;

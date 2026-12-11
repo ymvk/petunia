@@ -13,6 +13,7 @@
 //! from accidentally containing a `FF Dx` marker sequence that a naive
 //! stream scanner would mistake for codestream delimiters.
 
+x86_v3_items! {
 use crate::error::{DecodeError, Result};
 
 pub struct BitReader<'a> {
@@ -181,4 +182,5 @@ mod tests {
         assert_eq!(r.read_bits(4).unwrap(), 0b1010);
         assert_eq!(r.read_bits(4).unwrap(), 0b1011);
     }
+}
 }

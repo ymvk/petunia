@@ -13,6 +13,7 @@
 //! CPU has it.
 
 
+x86_v3_items! {
 use crate::error::DecodeError;
 use crate::header::CodedImage;
 use crate::{decode, reconstruct, tile};
@@ -77,4 +78,5 @@ fn decode_tiles(ci: &CodedImage, packets: &[tile::BandPacket], codestream: &[u8]
         parse(&own)
     };
     petunia_kernels::pool::map_units(tiles.len(), crate::output::threads(), |k| one(tiles[k])).into_iter().collect()
+}
 }

@@ -15,6 +15,7 @@
 //! so far sets `FREQUENCY_MODE_CODESTREAM_FLAG`, so `TILE_SPATIAL()` waits for
 //! a fixture that needs it.
 
+x86_v3_items! {
 use crate::bits::BitReader;
 use crate::error::{DecodeError, Result};
 use crate::header::{BandsPresent, CodedImage, QpSet};
@@ -249,4 +250,5 @@ fn parse_band_header(r: &mut BitReader, ci: &CodedImage, band: Band) -> Result<(
     }
 
     Ok((quant, trim_flexbits))
+}
 }

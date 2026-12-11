@@ -75,6 +75,12 @@
 // explicit `for i in 0..n` is the clearest and most cache-predictable form.
 #![allow(clippy::needless_range_loop)]
 
+// The modules `x86_v3_copy!` compiles a second time wrap their items in
+// this. Here it passes them through; inside the copy it stamps them.
+macro_rules! x86_v3_items {
+    ($($items:tt)*) => { $($items)* };
+}
+
 pub mod baseline;
 pub mod bit_reader;
 pub mod codestream;

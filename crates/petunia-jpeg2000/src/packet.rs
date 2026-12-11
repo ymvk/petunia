@@ -19,6 +19,7 @@
 //! code-blocks carry across layers (inclusion tag tree, zero-bit-
 //! plane tag tree, per-block Lblock and coding-pass count).
 
+x86_v3_items! {
 use crate::bit_reader::BitReader;
 use crate::error::Result;
 use crate::tag_tree::TagTree;
@@ -478,4 +479,5 @@ mod tests {
             assert_eq!(read_pass_count(&mut br).unwrap(), 36);
         }
     }
+}
 }

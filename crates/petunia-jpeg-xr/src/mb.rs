@@ -22,6 +22,7 @@
 //! `Initialize*`/`Adapt*`/`ResetTotals*` triggers depend on tile geometry that
 //! the macroblock layer does not carry.
 
+x86_v3_items! {
 use crate::bits::BitReader;
 use crate::error::{DecodeError, Result};
 use crate::header::InternalClrFmt;
@@ -1176,4 +1177,5 @@ mod tests {
         let mut v = AdaptiveVlc::init1();
         assert_eq!(decode_dc(&mut r, 3, &mut v, false).unwrap(), -5);
     }
+}
 }

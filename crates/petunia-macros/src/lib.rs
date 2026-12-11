@@ -10,6 +10,7 @@
 //!
 //! [`x86_v3_copy!`] compiles some of a crate's modules a second time for
 //! x86-64-v3 and adds functions that run that copy on a CPU that has it.
+//! [`x86_v3_stamp!`] does the compiling-again part, one module at a time.
 
 use std::collections::HashSet;
 use std::path::{Path as FsPath, PathBuf};
@@ -42,14 +43,29 @@ const FEATURES: &[&str] = &[
 /// }
 /// ```
 ///
-/// Invoked at the crate root, it reads each module's source, `src/<name>.rs`
-/// or `src/<name>/mod.rs`, and writes it again under `mod v3` on x86_64. In
-/// the copy every function carries `#[target_feature]` for the features of
-/// x86-64-v3, so the copy is the code a whole build for that CPU level makes
-/// of those modules, inlining included. Three kinds of function are left as
-/// they are. A `const fn` cannot carry the attribute, nor can a trait's
-/// method, and a function marked `#[inline(always)]` is inlined into its
-/// callers and takes their features there.
+/// Invoked at the crate root, it declares each module, `src/<name>.rs` or
+/// `src/<name>/mod.rs`, a second time under `mod v3` on x86_64, from the same
+/// file. In the copy every function carries `#[target_feature]` for the
+/// features of x86-64-v3, so the copy is the code a whole build for that CPU
+/// level makes of those modules, inlining included. Three kinds of function
+/// are left as they are. A `const fn` cannot carry the attribute, nor can a
+/// trait's method, and a function marked `#[inline(always)]` is inlined into
+/// its callers and takes their features there.
+///
+/// Each copied module wraps all its items in `x86_v3_items! { ... }`, below
+/// its `//!` docs and inner attributes, and the crate root defines that macro
+/// as a pass-through before it declares the modules:
+///
+/// ```ignore
+/// macro_rules! x86_v3_items { ($($t:tt)*) => { $($t)* } }
+/// mod decode;
+/// ```
+///
+/// Inside the copy the same name stamps the items instead, through
+/// [`x86_v3_stamp!`]. The compiler reads the module's file for both, so the
+/// copy keeps the file's spans, and a panic, a backtrace or a debugger in the
+/// copy names the real file and line. A copied module that does not wrap its
+/// items is refused, as its copy would carry no features.
 ///
 /// A path from one copied module to another leads to the copy, so a type
 /// defined in a copied module is another type in the copy, with its own
@@ -117,20 +133,18 @@ fn expand(input: &Input) -> syn::Result<TokenStream2> {
     let root = std::env::var_os("CARGO_MANIFEST_DIR")
         .map(PathBuf::from)
         .ok_or_else(|| syn::Error::new(Span::call_site(), "CARGO_MANIFEST_DIR is not set"))?;
-    let names: HashSet<String> = input.modules.iter().map(Ident::to_string).collect();
     let copy = &input.copy;
+    let names = &input.modules;
     let mut files = Vec::new();
     let mut modules = Vec::new();
     for m in &input.modules {
-        let file = read_module(&root, m)?;
-        let mut items = file.items.clone();
-        strip_tests(&mut items);
-        let mut copier = Copier { names: &names, copy, depth: 0, in_trait: false };
-        for item in &mut items {
-            copier.visit_item_mut(item);
-        }
-        modules.push(quote! { pub mod #m { #(#items)* } });
-        files.push((m, file));
+        let (path, items) = read_module(&root, m)?;
+        // Relative to `src`, which the `#[path]` on the copy below makes the
+        // copy's directory, so a location prints as the original's does.
+        let rel = path.strip_prefix(root.join("src")).unwrap_or(&path);
+        let rel = LitStr::new(&rel.display().to_string(), Span::call_site());
+        modules.push(quote! { #[path = #rel] pub mod #m; });
+        files.push((m, items));
     }
 
     let mut entries = Vec::new();
@@ -138,7 +152,7 @@ fn expand(input: &Input) -> syn::Result<TokenStream2> {
         let Some((_, file)) = files.iter().find(|(m, _)| **m == e.module) else {
             return Err(syn::Error::new(e.module.span(), "not one of the copied modules"));
         };
-        let found = file.items.iter().find_map(|i| match i {
+        let found = file.iter().find_map(|i| match i {
             Item::Fn(f) if f.sig.ident == e.function => Some(f),
             _ => None,
         });
@@ -193,20 +207,99 @@ fn expand(input: &Input) -> syn::Result<TokenStream2> {
         #[cfg(target_arch = "x86_64")]
         #[doc(hidden)]
         #[allow(dead_code, unused_imports, clippy::all)]
+        // Without it the modules below would be looked for under `src/v3/`.
+        #[path = "."]
         mod #copy {
+            // Shadows the crate root's pass-through for the files declared
+            // below, which are the copied modules read a second time.
+            macro_rules! x86_v3_items {
+                ($($items:tt)*) => {
+                    ::petunia_macros::x86_v3_stamp! { [#copy; #(#names),*] $($items)* }
+                };
+            }
             #(#modules)*
         }
         #(#entries)*
     })
 }
 
-/// The parsed source of module `m` of the crate at `root`.
-fn read_module(root: &FsPath, m: &Ident) -> syn::Result<syn::File> {
+/// The file of module `m` of the crate at `root`, and the items its
+/// `x86_v3_items!` wraps.
+fn read_module(root: &FsPath, m: &Ident) -> syn::Result<(PathBuf, Vec<Item>)> {
     let flat = root.join("src").join(format!("{m}.rs"));
     let path = if flat.exists() { flat } else { root.join("src").join(m.to_string()).join("mod.rs") };
     let text = std::fs::read_to_string(&path)
         .map_err(|e| syn::Error::new(m.span(), format!("reading {}: {e}", path.display())))?;
-    syn::parse_file(&text).map_err(|e| syn::Error::new(m.span(), format!("parsing {}: {e}", path.display())))
+    let file = syn::parse_file(&text)
+        .map_err(|e| syn::Error::new(m.span(), format!("parsing {}: {e}", path.display())))?;
+    let wrapped = match file.items.as_slice() {
+        [Item::Macro(mac)] if mac.mac.path.is_ident("x86_v3_items") => Some(&mac.mac),
+        _ => None,
+    };
+    let Some(mac) = wrapped else {
+        return Err(syn::Error::new(
+            m.span(),
+            format!(
+                "{} must wrap all its items in `x86_v3_items! {{ ... }}`, or its copy carries no features",
+                path.display()
+            ),
+        ));
+    };
+    let items = mac
+        .parse_body_with(Items::parse)
+        .map_err(|e| syn::Error::new(m.span(), format!("parsing {}: {e}", path.display())))?;
+    Ok((path, items.0))
+}
+
+/// The items of a module, with no inner attributes.
+struct Items(Vec<Item>);
+
+impl Parse for Items {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        let mut items = Vec::new();
+        while !input.is_empty() {
+            items.push(input.parse()?);
+        }
+        Ok(Items(items))
+    }
+}
+
+/// What the copy's `x86_v3_items!` hands [`x86_v3_stamp!`]: the copy's name,
+/// the copied modules, and one module's items.
+struct StampInput {
+    copy: Ident,
+    names: HashSet<String>,
+    items: Vec<Item>,
+}
+
+impl Parse for StampInput {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        let head;
+        bracketed!(head in input);
+        let copy = head.parse()?;
+        head.parse::<Token![;]>()?;
+        let names = Punctuated::<Ident, Token![,]>::parse_terminated(&head)?.iter().map(Ident::to_string).collect();
+        let Items(items) = input.parse()?;
+        Ok(StampInput { copy, names, items })
+    }
+}
+
+/// The items of one copied module, as the copy compiles them: every function
+/// carries the features of x86-64-v3, the paths to other copied modules lead
+/// into the copy, and the items only tests compile are left out.
+///
+/// Reached only through the `x86_v3_items!` that [`x86_v3_copy!`] defines
+/// inside the copy. The items keep the spans of the file they came from.
+#[doc(hidden)]
+#[proc_macro]
+pub fn x86_v3_stamp(input: TokenStream) -> TokenStream {
+    let StampInput { copy, names, mut items } = syn::parse_macro_input!(input as StampInput);
+    strip_tests(&mut items);
+    let mut copier = Copier { names: &names, copy: &copy, depth: 0, in_trait: false };
+    for item in &mut items {
+        copier.visit_item_mut(item);
+    }
+    quote!(#(#items)*).into()
 }
 
 /// Whether `attrs` hold `#[cfg(test)]`.
@@ -458,6 +551,48 @@ mod tests {
         assert!(!stamped("provided"), "{out}");
         assert!(stamped("cloned") && !out.contains("multiversion"), "{out}");
         assert!(out.contains("enable = \"avx,avx2,bmi1,bmi2,f16c,fma,lzcnt,movbe,popcnt,sse3,sse4.1,sse4.2,ssse3\""));
+    }
+
+    /// A crate root with `src/<name>.rs` for each `(name, source)`, in a
+    /// directory of its own under the system's temporary directory.
+    fn crate_with(tag: &str, files: &[(&str, &str)]) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("petunia-macros-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        for (name, source) in files {
+            std::fs::write(root.join("src").join(format!("{name}.rs")), source).unwrap();
+        }
+        root
+    }
+
+    #[test]
+    fn a_wrapped_module_yields_its_items() {
+        let root = crate_with("wrapped", &[("a", "//! Docs.\nx86_v3_items! {\nuse crate::b::X;\npub fn f() {}\n}\n")]);
+        let (path, items) = read_module(&root, &Ident::new("a", Span::call_site())).unwrap();
+        assert_eq!(path, root.join("src").join("a.rs"));
+        assert_eq!(items.len(), 2);
+        assert!(matches!(&items[1], Item::Fn(f) if f.sig.ident == "f"));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Its copy would carry no features, and nothing else would say so.
+    #[test]
+    fn a_module_that_does_not_wrap_its_items_is_refused() {
+        let root = crate_with("bare", &[("a", "pub fn f() {}\n"), ("b", "x86_v3_items! { fn g() {} }\nfn h() {}\n")]);
+        for name in ["a", "b"] {
+            let Err(err) = read_module(&root, &Ident::new(name, Span::call_site())) else {
+                panic!("{name}: an unwrapped module was accepted");
+            };
+            assert!(err.to_string().contains("must wrap all its items"), "{name}: {err}");
+        }
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn the_stamp_input_names_the_copy_and_the_copied_modules() {
+        let input: StampInput = syn::parse_str("[v3; a, b] fn f() {} #[cfg(test)] mod t {}").unwrap();
+        assert_eq!(input.copy, "v3");
+        assert_eq!(input.names, ["a", "b"].iter().map(|s| (*s).to_string()).collect());
+        assert_eq!(input.items.len(), 2);
     }
 
     #[test]

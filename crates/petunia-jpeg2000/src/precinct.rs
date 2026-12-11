@@ -20,6 +20,7 @@
 //! and B.7, expressed as pure geometry helpers the decoder calls during
 //! per-tile state setup.
 
+x86_v3_items! {
 use crate::geometry::{self, ComponentTileBox, Orientation, ResolutionBox};
 
 /// Precinct exponents for one resolution.
@@ -292,4 +293,5 @@ pub fn subband_box(
     o: Orientation,
 ) -> ResolutionBox {
     geometry::subband_box(ctb, nl, r, o)
+}
 }

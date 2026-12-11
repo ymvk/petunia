@@ -34,6 +34,7 @@
 // each of them, and its loop over lanes is one the compiler turns into vector
 // instructions.
 
+x86_v3_items! {
 use std::num::Wrapping;
 
 /// Shorthand for the wrapping arithmetic every lifting step uses.
@@ -712,4 +713,5 @@ mod tests {
         inv_permute_2pt(&mut v, 0, 1);
         assert_eq!(v, [5, 8]);
     }
+}
 }

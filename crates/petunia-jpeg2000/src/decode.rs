@@ -41,6 +41,7 @@
 //! Unsupported features surface as [`DecodeError::Unsupported`] with a
 //! message identifying which feature tripped the guard.
 
+x86_v3_items! {
 use crate::bit_reader::BitReader;
 use crate::codestream::{self, CocOverride, CodSegment, CodestreamHeader, PocEntry, QcdSegment, QuantStyle};
 use crate::color;
@@ -3043,4 +3044,5 @@ mod tests {
         let bytes = [0u8; 32];
         assert!(decode_any(&bytes).is_err());
     }
+}
 }

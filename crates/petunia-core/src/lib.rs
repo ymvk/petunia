@@ -37,6 +37,12 @@
 //! wraps bytes already in hand, and [`FileSource`] uses positioned reads.
 //! Another source implements the same trait without touching a reader.
 
+// The modules `x86_v3_copy!` compiles a second time wrap their items in
+// this. Here it passes them through; inside the copy it stamps them.
+macro_rules! x86_v3_items {
+    ($($items:tt)*) => { $($items)* };
+}
+
 pub mod array;
 pub mod axes;
 pub mod backend;
