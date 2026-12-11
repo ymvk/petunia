@@ -165,6 +165,8 @@ pub struct Cfb {
     paths: HashMap<String, usize>,
     /// Sector chain of the root entry's stream, the mini-sector container.
     mini_chain: Chain,
+    /// How many sectors the file holds, which no chain can outnumber.
+    sectors: usize,
 }
 
 impl Cfb {
@@ -218,6 +220,7 @@ impl Cfb {
             entries: Vec::new(),
             paths: HashMap::new(),
             mini_chain: Chain::default(),
+            sectors: total_sectors,
         };
 
         // ---- DIFAT: the list of sectors that hold the FAT ----------------
@@ -306,11 +309,15 @@ impl Cfb {
         Ok(self.source.range(off, self.sector_size)?.into_owned())
     }
 
-    /// Follow a FAT chain from `start`, refusing to exceed `limit` links.
+    /// Follow a FAT chain from `start`, refusing to exceed `limit` links, or
+    /// the file's sector count where that is fewer.
     ///
     /// The limit is what makes a corrupt file terminate. A chain can visit at
-    /// most every sector once, so anything longer is a cycle.
+    /// most every sector once, so anything longer is a cycle. The FAT's own
+    /// length is no bound. A DIFAT can list one FAT sector many times, which
+    /// makes the FAT look far longer than the file it describes.
     fn chain(&self, start: u32, limit: usize) -> Result<Vec<u32>> {
+        let limit = limit.min(self.sectors);
         let mut out = Vec::new();
         let mut fat = FatCursor::new(&self.fat, &*self.source);
         let mut n = start;
