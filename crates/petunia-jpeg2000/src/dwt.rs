@@ -761,14 +761,44 @@ pub fn inverse_level_53_into(
     if !bands.fit(w, h, px, py) || out.len() != w * h {
         return false;
     }
+    level_53(w, h, px, py, out, |y, lo, hi| bands.row_halves(y, py, lo, hi));
+    true
+}
+
+/// One level of the inverse 5-3 transform into `out`, the `w x h` level
+/// row-major, with the subbands handed over a row at a time.
+///
+/// `halves(y, lo, hi)` fills the low-pass and high-pass halves of row `y`,
+/// which [`Subbands`] would take from row `y / 2` of `LL` and `HL` when `y`
+/// has the parity `py` of the level's origin, and of `LH` and `HH` otherwise.
+/// `lo` holds [`low_count`]`(w, px)` samples and `hi` the rest. Each row is
+/// asked for once, in order, so the caller needs no plane per subband. Every
+/// sample of `out` is written. `false`, with `out` untouched, when `out` is
+/// not `w * h` long.
+pub fn inverse_level_53_rows(
+    w: usize,
+    h: usize,
+    px: usize,
+    py: usize,
+    out: &mut [i32],
+    halves: &mut crate::RowHalves<'_>,
+) -> bool {
+    if out.len() != w * h {
+        return false;
+    }
+    level_53(w, h, px, py, out, halves);
+    true
+}
+
+fn level_53(w: usize, h: usize, px: usize, py: usize, out: &mut [i32], mut halves: impl FnMut(usize, &mut [i32], &mut [i32])) {
     if out.is_empty() {
-        return true;
+        return;
     }
     let lw = low_count(w, px);
     let (mut lo, mut hi) = (vec![0i32; lw], vec![0i32; w - lw]);
     for t in 0..h + 2 {
         if t < h {
-            bands.row_halves(t, py, &mut lo, &mut hi);
+            halves(t, &mut lo, &mut hi);
             row_53(&mut lo, &mut hi, px, &mut out[t * w..(t + 1) * w]);
         }
         if h >= 2 {
@@ -779,7 +809,6 @@ pub fn inverse_level_53_into(
             out[..w].iter_mut().for_each(|v| *v /= 2);
         }
     }
-    true
 }
 
 /// Borrow row `k` mutably together with its mirrored neighbours `up` and
@@ -1134,12 +1163,25 @@ mod tests {
                     inverse_2d_53(&mut want, w, h, px as u32, py as u32);
                     let got = inverse_level_53(&b, w, h, px, py).unwrap();
                     assert_eq!(got, want, "{w}x{h} parity ({px}, {py})");
-                    // The crate-root entry, which runs the x86-64-v3 copy on a
-                    // CPU that has it, into a buffer of stale values.
                     let mut into = vec![i32::MIN; w * h];
-                    assert!(crate::inverse_level_53_into([&ll, &hl, &lh_, &hh], w, h, px, py, &mut into));
+                    assert!(inverse_level_53_into([&ll, &hl, &lh_, &hh], w, h, px, py, &mut into));
                     assert_eq!(into, want, "{w}x{h} parity ({px}, {py}), into");
-                    assert!(!crate::inverse_level_53_into([&ll, &hl, &lh_, &hh], w, h, px, py, &mut into[1..]));
+                    assert!(!inverse_level_53_into([&ll, &hl, &lh_, &hh], w, h, px, py, &mut into[1..]));
+                    // The crate-root entry, which runs the x86-64-v3 copy on a
+                    // CPU that has it, from rows handed over one at a time, into
+                    // a buffer of stale values.
+                    let mut rows = vec![i32::MIN; w * h];
+                    let mut asked = Vec::new();
+                    {
+                        let mut halves = |y: usize, lo: &mut [i32], hi: &mut [i32]| {
+                            asked.push(y);
+                            b.row_halves(y, py, lo, hi);
+                        };
+                        assert!(!crate::inverse_level_53_rows(w, h, px, py, &mut rows[1..], &mut halves));
+                        assert!(crate::inverse_level_53_rows(w, h, px, py, &mut rows, &mut halves));
+                    }
+                    assert_eq!(rows, want, "{w}x{h} parity ({px}, {py}), rows");
+                    assert_eq!(asked, (0..h).collect::<Vec<_>>(), "each row once, in order");
                 }
             }
         }

@@ -108,6 +108,10 @@ pub use error::{DecodeError, Result};
 pub use codestream::{peek_size, CodestreamHeader, SizComponent, SizSegment};
 pub use image::{with_threads, Image, ImageComponent, TileU16, TileU8};
 
+/// The row source [`dwt::inverse_level_53_rows`] takes. Given row `y` of a
+/// level, it fills that row's low-pass and high-pass halves.
+pub type RowHalves<'a> = dyn FnMut(usize, &mut [i32], &mut [i32]) + 'a;
+
 petunia_macros::x86_v3_copy! {
     mod v3 = [
         bit_reader, color, decode, dwt, ebcot, geometry, ht, ht_tables, mq, packet, precinct, quant, tag_tree,
@@ -126,7 +130,7 @@ petunia_macros::x86_v3_copy! {
     /// Decode a raw codestream or a JP2 file into per-component samples at
     /// their native grid.
     pub fn decode_any = decode::decode_any;
-    /// One level of the inverse 5-3 transform from its subbands
-    /// `[ll, hl, lh, hh]` into `out`, as [`dwt::inverse_level_53_into`].
-    pub fn inverse_level_53_into = dwt::inverse_level_53_into;
+    /// One level of the inverse 5-3 transform into `out`, with its subbands
+    /// handed over a row at a time, as [`dwt::inverse_level_53_rows`].
+    pub fn inverse_level_53_rows = dwt::inverse_level_53_rows;
 }

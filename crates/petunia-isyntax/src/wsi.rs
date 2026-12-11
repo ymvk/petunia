@@ -803,17 +803,42 @@ fn scatter_ll(
     Ok(())
 }
 
+/// Fill `row` with row `y` of band `which` across window `win`, from the decoded
+/// `blocks` of one scale, each `(by, bx, width, height, planes)` and sorted by
+/// `by`. A sample no block stores is zero.
+fn band_row(blocks: &[(i64, i64, i64, i64, Planes)], which: usize, y: i64, win: Window, row: &mut [i32]) {
+    row.fill(0);
+    for (by, bx, bw, bh, planes) in blocks {
+        if *by > y {
+            break;
+        }
+        if y >= by + bh {
+            continue;
+        }
+        let Some(p) = planes.plane(which) else { continue };
+        let x_from = (win.x0 - bx).max(0) as usize;
+        let x_to = (win.x1 - bx).min(*bw) as usize;
+        let at = (y - by) as usize * *bw as usize;
+        let dst_x0 = (bx + x_from as i64 - win.x0) as usize;
+        let to = &mut row[dst_x0..dst_x0 + x_to - x_from];
+        for (d, &v) in to.iter_mut().zip(&p[at + x_from..at + x_to]) {
+            *d = i32::from(v);
+        }
+    }
+}
+
 /// Reconstruct one colour component over `want` at `level`.
 ///
 /// The component is the first `want.width() * want.height()` samples of the
-/// returned buffer, row-major. The buffer comes from [`scratch::take`], and the
-/// caller gives it back.
+/// returned buffer, row-major. With `reuse`, the buffers come from
+/// [`scratch::take`], and the caller gives the returned one back. Without it
+/// they are new.
 ///
 /// Walks up to the top of the pyramid collecting the window each scale needs,
-/// then back down. At each scale the high-pass blocks fill the window's `HL`,
-/// `LH` and `HH` planes, the scale above gives its `LL` plane, and one level of
-/// the inverse transform rebuilds the window, which the next scale's window is
-/// cut from.
+/// then back down. At each scale one level of the inverse transform rebuilds
+/// the window, taking each row's `LL` half from the scale above and its
+/// high-pass halves straight from the decoded blocks, and the next scale's
+/// window is cut from it.
 #[allow(clippy::too_many_arguments)]
 fn component_at(
     src: &dyn Blocks,
@@ -826,6 +851,7 @@ fn component_at(
     white: i32,
     cache: &mut Decoded<'_>,
     spare: usize,
+    reuse: bool,
 ) -> Result<Vec<i32>> {
     let top = index.top_scale();
     let mut windows = Vec::with_capacity((top - level + 2) as usize);
@@ -838,19 +864,20 @@ fn component_at(
     let ll_win = windows[windows.len() - 1];
 
     // Each buffer is taken once, at the size of the largest scale it serves.
-    let (mut band_len, mut ll_len) = (0, ll_win.width() * ll_win.height());
+    let (mut grid_len, mut ll_len) = (0, ll_win.width() * ll_win.height());
     let mut cur = ll_win;
     for s in (level..=top).rev() {
         let out_win = windows[(s - level) as usize];
-        band_len = band_len.max(cur.width() * cur.height());
+        grid_len = grid_len.max(4 * cur.width() * cur.height());
         ll_len = ll_len.max(out_win.width() * out_win.height());
         cur = out_win;
     }
-    let mut ll = scratch::take(ll_len);
-    let mut bands = [scratch::take(band_len), scratch::take(band_len), scratch::take(band_len)];
-    let mut grid = scratch::take(4 * band_len);
+    let take = |n: usize| if reuse { scratch::take(n) } else { vec![0; n] };
+    let mut ll = take(ll_len);
+    let mut grid = take(grid_len);
 
     let mut hits: Vec<(i64, i64, Codeblock)> = Vec::new();
+    let mut blocks: Vec<(i64, i64, i64, i64, Planes)> = Vec::new();
     let top_len = ll_win.width() * ll_win.height();
     scatter_ll(src, index, component, top, ll_win, white, cache, spare, &mut ll[..top_len])?;
     let mut cur = ll_win;
@@ -859,12 +886,6 @@ fn component_at(
         let out_win = windows[(s - level) as usize];
         let (lw, lh) = (cur.width(), cur.height());
         let (gw, gh) = (2 * lw, 2 * lh);
-        let n = lw * lh;
-        // `bands` holds `[HL, LH, HH]`, each `lw x lh`. A high-pass block the
-        // index does not store is zero.
-        for band in &mut bands {
-            band[..n].fill(0);
-        }
 
         hits.clear();
         for (by, bx, b) in index.band_rows(component, s, false, cur.y0) {
@@ -879,36 +900,29 @@ fn component_at(
             hits.push((by, bx, b));
         }
         prefetch_blocks(src, index, &hits, cache, spare)?;
+        blocks.clear();
         for &(by, bx, b) in &hits {
             let t = &index.templates[b.template];
-            let (bw, bh) = (t.width as i64, t.height as i64);
-            let planes = cache.fetch(src, index, &b)?;
-            let x_from = (cur.x0 - bx).max(0) as usize;
-            let x_to = (cur.x1 - bx).min(bw) as usize;
-            let y_from = (cur.y0 - by).max(0) as usize;
-            let y_to = (cur.y1 - by).min(bh) as usize;
-            let bw_u = bw as usize;
-            let dst_x0 = (bx + x_from as i64 - cur.x0) as usize;
-            let span = x_to - x_from;
-            for (band, which) in bands.iter_mut().zip([order.hl, order.lh, order.hh]) {
-                let Some(p) = planes.plane(which) else { continue };
-                for y in y_from..y_to {
-                    let dst_y = (by + y as i64 - cur.y0) as usize;
-                    let from = &p[y * bw_u + x_from..y * bw_u + x_from + span];
-                    let to = &mut band[dst_y * lw + dst_x0..dst_y * lw + dst_x0 + span];
-                    for (d, &v) in to.iter_mut().zip(from) {
-                        *d = i32::from(v);
-                    }
-                }
-            }
+            blocks.push((by, bx, t.width as i64, t.height as i64, cache.fetch(src, index, &b)?));
         }
 
         // The low-pass half of each axis sits on odd samples of the level, so
-        // both origins have parity 1.
-        let [hl, lh_band, hh] = &bands;
-        let level_bands = [&ll[..n], &hl[..n], &lh_band[..n], &hh[..n]];
-        if !petunia_jpeg2000::inverse_level_53_into(level_bands, gw, gh, 1, 1, &mut grid[..gw * gh]) {
-            return Err(Error::InvalidFormat("iSyntax: wavelet bands do not fit their level".into()));
+        // both origins have parity 1. An odd row is `LL` and `HL`, an even one
+        // `LH` and `HH`, each at band row `y / 2`.
+        let ll_rows = &ll[..lw * lh];
+        let mut halves = |y: usize, lo: &mut [i32], hi: &mut [i32]| {
+            let i = y / 2;
+            let band_y = cur.y0 + i as i64;
+            if y & 1 == 1 {
+                lo.copy_from_slice(&ll_rows[i * lw..(i + 1) * lw]);
+                band_row(&blocks, order.hl, band_y, cur, hi);
+            } else {
+                band_row(&blocks, order.lh, band_y, cur, lo);
+                band_row(&blocks, order.hh, band_y, cur, hi);
+            }
+        };
+        if !petunia_jpeg2000::inverse_level_53_rows(gw, gh, 1, 1, &mut grid[..gw * gh], &mut halves) {
+            return Err(Error::InvalidFormat("iSyntax: wavelet level does not fit its buffer".into()));
         }
 
         // Grid sample `g` is level-`s` coordinate `2 * cur.x0 + 1 + g`.
@@ -940,9 +954,8 @@ fn component_at(
         }
         cur = out_win;
     }
-    let [hl, lh_band, hh] = bands;
-    for v in [hl, lh_band, hh, grid] {
-        scratch::give(v);
+    if reuse {
+        scratch::give(grid);
     }
     Ok(ll)
 }
@@ -1124,10 +1137,16 @@ pub(crate) fn read_region_into(
     let budget = petunia_core::concurrency::inner_parallelism().max(1);
     let comp_threads = budget.min(3);
     let spare = budget.div_ceil(3);
+    // A read whose components run on this thread reuses the buffers the thread
+    // keeps between reads. One that spreads them over threads allocates afresh
+    // and keeps nothing: its planes end up here, so a worker would keep buffers
+    // it seldom gets back, and holding them was measured slower as well as
+    // larger.
+    let reuse = comp_threads == 1;
     let one = |component: u32| {
         let fill = if component == 0 { white } else { 0 };
         let mut cache = Decoded::new(kept);
-        component_at(src, index, geom, order, component, level, want, fill, &mut cache, spare)
+        component_at(src, index, geom, order, component, level, want, fill, &mut cache, spare, reuse)
     };
     let planes: Vec<Vec<i32>> = if comp_threads > 1 {
         petunia_kernels::pool::map_units(3, comp_threads, |c| one(c as u32))
@@ -1138,8 +1157,10 @@ pub(crate) fn read_region_into(
     };
 
     let done = write_rgb([&planes[0][..n], &planes[1][..n], &planes[2][..n]], white, budget, channels, layout, out);
-    for p in planes {
-        scratch::give(p);
+    if reuse {
+        for p in planes {
+            scratch::give(p);
+        }
     }
     done
 }

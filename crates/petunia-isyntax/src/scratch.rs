@@ -8,11 +8,12 @@
 
 //! Sample buffers a thread keeps between reads.
 //!
-//! A read rebuilds each component through a few `i32` planes per scale, the
-//! largest about the size of the region. Allocating them per read would zero
+//! A read rebuilds each component through two `i32` planes, each about the
+//! size of the region at its largest scale. Allocating them per read would zero
 //! every one of them as it grows, so a thread keeps the buffers a read gives
 //! back, up to [`KEEP_BYTES`], and the next read takes them as they were left.
 //! The buffers belong to the thread, not to a handle, and last as long as it.
+//! Only a read that rebuilds its components on the calling thread uses them.
 //!
 //! A buffer only grows. [`take`] hands out one at least `n` long, and the caller
 //! works on its first `n` elements, which hold whatever the last user left
@@ -25,7 +26,7 @@ use std::cell::RefCell;
 /// The most a thread keeps, in bytes.
 const KEEP_BYTES: usize = 8 << 20;
 
-/// The most buffers a thread keeps. A read holds seven at once at most.
+/// The most buffers a thread keeps. A read holds four at once at most.
 const KEEP_COUNT: usize = 12;
 
 thread_local! {
