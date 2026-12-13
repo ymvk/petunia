@@ -224,6 +224,69 @@ fn every_mode_decodes_to_its_recorded_digest() {
 }
 
 #[test]
+fn a_decode_into_an_allocated_buffer_matches_the_decode() {
+    for (name, data, _) in CASES {
+        for color in COLORS {
+            let Ok(want) = decode(data, &opts(color)) else { continue };
+            let size = want.pixels.len();
+            // Too short, too long, and holding junk: the frame comes out the same.
+            for len in [0, size / 2, size, size + 13] {
+                let mut asked = None;
+                let got = Decoder::new(data)
+                    .decode_with(&opts(color), |n| {
+                        asked = Some(n);
+                        vec![0xA5; len]
+                    })
+                    .unwrap();
+                assert_eq!(asked, Some(size), "{name} {color:?}");
+                assert_eq!(got, want, "{name} {color:?} {len}");
+            }
+        }
+    }
+}
+
+/// Decode `data` into a buffer first filled with `fill`.
+fn decode_over(data: &[u8], opts: &Options, shift: u32, fill: u8) -> Result<Image, Error> {
+    Decoder::new(data).with_scale(shift).decode_with(opts, |n| vec![fill; n])
+}
+
+#[test]
+fn every_byte_of_a_decode_is_written() {
+    // Two buffers that start out different must come out the same, strict or
+    // lenient, at every scale, for whole, cut and corrupted streams: a byte a
+    // decode left alone would keep its fill.
+    // Under Miri, which interprets every decode, a sparser set of inputs and
+    // the two ends of the scales.
+    let spacing = |n: usize| if cfg!(miri) { n * 61 } else { n };
+    let shifts: &[u32] = if cfg!(miri) { &[0, 3] } else { &[0, 1, 2, 3] };
+    for (name, data, _) in CASES {
+        let mut inputs: Vec<Vec<u8>> = vec![data.to_vec()];
+        inputs.extend((0..data.len()).step_by(spacing(13)).map(|cut| data[..cut].to_vec()));
+        inputs.extend((0..data.len()).step_by(spacing(17)).map(|at| {
+            let mut bad = data.to_vec();
+            bad[at] ^= 0x5A;
+            bad
+        }));
+        for input in &inputs {
+            for color in COLORS {
+                for strict in [true, false] {
+                    let opts = Options { color, max_dim: 64, strict };
+                    for &shift in shifts {
+                        let a = decode_over(input, &opts, shift, 0x00);
+                        let b = decode_over(input, &opts, shift, 0xFF);
+                        match (a, b) {
+                            (Ok(a), Ok(b)) => assert!(a == b, "{name} {color:?} strict {strict} 1/{}", 1 << shift),
+                            (Err(_), Err(_)) => {}
+                            (a, b) => panic!("{name}: {:?} against {:?}", a.err(), b.err()),
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn multi_scan_decodes_like_its_single_scan_source() {
     for color in COLORS {
         assert_eq!(decode(MULTISCAN, &opts(color)).unwrap(), decode(YCC422, &opts(color)).unwrap(), "{color:?}");
@@ -317,15 +380,22 @@ fn abbreviated_streams_decode_through_shared_tables() {
 #[test]
 fn every_truncation_and_a_corrupt_byte_fail_cleanly() {
     let lenient = Options { strict: false, ..opts(Color::Rgb) };
+    // Every byte of what a decode returns is read, so that an interpreter that
+    // tracks unwritten memory would see one the decode left.
+    let read = |r: Result<Image, Error>| {
+        if let Ok(img) = r {
+            std::hint::black_box(fnv1a(&img.pixels));
+        }
+    };
     for (_, data, _) in CASES {
         for cut in (0..data.len()).step_by(if cfg!(miri) { 97 } else { 1 }) {
-            let _ = decode(&data[..cut], &lenient);
-            let _ = decode(&data[..cut], &opts(Color::Rgb));
+            read(decode(&data[..cut], &lenient));
+            read(decode(&data[..cut], &opts(Color::Rgb)));
         }
         let mut bad = data.to_vec();
         for at in (0..bad.len()).step_by(if cfg!(miri) { 89 } else { 7 }) {
             bad[at] ^= 0x5A;
-            let _ = decode(&bad, &lenient);
+            read(decode(&bad, &lenient));
             bad[at] ^= 0x5A;
         }
     }
@@ -541,7 +611,7 @@ fn a_reduction_past_one_eighth_is_refused() {
     assert!(matches!(Decoder::new(GRAY).with_scale(4).decode(&opts(Color::Luma)), Err(Error::Unsupported(_))));
 }
 
-/// Two fuzz-found streams with a component sampled three times as often as
+/// Two streams with a component sampled three times as often as
 /// the others, a ratio JPEG allows and no slide uses. One is baseline with a
 /// restart interval of 1 (17x33, components 1x1, 1x1, 3x2), the other
 /// progressive (127x129, components 1x1, 1x1, 3x3).

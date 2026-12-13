@@ -19,9 +19,13 @@
 
 use std::cell::RefCell;
 
+use std::mem::MaybeUninit;
+
 use crate::bits::{Bits, Window};
 use crate::huffman::{HuffTable, LOOKAHEAD, extend};
 use crate::markers::{Frame, Scan, State, UNZIGZAG};
+use crate::unstuffed::{self, ReadHead, Interval, Tables};
+use crate::simd::Quantiser;
 use crate::{Error, idct, reduce, simd, upsample};
 
 /// Maximum capacity of one recycled MCU-strip buffer kept per thread.
@@ -97,17 +101,33 @@ pub(crate) struct Sink<'o> {
     pub shift: u32,
 }
 
-/// The output rows of a [`Sink`].
+/// The output rows of a [`Sink`]. Their bytes need not be written yet, as
+/// the decode writes every byte of every row in the window, and only bytes of
+/// a value, before it returns `Ok`.
 pub(crate) enum Rows<'o> {
     /// One buffer, the first row at `out[0]` and rows `stride` bytes apart.
-    Strided { out: &'o mut [u8], stride: usize },
+    Strided { out: &'o mut [MaybeUninit<u8>], stride: usize },
     /// One slice per row.
-    Each(Vec<&'o mut [u8]>),
+    Each(Vec<&'o mut [MaybeUninit<u8>]>),
+}
+
+/// `bytes` as bytes to be written, for a sink over a caller's buffer.
+///
+/// # Safety
+///
+/// Every write through the view must store a value, never
+/// `MaybeUninit::uninit()`, so that `bytes` stays initialised; the decoders
+/// write nothing else.
+#[allow(unsafe_code)]
+pub(crate) unsafe fn as_uninit(bytes: &mut [u8]) -> &mut [MaybeUninit<u8>] {
+    // SAFETY: `MaybeUninit<u8>` has the layout of `u8`, and the caller keeps
+    // the bytes initialised.
+    unsafe { std::slice::from_raw_parts_mut(bytes.as_mut_ptr().cast(), bytes.len()) }
 }
 
 impl Sink<'_> {
     /// The first `len` bytes of the output row for frame row `y`.
-    pub(crate) fn row(&mut self, y: usize, len: usize) -> &mut [u8] {
+    pub(crate) fn row(&mut self, y: usize, len: usize) -> &mut [MaybeUninit<u8>] {
         let i = y - self.y0;
         match &mut self.rows {
             Rows::Strided { out, stride } => &mut out[i * *stride..][..len],
@@ -120,7 +140,7 @@ impl Sink<'_> {
     pub(crate) fn gray_from(&mut self, from: usize, nch: usize) {
         let w = (self.x1 - self.x0) * nch;
         for y in from.max(self.y0)..self.y1 {
-            self.row(y, w).fill(128);
+            self.row(y, w).fill(MaybeUninit::new(128));
         }
     }
 }
@@ -165,8 +185,12 @@ struct PlaneComp {
     hs: usize,
     vs: usize,
     /// The plane's width in samples, which is what it holds of each row,
-    /// and plane rows per MCU row.
+    /// the bytes from one plane row to the next, and plane rows per MCU row.
+    /// The stride is the width rounded up to an odd number of 64-byte lines,
+    /// so that a block's eight rows fall in different cache sets, where rows
+    /// of a power-of-two width would all share one.
     width: usize,
+    stride: usize,
     rows: usize,
     /// The component's column the plane starts at, and how many columns
     /// the component has. A window's plane holds only the blocks its columns
@@ -198,6 +222,8 @@ pub(crate) struct Planes {
     /// Output rows that wait for the next MCU row, being 2 with vertical
     /// triangle upsampling and 0 otherwise.
     defer: usize,
+    /// Planes kept per component, 1 or 2, so `my & (slots - 1)` is MCU row
+    /// `my`'s slot without a division.
     slots: usize,
     convert: Convert,
     /// The window's output columns, and whether they are the whole frame.
@@ -206,6 +232,10 @@ pub(crate) struct Planes {
     full: bool,
     /// The next output row to make.
     next: usize,
+    /// Whether a lenient decode finds each block's place from where its
+    /// block position's row starts ([`Planes::block_targets`]), as a
+    /// whole-frame, unscaled decode whose every component has a plane does.
+    direct: bool,
 }
 
 impl Drop for Planes {
@@ -246,7 +276,7 @@ impl Planes {
         let slots = if defer > 0 { 2 } else { 1 };
         let out_width = g.mcux * bs * g.hmax;
         let full = x0 == 0 && x1 == reduced(frame.width, shift);
-        let comps = g
+        let comps: Vec<PlaneComp> = g
             .factors
             .iter()
             .enumerate()
@@ -261,7 +291,8 @@ impl Planes {
                 };
                 let blocks = (cols.0 / bw, cols.1.div_ceil(bw));
                 let (base, width) = if full { (0, span) } else { (blocks.0 * bw, (blocks.1 - blocks.0) * bw) };
-                let plane = width * bh * v;
+                let stride = 64 * (width.div_ceil(64).max(1) | 1);
+                let plane = stride * bh * v;
                 // Buffers only for what the output reads: [`comp_row`] fills
                 // `tmp` when it filters vertically and `scratch` when the row
                 // it returns is wider than the plane's.
@@ -273,6 +304,7 @@ impl Planes {
                     hs,
                     vs,
                     width,
+                    stride,
                     rows: bh * v,
                     base,
                     span,
@@ -287,6 +319,7 @@ impl Planes {
                 }
             })
             .collect();
+        let direct = full && sizes.iter().all(|&s| s == (8, 8)) && comps.iter().all(|c| c.needed);
         Planes {
             comps,
             height: reduced(frame.height, shift),
@@ -299,6 +332,7 @@ impl Planes {
             x1,
             full,
             next: 0,
+            direct,
         }
     }
 
@@ -337,17 +371,42 @@ impl Planes {
         (y1.div_ceil(self.mcu_h) + usize::from(self.defer > 0)).min(self.mcuy)
     }
 
+    /// For each block position of the MCU `places`, where block column 0 of MCU
+    /// row `my` goes and the plane's stride, having checked that every block
+    /// column of the row, `mcux` MCUs across, fits its plane.
+    fn block_targets(&mut self, my: usize, places: &[BlockPlace], mcux: usize, out: &mut Vec<(*mut u8, usize)>) {
+        out.clear();
+        let slot = my & (self.slots - 1);
+        for &BlockPlace { comp, h, by, .. } in places {
+            let p = &mut self.comps[usize::from(comp)];
+            let first = usize::from(by) * p.bh * p.stride;
+            let last = first + (mcux * usize::from(h) - 1) * p.bw + 7 * p.stride + 8;
+            let plane = &mut p.planes[slot];
+            assert!(p.base == 0 && last <= plane.len(), "a block past its plane");
+            // From the buffer's own pointer, which takes no reference to the
+            // samples, so the starts of a plane's block rows stay valid side by
+            // side.
+            out.push((plane.as_mut_ptr().wrapping_add(first), p.stride));
+        }
+    }
+
     /// Transform block `(bx, by)` of component `c` in MCU row `my` into its
     /// place in the plane using the non-zero coefficient index bitmask `used`.
+    /// The block's DC coefficient comes dequantised and its AC coefficients as
+    /// coded, which `q` dequantises.
     #[inline(always)]
-    pub(crate) fn transform_masked(&mut self, c: usize, my: usize, bx: usize, by: usize, coef: &mut [i32; 64], used: usize) {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn transform_masked(&mut self, c: usize, my: usize, bx: usize, by: usize, coef: &mut [i32; 64], used: usize, q: &Quantiser) {
         let p = &mut self.comps[c];
-        let (bw, bh, width) = (p.bw, p.bh, p.width);
-        let out = &mut p.planes[my % self.slots][by * bh * width + bx * bw - p.base..];
+        let (bw, bh, width) = (p.bw, p.bh, p.stride);
+        let out = &mut p.planes[my & (self.slots - 1)][by * bh * width + bx * bw - p.base..];
         match ((bw, bh) == (8, 8), used != 0) {
-            (true, true) => simd::idct_masked(coef, used, out, width),
+            (true, true) => simd::idct_masked(coef, used, q, out, width),
             (true, false) => idct::dc_only(coef[0], out, width),
-            (false, _) => reduce::block(coef, used != 0, bw, bh, out, width),
+            (false, _) => {
+                simd::dequantise(coef, q);
+                reduce::block(coef, used != 0, bw, bh, out, width)
+            }
         }
     }
 
@@ -357,8 +416,8 @@ impl Planes {
     /// coded. `coef` is clobbered.
     pub(crate) fn transform(&mut self, c: usize, my: usize, bx: usize, by: usize, coef: &mut [i32; 64], has_ac: bool) {
         let p = &mut self.comps[c];
-        let (bw, bh, width) = (p.bw, p.bh, p.width);
-        let out = &mut p.planes[my % self.slots][by * bh * width + bx * bw - p.base..];
+        let (bw, bh, width) = (p.bw, p.bh, p.stride);
+        let out = &mut p.planes[my & (self.slots - 1)][by * bh * width + bx * bw - p.base..];
         match ((bw, bh) == (8, 8), has_ac) {
             // Chroma blocks are mostly zero, luma blocks mostly full.
             (true, true) if c > 0 && self.convert == Convert::YccToRgb => simd::idct_chroma(coef, out, width),
@@ -394,7 +453,7 @@ impl Planes {
             Convert::Gray | Convert::GrayToRgb => {
                 let r0 = comp_row(&mut self.comps[0], y, row);
                 if self.convert == Convert::Gray {
-                    out.copy_from_slice(r0);
+                    crate::color::copy(r0, out);
                 } else {
                     simd::gray_to_rgb(r0, out);
                 }
@@ -421,10 +480,10 @@ pub(crate) fn reduced(n: u32, shift: u32) -> usize {
 
 /// Plane row `g` of a component (counting from the top of the frame), from
 /// the slot its MCU row lives in.
-fn plane_row(planes: &[Vec<u8>; 2], rows: usize, width: usize, g: usize, slots: usize) -> &[u8] {
+fn plane_row(planes: &[Vec<u8>; 2], rows: usize, width: usize, stride: usize, g: usize, slots: usize) -> &[u8] {
     let slot = (g / rows) % slots;
     let local = g % rows;
-    &planes[slot][local * width..(local + 1) * width]
+    &planes[slot][local * stride..local * stride + width]
 }
 
 /// What making a component row needs from the output stage.
@@ -441,9 +500,9 @@ struct RowCtx {
 /// Ratios of 2 use the triangle filters; any other ratio repeats the nearest
 /// sample.
 fn comp_row(c: &mut PlaneComp, y: usize, r: RowCtx) -> &[u8] {
-    let PlaneComp { hs, vs, rows, width, base, span, cols, planes, scratch, tmp, .. } = c;
-    let (hs, vs, rows, width, base, span, (lo, hi)) = (*hs, *vs, *rows, *width, *base, *span, *cols);
-    let row = |g: usize| plane_row(planes, rows, width, g, r.slots);
+    let PlaneComp { hs, vs, rows, width, stride, base, span, cols, planes, scratch, tmp, .. } = c;
+    let (hs, vs, rows, width, stride, base, span, (lo, hi)) = (*hs, *vs, *rows, *width, *stride, *base, *span, *cols);
+    let row = |g: usize| plane_row(planes, rows, width, stride, g, r.slots);
     let (x0, x1) = (r.x0, r.x1);
     match (hs, vs) {
         (1, 1) => &row(y)[x0 - base..x1 - base],
@@ -483,21 +542,36 @@ fn comp_row(c: &mut PlaneComp, y: usize, r: RowCtx) -> &[u8] {
 
 /// Per component, what an interleaved sequential scan decodes it with.
 struct SeqComp<'a> {
-    qt: [i32; 64],
+    /// The quantisation table in natural order, then 0 for the spare slot of
+    /// [`unstuffed::block`].
+    qt: [i32; 65],
     dc: &'a HuffTable,
     ac: &'a HuffTable,
     fast_ac: &'a [i32; 1 << LOOKAHEAD],
+    tables: Tables<'a>,
     pred: i32,
 }
 
 /// One interleaved sequential scan holding every component.
+///
+/// A strict decode reads through [`Bits`], a lenient one through
+/// [`unstuffed`]; both make the same pixels from the same data.
 pub(crate) struct Sequential<'a> {
     data: &'a [u8],
+    /// Where the scan's coded data starts.
+    entropy: usize,
     bits: Bits<'a>,
     comps: Vec<SeqComp<'a>>,
+    /// Per component, its quantisation table as the transforms take it; kept
+    /// beside `comps`, whose fields the entropy loop reads.
+    quant: Vec<Quantiser>,
     /// Scan order, as indices into `comps`.
     order: Vec<usize>,
+    /// The blocks of an MCU in scan order, for [`Sequential::mcu_lenient`].
+    places: Vec<BlockPlace>,
     factors: Vec<(usize, usize)>,
+    /// Blocks per MCU.
+    blocks: usize,
     mcux: usize,
     mcuy: usize,
     restart: usize,
@@ -525,18 +599,39 @@ impl<'a> Sequential<'a> {
             let dc = st.dc[sc.td].as_deref().ok_or(Error::Corrupt("missing DC Huffman table"))?;
             let ac = st.ac[sc.ta].as_deref().ok_or(Error::Corrupt("missing AC Huffman table"))?;
             let fast_ac = ac.fast_ac.as_deref().ok_or(Error::Corrupt("AC table without its fast lookup"))?;
-            comps.push(SeqComp { qt: q.map(i32::from), dc, ac, fast_ac, pred: 0 });
+            let mut qt = [0i32; 65];
+            for (d, &s) in qt.iter_mut().zip(&q) {
+                *d = i32::from(s);
+            }
+            let ac_spans = ac.spans.as_deref().ok_or(Error::Corrupt("AC table without its spans"))?;
+            let tables = Tables { dc, ac, dc_codes: &dc.codes, ac_codes: &ac.codes, ac_spans, ac_long: &ac.long };
+            comps.push(SeqComp { qt, dc, ac, fast_ac, tables, pred: 0 });
         }
         let planes = Planes::new(frame, &g, convert, sink.x0, sink.x1, sink.shift);
         let mut bits = Bits::new(data, entropy);
         if !sequential_scan(scan) {
             bits.fault();
         }
+        let quant = comps.iter().map(|c| Quantiser::new(c.qt.first_chunk().expect("65 entries"))).collect();
         Ok(Sequential {
             data,
+            entropy,
             bits,
             comps,
+            quant,
             order: scan.comps.iter().map(|s| s.comp).collect(),
+            places: scan
+                .comps
+                .iter()
+                .flat_map(|s| {
+                    let (h, v) = g.factors[s.comp];
+                    // At most four components, and factors of at most 4.
+                    (0..v).flat_map(move |by| {
+                        (0..h).map(move |bx| BlockPlace { comp: s.comp as u8, h: h as u8, bx: bx as u8, by: by as u8 })
+                    })
+                })
+                .collect(),
+            blocks: g.factors.iter().map(|&(h, v)| h * v).sum(),
             factors: g.factors,
             mcux: g.mcux,
             mcuy: g.mcuy,
@@ -553,7 +648,62 @@ impl<'a> Sequential<'a> {
     /// stream offers no way past one, but only the rows and blocks the window
     /// reads are transformed.
     pub(crate) fn run(&mut self, sink: &mut Sink<'_>) -> Result<(), Error> {
-        crate::simd::entropy(self, sink, Self::run_rows)
+        if self.strict {
+            return crate::simd::entropy(self, sink, Self::run_rows);
+        }
+        crate::simd::entropy(self, sink, Self::run_rows_lenient)
+    }
+
+    /// [`Sequential::run_rows`] for a lenient decode, which never looks at
+    /// what a restart interval leaves unread.
+    #[inline(always)]
+    fn run_rows_lenient(&mut self, sink: &mut Sink<'_>) -> Result<(), Error> {
+        let mut coef = [0i32; 65];
+        let first = self.planes.first_mcu_row(sink.y0);
+        let (mut iv, mut cur) = Interval::new(self.data, self.entropy, self.blocks, take_buf(0));
+        // MCUs before the next restart marker.
+        let mut left = self.restart;
+        let mut outcome = Ok(());
+        let mut starts = Vec::with_capacity(self.places.len());
+        for my in 0..self.planes.mcu_rows_for(sink.y1) {
+            let mut result = Ok(());
+            if self.planes.direct && my >= first {
+                self.planes.block_targets(my, &self.places, self.mcux, &mut starts);
+            } else {
+                starts.clear();
+            }
+            for mx in 0..self.mcux {
+                if self.restart > 0 {
+                    if left == 0 {
+                        let Some(next) = iv.restart() else {
+                            result = Err(Error::Corrupt("missing restart marker"));
+                            break;
+                        };
+                        cur = next;
+                        for c in &mut self.comps {
+                            c.pred = 0;
+                        }
+                        left = self.restart;
+                    }
+                    left -= 1;
+                }
+                cur = iv.ready(cur);
+                result = self.mcu_lenient(&mut cur, iv.bytes(), my, mx, my >= first, &mut coef, &starts);
+                if result.is_err() {
+                    break;
+                }
+            }
+            if result.is_ok() && iv.ran_out(&cur) {
+                result = Err(Error::Truncated("entropy-coded data"));
+            }
+            if let Err(e) = result {
+                outcome = self.fail(e, sink);
+                break;
+            }
+            self.planes.finish_mcu_row(my, sink);
+        }
+        give_buf(iv.into_bytes());
+        outcome
     }
 
     #[inline(always)]
@@ -595,12 +745,14 @@ impl<'a> Sequential<'a> {
     /// offset into the data of each interval's first entropy-coded byte, in
     /// frame order. Only the intervals the window overlaps are read, so the
     /// restart interval must divide a row of MCUs.
-    ///
-    /// Not through [`crate::simd::entropy`], as [`Sequential::run`] is: the
-    /// copy built for the bit-manipulation instructions measured 4-7% slower
-    /// here on two generations of x86-64, on region reads of restart-interval
-    /// slides.
     pub(crate) fn run_segments(&mut self, starts: &dyn crate::Segments, sink: &mut Sink<'_>) -> Result<(), Error> {
+        crate::simd::entropy(self, (starts, sink), Self::run_segments_inner)
+    }
+
+    /// [`Sequential::run_segments`] in the body [`crate::simd::entropy`]
+    /// compiles.
+    #[inline(always)]
+    fn run_segments_inner(&mut self, (starts, sink): (&dyn crate::Segments, &mut Sink<'_>)) -> Result<(), Error> {
         let ri = self.restart;
         if ri == 0 || !self.mcux.is_multiple_of(ri) {
             return Err(Error::Unsupported("segments whose restart interval does not divide a row of MCUs"));
@@ -612,6 +764,8 @@ impl<'a> Sequential<'a> {
         let (lo, hi) = self.planes.mcu_cols(&self.factors);
         let (k0, k1) = (lo / ri, hi.div_ceil(ri));
         let mut coef = [0i32; 64];
+        let mut lenient_coef = [0i32; 65];
+        let mut spare = Vec::new();
         let first = self.planes.first_mcu_row(sink.y0);
         self.planes.start_at(first);
         for my in first..self.planes.mcu_rows_for(sink.y1) {
@@ -622,6 +776,23 @@ impl<'a> Sequential<'a> {
                     .ok_or(Error::Corrupt("segment offset"))?;
                 if at > self.data.len() {
                     return self.fail(Error::Corrupt("segment offset past the data"), sink);
+                }
+                if !self.strict {
+                    let (mut iv, mut cur) = Interval::new(self.data, at, self.blocks, std::mem::take(&mut spare));
+                    for c in &mut self.comps {
+                        c.pred = 0;
+                    }
+                    for mx in k * ri..(k + 1) * ri {
+                        cur = iv.ready(cur);
+                        if let Err(e) = self.mcu_lenient(&mut cur, iv.bytes(), my, mx, true, &mut lenient_coef, &[]) {
+                            return self.fail(e, sink);
+                        }
+                    }
+                    if iv.ran_out(&cur) {
+                        return self.fail(Error::Truncated("a restart interval"), sink);
+                    }
+                    spare = iv.into_bytes();
+                    continue;
                 }
                 self.bits = Bits::new(self.data, at);
                 for c in &mut self.comps {
@@ -673,11 +844,12 @@ impl<'a> Sequential<'a> {
             for by in 0..v {
                 for bx in 0..h {
                     let used = self.bits.with_window(|bits, w| {
-                        coefficients(bits, w, c.dc, c.ac, c.fast_ac, &c.qt, &mut c.pred, coef)
+                        let qt = c.qt.first_chunk().expect("65 entries");
+                        coefficients(bits, w, c.dc, c.ac, c.fast_ac, qt, &mut c.pred, coef)
                     })?;
                     let bx = mx * h + bx;
                     if transform && self.planes.wants(ci, bx) {
-                        self.planes.transform_masked(ci, my, bx, by, coef, used);
+                        self.planes.transform_masked(ci, my, bx, by, coef, used, &self.quant[ci]);
                     }
                     // A block with no AC coefficient wrote only its DC one, which
                     // the transform reads and leaves, so resetting it resets the
@@ -692,6 +864,65 @@ impl<'a> Sequential<'a> {
         }
         Ok(())
     }
+
+    /// [`Sequential::mcu`] for a lenient decode, reading with `cur` from
+    /// `bytes`. `coef` is all zero on entry, the spare slot aside, and left so.
+    /// `starts` is empty, or holds [`Planes::block_targets`] for row `my`,
+    /// where the blocks go.
+    #[inline(always)]
+    #[allow(unsafe_code, clippy::too_many_arguments)]
+    fn mcu_lenient(
+        &mut self,
+        cur: &mut ReadHead,
+        bytes: &[u8],
+        my: usize,
+        mx: usize,
+        transform: bool,
+        coef: &mut [i32; 65],
+        starts: &[(*mut u8, usize)],
+    ) -> Result<(), Error> {
+        // One loop over the MCU's blocks rather than one per component and
+        // row of blocks, whose short exits a predictor misses.
+        for (j, &BlockPlace { comp, h, bx, by }) in self.places.iter().enumerate() {
+            let (comp, by) = (usize::from(comp), usize::from(by));
+            let c = &mut self.comps[comp];
+            let used = unstuffed::block(cur, bytes, &c.tables, &c.qt, &mut c.pred, coef)?;
+            let bx = mx * usize::from(h) + usize::from(bx);
+            let block = coef.first_chunk_mut::<64>().expect("65 entries");
+            if let Some(&(row, stride)) = starts.get(j) {
+                // SAFETY: `block_targets` took `row` from the plane buffer's
+                // own pointer, which takes no reference to its samples, and
+                // checked that every block column's eight rows lie in that
+                // buffer. No slice of the plane is made until the MCU row
+                // ends, so this one is the only reference to those bytes while
+                // the block is written.
+                let out = unsafe { std::slice::from_raw_parts_mut(row.add(bx * 8), 7 * stride + 8) };
+                if used != 0 {
+                    simd::idct_masked(block, used, &self.quant[comp], out, stride);
+                } else {
+                    idct::dc_only(block[0], out, stride);
+                }
+            } else if transform && self.planes.wants(comp, bx) {
+                self.planes.transform_masked(comp, my, bx, by, block, used, &self.quant[comp]);
+            }
+            // The whole block, with no branch on whether only its DC
+            // coefficient was set.
+            *block = [0; 64];
+        }
+        Ok(())
+    }
+}
+
+/// A block of an MCU. It names the block's component, the component's
+/// horizontal sampling factor, and the block's column and row within the
+/// component's part of the MCU, a byte each, so the MCU loop keeps one word of
+/// it across a block's decode.
+#[derive(Clone, Copy)]
+struct BlockPlace {
+    comp: u8,
+    h: u8,
+    bx: u8,
+    by: u8,
 }
 
 /// Whether a scan of a sequential frame has the spectral selection and
@@ -700,8 +931,9 @@ pub(crate) fn sequential_scan(scan: &Scan) -> bool {
     scan.ss == 0 && scan.se == 63 && scan.ah == 0 && scan.al == 0
 }
 
-/// Decode one block's coefficients, dequantised in natural order, into `c`
-/// (all zero on entry). Returns whether any AC coefficient was coded.
+/// Decode one block's coefficients into `c` (all zero on entry) in natural
+/// order, the DC coefficient dequantised by `qt[0]` and the AC coefficients as
+/// coded. Returns whether any AC coefficient was coded.
 #[inline(always)]
 pub(crate) fn decode_block(
     bits: &mut Bits<'_>,
@@ -747,7 +979,7 @@ fn coefficients(
         if f != 0 {
             k += ((f >> 8) & 15) as usize;
             let z = UNZIGZAG[k.min(63)] & 63;
-            c[z] = (f >> 16).wrapping_mul(qt[z]);
+            c[z] = f >> 16;
             w.consume_low(f as u32);
             k += 1;
             used |= z;
@@ -761,7 +993,7 @@ fn coefficients(
             if f != 0 {
                 k += ((f >> 8) & 15) as usize;
                 let z = UNZIGZAG[k.min(63)] & 63;
-                c[z] = (f >> 16).wrapping_mul(qt[z]);
+                c[z] = f >> 16;
                 w.consume_low(f as u32);
                 k += 1;
                 used |= z;
@@ -774,7 +1006,7 @@ fn coefficients(
         if s != 0 {
             k += r;
             let z = UNZIGZAG[k & 63] & 63;
-            c[z] = extend(w.get(s), s).wrapping_mul(qt[z]);
+            c[z] = extend(w.get(s), s);
             k += 1;
             used |= z;
         } else if r == 15 {

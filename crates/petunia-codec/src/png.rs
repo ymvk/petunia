@@ -173,7 +173,7 @@ pub fn decode(bytes: &[u8]) -> Result<Option<Decoded>> {
     if filtered > idat_total.saturating_mul(1032).saturating_add(4096) {
         return Err(bad("the data is not the rows the header declares"));
     }
-    let mut pixels = vec![0u8; line * rows];
+    let mut pixels = petunia_kernels::mem::zeroed(line * rows);
     let decode_stream = |stream: &[u8], pixels: &mut [u8]| -> Result<()> {
         let possible = stream.len().saturating_mul(1032).saturating_add(4096);
         if filtered <= SCRATCH_CAP && filtered <= possible {

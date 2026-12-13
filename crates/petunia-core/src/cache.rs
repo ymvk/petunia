@@ -478,7 +478,7 @@ impl TileCache {
                 v.resize(len, 0);
                 v
             }
-            None => vec![0; len],
+            None => petunia_kernels::mem::zeroed(len),
         }
     }
 

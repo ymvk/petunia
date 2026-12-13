@@ -33,7 +33,24 @@ pub fn zeroed(len: usize) -> Vec<u8> {
     let buf = vec![0u8; len];
     #[cfg(all(target_os = "linux", not(miri)))]
     if len >= LARGE {
-        imp::ask_for_large_pages(&buf);
+        imp::ask_for_large_pages(buf.as_ptr() as usize, len);
+    }
+    buf
+}
+
+/// An empty buffer with room for `len` bytes, the room on large pages as in
+/// [`zeroed`], for a writer that fills it before giving it a length, so
+/// nothing is written to it first.
+///
+/// ```
+/// let buf = petunia_kernels::mem::reserved(5 << 20);
+/// assert!(buf.is_empty() && buf.capacity() >= 5 << 20);
+/// ```
+pub fn reserved(len: usize) -> Vec<u8> {
+    let buf = Vec::with_capacity(len);
+    #[cfg(all(target_os = "linux", not(miri)))]
+    if len >= LARGE {
+        imp::ask_for_large_pages(buf.as_ptr() as usize, len);
     }
     buf
 }
@@ -50,15 +67,16 @@ mod imp {
     /// The large page of x86-64 and of 64-bit Arm at its usual granule.
     const PAGE: usize = 2 << 20;
 
-    pub(super) fn ask_for_large_pages(buf: &[u8]) {
-        let start = buf.as_ptr() as usize;
+    /// Ask for large pages under the `len` bytes from `start`, an allocation
+    /// this thread holds.
+    pub(super) fn ask_for_large_pages(start: usize, len: usize) {
         let first = start.next_multiple_of(PAGE);
-        let end = (start + buf.len()) & !(PAGE - 1);
+        let end = (start + len) & !(PAGE - 1);
         if end > first {
-            // SAFETY: `first..end` lies inside `buf`, which this thread holds
-            // for the call. The advice changes how the kernel backs pages of
-            // the range it has not handed out yet, and neither their contents
-            // (zeros either way) nor the mapping. A refusal is ignored.
+            // SAFETY: `first..end` lies inside the allocation, which this
+            // thread holds for the call. The advice changes how the kernel
+            // backs pages of the range it has not handed out yet, and neither
+            // their contents nor the mapping. A refusal is ignored.
             unsafe { madvise(first as *mut std::ffi::c_void, end - first, HUGEPAGE) };
         }
     }
@@ -67,6 +85,16 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reserved_room_is_empty_and_fills() {
+        for len in [0, 1, 4095, LARGE - 1, LARGE, LARGE + 12345] {
+            let mut buf = reserved(len);
+            assert!(buf.is_empty() && buf.capacity() >= len, "{len}");
+            buf.resize(len, 3);
+            assert!(buf.iter().all(|&b| b == 3), "{len}");
+        }
+    }
 
     #[test]
     fn a_buffer_of_any_length_is_zeros_and_writable() {

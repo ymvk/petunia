@@ -237,7 +237,16 @@ impl<'a> Jpeg<'a> {
 /// the decoder does not handle, a frame past `max_dim`, a stream that cannot
 /// make `channels`, or malformed headers.
 fn decode(bytes: &[u8], channels: Channels, max_dim: usize) -> Result<Array> {
-    array(petunia_jpeg::decode(bytes, &channels.options(max_dim)).map_err(decode_error)?)
+    array(Decoder::new(bytes).decode_with(&channels.options(max_dim), petunia_kernels::mem::reserved).map_err(decode_error)?)
+}
+
+/// A frame's buffer of `len` zeros, on large pages where the system grants
+/// them, since a large frame mapped a small page at a time spends a good part
+/// of its decode in the kernel. A whole decode takes
+/// [`petunia_kernels::mem::reserved`] instead, as it writes every byte before
+/// the buffer has a length.
+fn frame(len: usize) -> Vec<u8> {
+    petunia_kernels::mem::zeroed(len)
 }
 
 /// [`decode`] into `buf`, reusing its allocation, as from
@@ -307,7 +316,7 @@ fn decode_with_tables(tables: &[u8], body: &[u8], channels: Channels, max_dim: u
         return decode(body, channels, max_dim);
     }
     let tables = Tables::parse(tables).map_err(decode_error)?;
-    let img = Decoder::new(body).with_tables(&tables).decode(&channels.options(max_dim)).map_err(decode_error)?;
+    let img = Decoder::new(body).with_tables(&tables).decode_with(&channels.options(max_dim), petunia_kernels::mem::reserved).map_err(decode_error)?;
     array(img)
 }
 
@@ -329,7 +338,7 @@ fn decode_reduced(tables: &[u8], body: &[u8], channels: Channels, max_dim: usize
     if let Some(t) = &parsed {
         decoder = decoder.with_tables(t);
     }
-    array(decoder.decode(&channels.options(max_dim)).map_err(decode_error)?)
+    array(decoder.decode_with(&channels.options(max_dim), petunia_kernels::mem::reserved).map_err(decode_error)?)
 }
 
 /// Decode rectangle `src` of a JPEG tile straight into `dst`, one row of `dst`
@@ -438,7 +447,7 @@ fn whole_in_bands(tables: &[u8], body: &[u8], channels: Channels, max_dim: usize
     if info.precision != 8 || w == 0 || h == 0 || w.max(h) > max_dim {
         return None;
     }
-    let mut pixels = vec![0u8; w * h * n];
+    let mut pixels = frame(w * h * n);
     let mut rows: Vec<&mut [u8]> = pixels.chunks_exact_mut(w * n).collect();
     let src = LevelRect::new(0, 0, w as u32, h as u32);
     rows_in_bands(tables, body, channels, max_dim, &info, src, &mut rows, budget)?;

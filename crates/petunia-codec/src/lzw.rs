@@ -59,7 +59,7 @@ pub fn decode_tiff_sized(input: &[u8], len: usize) -> Result<Vec<u8>> {
     // past that, which a damaged file may state, is not set aside; the result
     // comes back short for the caller's size check, as a short stream does.
     let possible = input.len().saturating_mul(MAX_STRING).saturating_add(MAX_STRING);
-    let mut out = vec![0u8; len.min(possible)];
+    let mut out = petunia_kernels::mem::zeroed(len.min(possible));
     let n = decode_tiff_into(input, &mut out)?;
     out.truncate(n);
     Ok(out)

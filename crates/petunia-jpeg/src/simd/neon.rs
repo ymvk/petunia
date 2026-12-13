@@ -19,6 +19,7 @@
 #![allow(unsafe_code)]
 
 use std::arch::aarch64::*;
+use std::mem::MaybeUninit;
 
 /// The lane arithmetic of an IDCT pass, on [`V8`] for a whole block and on
 /// [`V4`] for half of one.
@@ -231,27 +232,33 @@ unsafe fn store(z: [V8; 8], out: &mut [u8], stride: usize) {
     }
 }
 
-/// [`idct`] taking cheaper passes using the caller's bitmask `used` of coded
-/// coefficient indices (`(used & 32) == 0` means rows 4..7 are all zero, and
-/// `(used & 4) == 0` means columns 4..7 are all zero). Always `true`.
-pub(crate) fn idct_masked(c: &[i32; 64], used: usize, out: &mut [u8], stride: usize) -> bool {
+/// [`idct`] of a block whose AC coefficients come as coded, each row
+/// dequantised by `q` as it is loaded (the NEON form of
+/// [`crate::simd::idct_masked`]), taking cheaper
+/// passes using the caller's bitmask `used` of coded coefficient indices
+/// (`(used & 32) == 0` means rows 4..7 are all zero, and `(used & 4) == 0`
+/// means columns 4..7 are all zero). Always `true`.
+pub(crate) fn idct_masked(c: &[i32; 64], used: usize, q: &super::Quantiser, out: &mut [u8], stride: usize) -> bool {
     assert!(out.len() >= 7 * stride + 8);
     let bottom = (used & 32) != 0;
     let right = (used & 4) != 0;
-    // SAFETY: the loads read inside the 64-entry array `c`, and `out` holds
-    // `7 * stride + 8` bytes as `store` requires.
+    // SAFETY: the loads read inside the 64-entry arrays `c` and `q.ac`, and
+    // `out` holds `7 * stride + 8` bytes as `store` requires.
     unsafe {
-        let p = c.as_ptr();
+        let (p, m) = (c.as_ptr(), q.ac.as_ptr());
+        // Four coefficients from `o` on, dequantised: a 32-bit product that
+        // wraps, as a scalar `wrapping_mul` does.
+        let ld = |o: usize| vmulq_s32(vld1q_s32(p.add(o)), vld1q_s32(m.add(o)));
         if !right {
             let left: [V4; 8] = if bottom {
-                let x: [V4; 8] = std::array::from_fn(|k| V4(vld1q_s32(p.add(8 * k))));
+                let x: [V4; 8] = std::array::from_fn(|k| V4(ld(8 * k)));
                 pass(x, 512)
             } else {
                 let x = [
-                    V4(vld1q_s32(p)),
-                    V4(vld1q_s32(p.add(8))),
-                    V4(vld1q_s32(p.add(16))),
-                    V4(vld1q_s32(p.add(24))),
+                    V4(ld(0)),
+                    V4(ld(8)),
+                    V4(ld(16)),
+                    V4(ld(24)),
                 ];
                 pass4(x, 512)
             };
@@ -271,14 +278,14 @@ pub(crate) fn idct_masked(c: &[i32; 64], used: usize, out: &mut [u8], stride: us
         }
         let shift = |v: V8| V8(vshrq_n_s32::<10>(v.0), vshrq_n_s32::<10>(v.1));
         let y: [V8; 8] = if bottom {
-            let x: [V8; 8] = std::array::from_fn(|k| V8(vld1q_s32(p.add(8 * k)), vld1q_s32(p.add(8 * k + 4))));
+            let x: [V8; 8] = std::array::from_fn(|k| V8(ld(8 * k), ld(8 * k + 4)));
             pass(x, 512).map(shift)
         } else {
             let x = [
-                V8(vld1q_s32(p), vld1q_s32(p.add(4))),
-                V8(vld1q_s32(p.add(8)), vld1q_s32(p.add(12))),
-                V8(vld1q_s32(p.add(16)), vld1q_s32(p.add(20))),
-                V8(vld1q_s32(p.add(24)), vld1q_s32(p.add(28))),
+                V8(ld(0), ld(4)),
+                V8(ld(8), ld(12)),
+                V8(ld(16), ld(20)),
+                V8(ld(24), ld(28)),
             ];
             pass4(x, 512).map(shift)
         };
@@ -309,7 +316,7 @@ pub(crate) fn idct_sparse(c: &[i32; 64], out: &mut [u8], stride: usize) -> bool 
         let right = any(vorrq_s32(x[0].1, x[1].1), vorrq_s32(x[2].1, x[3].1), vorrq_s32(x[4].1, x[5].1), vorrq_s32(x[6].1, x[7].1));
         (usize::from(bottom) << 5) | (usize::from(right) << 2)
     };
-    idct_masked(c, used, out, stride)
+    idct_masked(c, used, &super::UNIT, out, stride)
 }
 
 /// Transpose an 8x8 byte matrix of rows using 128-bit NEON transposes.
@@ -358,7 +365,7 @@ fn t8x8_u8(a: [uint8x8_t; 8]) -> [uint8x8_t; 8] {
 /// for blue `c * 1581` 1024 mod 2048, so `c` 1024 mod 2048. No `c` in
 /// `[-128, 127]` is either, so the two agree on every input, and the sums stay
 /// far inside 16 bits. Green keeps the 32-bit sum of both products.
-pub(crate) fn ycc_to_rgb(y: &[u8], cb: &[u8], cr: &[u8], out: &mut [u8]) -> usize {
+pub(crate) fn ycc_to_rgb(y: &[u8], cb: &[u8], cr: &[u8], out: &mut [MaybeUninit<u8>]) -> usize {
     let n = y.len().min(cb.len()).min(cr.len()).min(out.len() / 3) / 16 * 16;
     // SAFETY: each step reads 16 bytes at `i < n` from inputs at least `n`
     // long and writes 48 bytes at `3 * i` into an output at least `3 * n`.
@@ -395,7 +402,7 @@ pub(crate) fn ycc_to_rgb(y: &[u8], cb: &[u8], cr: &[u8], out: &mut [u8]) -> usiz
                 vcombine_u8(rgb[1][0], rgb[1][1]),
                 vcombine_u8(rgb[2][0], rgb[2][1]),
             );
-            vst3q_u8(out.as_mut_ptr().add(3 * i), v);
+            vst3q_u8(out.as_mut_ptr().cast::<u8>().add(3 * i), v);
             i += 16;
         }
     }
@@ -403,14 +410,14 @@ pub(crate) fn ycc_to_rgb(y: &[u8], cb: &[u8], cr: &[u8], out: &mut [u8]) -> usiz
 }
 
 /// [`crate::color::interleave3`], 16 pixels at a time; returns the pixels done.
-pub(crate) fn interleave3(a: &[u8], b: &[u8], c: &[u8], out: &mut [u8]) -> usize {
+pub(crate) fn interleave3(a: &[u8], b: &[u8], c: &[u8], out: &mut [MaybeUninit<u8>]) -> usize {
     let n = a.len().min(b.len()).min(c.len()).min(out.len() / 3) / 16 * 16;
     // SAFETY: as in `ycc_to_rgb`.
     unsafe {
         let mut i = 0;
         while i < n {
             let v = uint8x16x3_t(vld1q_u8(a.as_ptr().add(i)), vld1q_u8(b.as_ptr().add(i)), vld1q_u8(c.as_ptr().add(i)));
-            vst3q_u8(out.as_mut_ptr().add(3 * i), v);
+            vst3q_u8(out.as_mut_ptr().cast::<u8>().add(3 * i), v);
             i += 16;
         }
     }
@@ -418,14 +425,14 @@ pub(crate) fn interleave3(a: &[u8], b: &[u8], c: &[u8], out: &mut [u8]) -> usize
 }
 
 /// [`crate::color::gray_to_rgb`], 16 pixels at a time; returns the pixels done.
-pub(crate) fn gray_to_rgb(y: &[u8], out: &mut [u8]) -> usize {
+pub(crate) fn gray_to_rgb(y: &[u8], out: &mut [MaybeUninit<u8>]) -> usize {
     let n = y.len().min(out.len() / 3) / 16 * 16;
     // SAFETY: as in `ycc_to_rgb`.
     unsafe {
         let mut i = 0;
         while i < n {
             let v = vld1q_u8(y.as_ptr().add(i));
-            vst3q_u8(out.as_mut_ptr().add(3 * i), uint8x16x3_t(v, v, v));
+            vst3q_u8(out.as_mut_ptr().cast::<u8>().add(3 * i), uint8x16x3_t(v, v, v));
             i += 16;
         }
     }
@@ -435,16 +442,24 @@ pub(crate) fn gray_to_rgb(y: &[u8], out: &mut [u8]) -> usize {
 /// Bit-exact 8-bit vertical triangle filter `((3 * cur + near + 2) >> 2)` =
 /// `vrhadd(cur, vhadd(cur, near))`, 16 bytes at a time; returns bytes done.
 pub(crate) fn upsample_v2(cur: &[u8], near: &[u8], out: &mut [u8]) -> usize {
-    let n = cur.len().min(near.len()).min(out.len()) & !15;
+    let n = cur.len().min(near.len()).min(out.len());
+    if n < 16 {
+        return 0;
+    }
     // SAFETY: NEON is baseline on aarch64; each load/store touches 16 bytes
-    // inside `cur`, `near`, and `out`.
+    // at `at + 16 <= n`, inside `cur`, `near`, and `out`.
     unsafe {
         let mut i = 0;
-        while i < n {
-            let c = vld1q_u8(cur.as_ptr().add(i));
-            let nr = vld1q_u8(near.as_ptr().add(i));
+        loop {
+            // The last pass overlaps the one before it rather than leave a tail.
+            let at = i.min(n - 16);
+            let c = vld1q_u8(cur.as_ptr().add(at));
+            let nr = vld1q_u8(near.as_ptr().add(at));
             let res = vrhaddq_u8(c, vhaddq_u8(c, nr));
-            vst1q_u8(out.as_mut_ptr().add(i), res);
+            vst1q_u8(out.as_mut_ptr().add(at), res);
+            if at == n - 16 {
+                break;
+            }
             i += 16;
         }
     }
@@ -458,21 +473,30 @@ pub(crate) fn upsample_h2_pairs(input: &[u8], i0: usize, i1: usize, out: &mut [u
     if i0 < 1 || i1 >= input.len() || i1 <= i0 {
         return 0;
     }
-    let count = (i1 - i0).min(out.len() / 2) & !15;
-    // SAFETY: for `0 <= k < count`, `i0 + k - 1 >= 0`, `i0 + k + 1 + 15 <= i1 < input.len()`,
-    // and `2 * k + 32 <= 2 * count <= out.len()`.
+    let count = (i1 - i0).min(out.len() / 2);
+    if count < 16 {
+        return 0;
+    }
+    // SAFETY: for each pass `k <= count - 16`, `i0 + k - 1 >= 0`,
+    // `i0 + k + 1 + 15 <= i0 + count <= i1 < input.len()`, and
+    // `2 * k + 32 <= 2 * count <= out.len()`.
     unsafe {
-        let mut k = 0;
+        let mut done = 0;
         let ip = input.as_ptr().add(i0);
         let op = out.as_mut_ptr();
-        while k < count {
+        loop {
+            // The last pass overlaps the one before it rather than leave a tail.
+            let k = done.min(count - 16);
             let prev = vld1q_u8(ip.add(k).sub(1));
             let cur = vld1q_u8(ip.add(k));
             let next = vld1q_u8(ip.add(k).add(1));
             let even = vrhaddq_u8(cur, vhaddq_u8(cur, prev));
             let odd = vrhaddq_u8(cur, vhaddq_u8(cur, next));
             vst2q_u8(op.add(2 * k), uint8x16x2_t(even, odd));
-            k += 16;
+            if k == count - 16 {
+                break;
+            }
+            done += 16;
         }
     }
     count

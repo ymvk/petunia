@@ -86,7 +86,7 @@ fn decode_vec_within(input: &[u8], size: usize, wrap: Wrap, limit: usize) -> Res
     let most = possible.min(limit.max(size));
     let mut size = size.min(possible);
     loop {
-        let mut out = vec![0u8; size];
+        let mut out = petunia_kernels::mem::zeroed(size);
         match decode(input, &mut out, wrap) {
             Ok(n) => {
                 out.truncate(n);

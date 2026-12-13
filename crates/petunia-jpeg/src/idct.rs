@@ -79,6 +79,39 @@ fn column(x: [i32; 8], bias: i32) -> [i32; 8] {
     [wa(x0, o3), wa(x1, o2), wa(x2, o1), wa(x3, o0), ws(x3, o0), ws(x2, o1), ws(x1, o2), ws(x0, o3)]
 }
 
+/// The 8-point pass as integer factors, for vector forms that multiply 16-bit
+/// pairs. Output `i` of [`column()`] is `S[i] + F[i] + bias` and output `7 - i`
+/// is `S[i] - F[i] + bias`. `S[i]`, the part the two share, is inputs 0 and 4
+/// times `SHARED_FACTORS[i][0]` plus inputs 2 and 6 times `SHARED_FACTORS[i][1]`,
+/// and `F[i]`, the part whose sign flips between them, the same of inputs 1 and
+/// 7, then 3 and 5, with `FLIPPED_FACTORS[i]`.
+/// They are [`column()`]'s products multiplied out, so the sums are its own.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code, reason = "only the AVX2 kernels use it"))]
+pub(crate) const SHARED_FACTORS: [[(i16, i16); 2]; 4] = [
+    [(4096, 4096), (5352, 2217)],
+    [(4096, -4096), (2217, -5350)],
+    [(4096, -4096), (-2217, 5350)],
+    [(4096, 4096), (-5352, -2217)],
+];
+
+/// See [`SHARED_FACTORS`].
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code, reason = "only the AVX2 kernels use it"))]
+pub(crate) const FLIPPED_FACTORS: [[(i16, i16); 2]; 4] = [
+    [(5683, 1131), (4816, 3219)],
+    [(4816, -3218), (-1129, -5681)],
+    [(3219, 4816), (-5681, 1132)],
+    [(1131, -5680), (-3218, 4816)],
+];
+
+/// The largest coefficient magnitude for which 16-bit lanes hold the column
+/// pass's output. An output sums inputs with factors whose magnitudes add to
+/// 30610 at most, so inputs within `NARROW` give at most `30610 * 1096 + 512`
+/// before the shift by 10, which fits 16 bits after it. The row pass's sums
+/// stay within 32 bits, and no stage of [`column()`] wraps, so a vector form in
+/// 16-bit pairs gives [`idct`]'s samples for such a block.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code, reason = "only the AVX2 kernels use it"))]
+pub(crate) const NARROW: i16 = 1096;
+
 /// The one sample value of a block whose AC coefficients are all zero.
 pub(crate) fn dc_sample(dc: i32) -> u8 {
     (dc.wrapping_add(4 + 1024) >> 3).clamp(0, 255) as u8
@@ -107,6 +140,44 @@ mod tests {
             dc_only(dc, &mut fast, 8);
             assert_eq!(full, fast, "dc {dc}");
         }
+    }
+
+    /// Each factor of [`column()`], from its response to one input.
+    fn factors() -> [[i32; 8]; 8] {
+        let mut w = [[0i32; 8]; 8];
+        for k in 0..8 {
+            let mut x = [0i32; 8];
+            x[k] = 1;
+            for (i, v) in column(x, 0).into_iter().enumerate() {
+                w[i][k] = v;
+            }
+        }
+        w
+    }
+
+    #[test]
+    fn the_paired_factors_are_the_pass_multiplied_out() {
+        let w = factors();
+        for i in 0..4 {
+            let [(s0, s4), (s2, s6)] = SHARED_FACTORS[i];
+            let [(f1, f7), (f3, f5)] = FLIPPED_FACTORS[i];
+            let shared = [s0, 0, s2, 0, s4, 0, s6, 0];
+            let flipped = [0, f1, 0, f3, 0, f5, 0, f7];
+            for k in 0..8 {
+                let (s, f) = (i32::from(shared[k]), i32::from(flipped[k]));
+                assert_eq!(w[i][k], s + f, "output {i} input {k}");
+                assert_eq!(w[7 - i][k], s - f, "output {} input {k}", 7 - i);
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_is_the_largest_bound_that_fits() {
+        let most = factors().iter().map(|r| r.iter().map(|v| v.abs()).sum::<i32>()).max().unwrap();
+        assert_eq!(most, 30610);
+        let fits = |b: i32| (most * b + 512) >> 10 <= i32::from(i16::MAX);
+        assert!(fits(i32::from(NARROW)) && !fits(i32::from(NARROW) + 1));
+        assert!(i64::from(most) * 32768 + i64::from(ROW_BIAS) < i64::from(i32::MAX));
     }
 
     #[test]

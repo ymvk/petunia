@@ -63,6 +63,7 @@ mod reduce;
 mod simd;
 #[cfg(test)]
 mod tests;
+mod unstuffed;
 mod upsample;
 
 pub use encode::{EncodeOptions, encode};
@@ -319,19 +320,37 @@ impl<'a> Decoder<'a> {
     /// # Errors
     ///
     /// As [`Decoder::decode`].
-    pub fn decode_reusing(&mut self, opts: &Options, mut buf: Vec<u8>) -> Result<Image, Error> {
+    pub fn decode_reusing(&mut self, opts: &Options, buf: Vec<u8>) -> Result<Image, Error> {
+        self.decode_with(opts, |_| buf)
+    }
+
+    /// [`Decoder::decode`] into the buffer `alloc` returns when given the
+    /// frame's length in bytes. A caller whose system maps large buffers
+    /// better on request (large pages) allocates the frame that way here.
+    /// What the buffer holds, and its length, do not matter. The decode
+    /// reserves the room the frame needs, writes every byte of it, and gives
+    /// the buffer the frame's length only then, so nothing is zeroed first.
+    ///
+    /// # Errors
+    ///
+    /// As [`Decoder::decode`]. `alloc` is called only once the headers have
+    /// been read and the frame's size is known.
+    #[allow(unsafe_code)]
+    pub fn decode_with(&mut self, opts: &Options, alloc: impl FnOnce(usize) -> Vec<u8>) -> Result<Image, Error> {
         let (width, height, convert) = self.prepare(opts)?;
         let n = convert.channels();
         let size = (width as usize).checked_mul(height as usize).and_then(|p| p.checked_mul(n));
         let size = size.ok_or(Error::Output("frame too large to allocate"))?;
-        if buf.capacity() < size {
-            buf = vec![0u8; size];
-        } else {
-            buf.resize(size, 0);
-        }
-        let rows = Rows::Strided { out: &mut buf, stride: width as usize * n };
+        let mut buf = alloc(size);
+        buf.clear();
+        buf.reserve_exact(size);
+        let rows = Rows::Strided { out: &mut buf.spare_capacity_mut()[..size], stride: width as usize * n };
         let mut sink = Sink { rows, x0: 0, x1: width as usize, y0: 0, y1: height as usize, shift: self.shift };
         self.run(opts, convert, None, &mut sink)?;
+        // SAFETY: the room holds `size` bytes, and a decode that returns `Ok`
+        // has written every one. It writes each row of the frame in full, and
+        // fills with mid-grey the rows it could not make.
+        unsafe { buf.set_len(size) };
         Ok(Image { pixels: buf, width, height, channels: n as u32 })
     }
 
@@ -464,6 +483,7 @@ impl<'a> Decoder<'a> {
 }
 
 /// The sink for window `win` of a `width x height` frame into `out`.
+#[allow(unsafe_code)]
 fn sink(out: &mut [u8], stride: usize, win: Window, width: u32, height: u32, convert: Convert, shift: u32) -> Result<Sink<'_>, Error> {
     check_window(win, width, height)?;
     let row = (win.x1 - win.x0) as usize * convert.channels();
@@ -471,6 +491,8 @@ fn sink(out: &mut [u8], stride: usize, win: Window, width: u32, height: u32, con
     if stride < row || out.len() < (rows - 1) * stride + row {
         return Err(Error::Output("the buffer is too small for the window at that stride"));
     }
+    // SAFETY: the decode writes values into the rows and nothing else.
+    let out = unsafe { decode::as_uninit(out) };
     Ok(Sink {
         rows: Rows::Strided { out, stride },
         x0: win.x0 as usize,
@@ -483,6 +505,7 @@ fn sink(out: &mut [u8], stride: usize, win: Window, width: u32, height: u32, con
 
 /// The sink for window `win` of a `width x height` frame into `rows`, one
 /// slice per window row.
+#[allow(unsafe_code)]
 fn rows_sink<'o>(
     rows: &'o mut [&mut [u8]],
     win: Window,
@@ -498,7 +521,8 @@ fn rows_sink<'o>(
         return Err(Error::Output("the rows are too few or too short for the window"));
     }
     Ok(Sink {
-        rows: Rows::Each(rows[..n].iter_mut().map(|r| &mut **r).collect()),
+        // SAFETY: the decode writes values into the rows and nothing else.
+        rows: Rows::Each(rows[..n].iter_mut().map(|r| unsafe { decode::as_uninit(r) }).collect()),
         x0: win.x0 as usize,
         x1: win.x1 as usize,
         y0: win.y0 as usize,

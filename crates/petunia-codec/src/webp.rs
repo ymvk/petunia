@@ -109,7 +109,7 @@ fn read(mut decoder: Decoder<'_>) -> Result<Array> {
         )));
     }
     let n_channels = (size / px) as u32;
-    let mut data = vec![0u8; size];
+    let mut data = petunia_kernels::mem::zeroed(size);
     decoder.read_image(&mut data).map_err(decode_error)?;
     Array::from_raw(data, [1, 1, h, w, n_channels], ChannelStorage::Interleaved, SampleType::U8)
 }

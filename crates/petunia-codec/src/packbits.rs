@@ -40,7 +40,7 @@ pub fn decode(input: &[u8], expected_len: usize) -> Result<Vec<u8>> {
             input.len()
         )));
     }
-    let mut out = vec![0u8; expected_len];
+    let mut out = petunia_kernels::mem::zeroed(expected_len);
     decode_into(input, &mut out)?;
     Ok(out)
 }

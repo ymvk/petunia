@@ -21,6 +21,7 @@
 #![allow(unsafe_code)]
 
 use std::arch::x86_64::*;
+use std::mem::MaybeUninit;
 
 /// Whether the CPU has AVX2. The standard library caches the answer.
 #[inline]
@@ -34,12 +35,23 @@ pub(crate) fn idct(c: &[i32; 64], out: &mut [u8], stride: usize) -> bool {
     if !available() {
         return false;
     }
-    // SAFETY: AVX2 is present, checked above.
-    let rows = unsafe { idct_rows(c) };
-    for (r, row) in rows.as_chunks::<8>().0.iter().enumerate() {
-        out[r * stride..r * stride + 8].copy_from_slice(row);
-    }
+    assert!(out.len() >= 7 * stride + 8, "a block past its plane");
+    // SAFETY: AVX2 is present, checked above, and `out` holds the eight rows.
+    unsafe { idct_into(c, out, stride) };
     true
+}
+
+/// [`idct_rows`] and [`store_block`] in one body compiled for AVX2, so the
+/// block stays in registers between them.
+///
+/// # Safety
+///
+/// `out` must be valid for writes of `7 * stride + 8` bytes.
+#[target_feature(enable = "avx2")]
+unsafe fn idct_into(c: &[i32; 64], out: &mut [u8], stride: usize) {
+    let z = idct_rows_narrow(c).unwrap_or_else(|| idct_rows(c));
+    // SAFETY: as the caller vouches.
+    unsafe { store_block(&z, out, stride) }
 }
 
 /// [`idct`] taking a cheaper pass where the bottom half of the block's rows
@@ -53,11 +65,9 @@ pub(crate) fn idct_sparse(c: &[i32; 64], out: &mut [u8], stride: usize) -> bool 
     if !available() {
         return false;
     }
-    // SAFETY: AVX2 is present, checked above.
-    let rows = unsafe { idct_rows_sparse(c) };
-    for (r, row) in rows.as_chunks::<8>().0.iter().enumerate() {
-        out[r * stride..r * stride + 8].copy_from_slice(row);
-    }
+    assert!(out.len() >= 7 * stride + 8, "a block past its plane");
+    // SAFETY: AVX2 is present, checked above, and `out` holds the eight rows.
+    unsafe { idct_sparse_into(c, out, stride) };
     true
 }
 
@@ -169,18 +179,23 @@ fn transpose(r: [__m256i; 8]) -> [__m256i; 8] {
     ]
 }
 
-/// Four rows of eight 32-bit samples, clamped to bytes, as 32 bytes in order.
+/// [`idct_rows_sparse`] and [`store_block`] in one body compiled for AVX2.
+///
+/// # Safety
+///
+/// `out` must be valid for writes of `7 * stride + 8` bytes.
 #[target_feature(enable = "avx2")]
-#[inline]
-fn pack_rows(w: &[__m256i]) -> __m256i {
-    // Each 128-bit half holds the first (then last) four samples of each row.
-    let b = _mm256_packus_epi16(_mm256_packs_epi32(w[0], w[1]), _mm256_packs_epi32(w[2], w[3]));
-    _mm256_permutevar8x32_epi32(b, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7))
+unsafe fn idct_sparse_into(c: &[i32; 64], out: &mut [u8], stride: usize) {
+    let z = idct_rows_narrow(c).unwrap_or_else(|| idct_rows_sparse(c));
+    // SAFETY: as the caller vouches.
+    unsafe { store_block(&z, out, stride) }
 }
 
-/// The 64 output samples of a block, row by row.
+/// The row pass's output of a block, before the clamp to bytes. Register `k`
+/// holds output column `k`, its lanes the rows.
 #[target_feature(enable = "avx2")]
-fn idct_rows(c: &[i32; 64]) -> [u8; 64] {
+#[inline]
+fn idct_rows(c: &[i32; 64]) -> [__m256i; 8] {
     let mut x = [_mm256_setzero_si256(); 8];
     for (v, row) in x.iter_mut().zip(c.as_chunks::<8>().0) {
         // SAFETY: reads the eight `i32` of `row`.
@@ -191,41 +206,294 @@ fn idct_rows(c: &[i32; 64]) -> [u8; 64] {
     for v in &mut y {
         *v = _mm256_srai_epi32::<10>(*v);
     }
-    // Rows: transpose so each lane is a row, then back for the stores.
+    // Rows: transpose so each lane is a row.
     let mut z = pass(transpose(y), 512 + 65536 + (128 << 17));
     for v in &mut z {
         *v = _mm256_srai_epi32::<17>(*v);
     }
-    let w = transpose(z);
-    let mut out = [0u8; 64];
-    // SAFETY: two 32-byte stores into the 64-byte array.
-    unsafe {
-        _mm256_storeu_si256(out.as_mut_ptr().cast(), pack_rows(&w[..4]));
-        _mm256_storeu_si256(out.as_mut_ptr().add(32).cast(), pack_rows(&w[4..]));
+    z
+}
+
+/// The 8-point pass on 16-bit inputs in eight lanes at once, through
+/// `_mm256_madd_epi16`. In each lane, `in04` holds inputs 0 and 4 as a word
+/// pair, `in26` inputs 2 and 6, `in17` 1 and 7, and `in35` 3 and 5. Returns the
+/// eight outputs with `bias` added, before their shift, the values [`pass`]
+/// gives for the same inputs (see [`crate::idct::SHARED_FACTORS`]).
+#[target_feature(enable = "avx2")]
+#[inline]
+fn pass_narrow(in04: __m256i, in26: __m256i, in17: __m256i, in35: __m256i, bias: i32) -> [__m256i; 8] {
+    use crate::idct::{FLIPPED_FACTORS, SHARED_FACTORS};
+    let b = _mm256_set1_epi32(bias);
+    let mut out = [_mm256_setzero_si256(); 8];
+    for i in 0..4 {
+        let [s04, s26] = SHARED_FACTORS[i];
+        let [f17, f35] = FLIPPED_FACTORS[i];
+        let s = add(add(_mm256_madd_epi16(in04, pair(s04.0, s04.1)), _mm256_madd_epi16(in26, pair(s26.0, s26.1))), b);
+        let f = add(_mm256_madd_epi16(in17, pair(f17.0, f17.1)), _mm256_madd_epi16(in35, pair(f35.0, f35.1)));
+        out[i] = add(s, f);
+        out[7 - i] = sub(s, f);
     }
     out
 }
 
-/// [`idct`] with caller-supplied non-zero coefficient mask `used`.
-pub(crate) fn idct_masked(c: &[i32; 64], used: usize, out: &mut [u8], stride: usize) -> bool {
+/// [`pass_narrow`] with inputs 4 to 7 zero. In each lane `in02` holds inputs 0
+/// and 2 as a word pair, and `in13` inputs 1 and 3. The terms it leaves out are
+/// products of zero, so the sums are [`pass_narrow`]'s.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn pass_narrow4(in02: __m256i, in13: __m256i, bias: i32) -> [__m256i; 8] {
+    use crate::idct::{FLIPPED_FACTORS, SHARED_FACTORS};
+    let b = _mm256_set1_epi32(bias);
+    let mut out = [_mm256_setzero_si256(); 8];
+    for i in 0..4 {
+        let [(s0, _), (s2, _)] = SHARED_FACTORS[i];
+        let [(f1, _), (f3, _)] = FLIPPED_FACTORS[i];
+        let s = add(_mm256_madd_epi16(in02, pair(s0, s2)), b);
+        let f = _mm256_madd_epi16(in13, pair(f1, f3));
+        out[i] = add(s, f);
+        out[7 - i] = sub(s, f);
+    }
+    out
+}
+
+/// Rows `a` and `b` of eight 32-bit values as eight word pairs, one per
+/// column. Lane `k` holds `a[k]` then `b[k]`, each saturated to 16 bits.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn interleave_rows(a: __m256i, b: __m256i) -> __m256i {
+    // The pack gives a's columns 0 to 3 then b's in the low half, 4 to 7 in
+    // the high one.
+    let m = _mm256_setr_epi8(0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15, 0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15);
+    _mm256_shuffle_epi8(_mm256_packs_epi32(a, b), m)
+}
+
+/// [`idct_rows`] in 16-bit lanes, or `None` when a coefficient lies outside
+/// `±NARROW` ([`crate::idct::NARROW`]), past which 16 bits would not hold the
+/// column pass's output. Within it the passes make [`idct_rows`]'s values.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn idct_rows_narrow(c: &[i32; 64]) -> Option<[__m256i; 8]> {
+    let mut x = [_mm256_setzero_si256(); 8];
+    for (v, row) in x.iter_mut().zip(c.as_chunks::<8>().0) {
+        // SAFETY: reads the eight `i32` of `row`.
+        *v = unsafe { _mm256_loadu_si256(row.as_ptr().cast()) };
+    }
+    let (rows04, rows26, rows17, rows35) = (interleave_rows(x[0], x[4]), interleave_rows(x[2], x[6]), interleave_rows(x[1], x[7]), interleave_rows(x[3], x[5]));
+    // The largest magnitude, unsigned so that a saturated -32768 counts; any
+    // word past the bound leaves something after the subtraction.
+    let m = _mm256_max_epu16(
+        _mm256_max_epu16(_mm256_abs_epi16(rows04), _mm256_abs_epi16(rows26)),
+        _mm256_max_epu16(_mm256_abs_epi16(rows17), _mm256_abs_epi16(rows35)),
+    );
+    let over = _mm256_subs_epu16(m, _mm256_set1_epi16(crate::idct::NARROW));
+    if _mm256_testz_si256(over, over) == 0 {
+        return None;
+    }
+    // Columns: lane `k` is column `k`, output `i` row `i`.
+    let mut y = pass_narrow(rows04, rows26, rows17, rows35, 512);
+    for v in &mut y {
+        *v = _mm256_srai_epi32::<10>(*v);
+    }
+    // Rows: each row's words reordered to pairs (0, 4), (2, 6), (1, 7) and
+    // (3, 5), rows `j` and `j + 4` in the two halves, then the four pairs
+    // gathered across rows so that lane `r` is row `r`.
+    let m = _mm256_setr_epi8(0, 1, 8, 9, 4, 5, 12, 13, 2, 3, 14, 15, 6, 7, 10, 11, 0, 1, 8, 9, 4, 5, 12, 13, 2, 3, 14, 15, 6, 7, 10, 11);
+    let mut r = [_mm256_setzero_si256(); 4];
+    for (j, v) in r.iter_mut().enumerate() {
+        let rows = _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_packs_epi32(y[j], y[j + 4]));
+        *v = _mm256_shuffle_epi8(rows, m);
+    }
+    let (t0, t1) = (_mm256_unpacklo_epi32(r[0], r[1]), _mm256_unpackhi_epi32(r[0], r[1]));
+    let (t2, t3) = (_mm256_unpacklo_epi32(r[2], r[3]), _mm256_unpackhi_epi32(r[2], r[3]));
+    let (cols04, cols26) = (_mm256_unpacklo_epi64(t0, t2), _mm256_unpackhi_epi64(t0, t2));
+    let (cols17, cols35) = (_mm256_unpacklo_epi64(t1, t3), _mm256_unpackhi_epi64(t1, t3));
+    let mut z = pass_narrow(cols04, cols26, cols17, cols35, 512 + 65536 + (128 << 17));
+    for v in &mut z {
+        *v = _mm256_srai_epi32::<17>(*v);
+    }
+    Some(z)
+}
+
+/// [`idct_rows_narrow`] for a block whose AC coefficients come as coded and
+/// are dequantised here by `q` in 16-bit lanes, or `None` when a product could
+/// pass [`crate::idct::NARROW`]. Its bottom rows (coefficient rows 4 to 7) are
+/// zero unless `bottom`, and its right columns (4 to 7) unless `right`;
+/// [`pass_narrow4`] takes a pass whose inputs 4 to 7 are zero. Zero right
+/// columns make the column pass's outputs there `(0 + 512) >> 10 = 0`, so the
+/// row pass sees zero inputs 4 to 7 too.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn idct_rows_quant(c: &[i32; 64], q: &super::Quantiser, bottom: bool, right: bool) -> Option<[__m256i; 8]> {
+    let mut x = [_mm256_setzero_si256(); 8];
+    for (v, row) in x.iter_mut().zip(c.as_chunks::<8>().0) {
+        // SAFETY: reads the eight `i32` of `row`.
+        *v = unsafe { _mm256_loadu_si256(row.as_ptr().cast()) };
+    }
+    // Columns, from the coded words: each against its position's bound, then
+    // its product, which the bound keeps within 16 bits.
+    let (w, b) = (&q.vector_table, &q.vector_bounds);
+    let mut y = if bottom {
+        let p = [interleave_rows(x[0], x[4]), interleave_rows(x[2], x[6]), interleave_rows(x[1], x[7]), interleave_rows(x[3], x[5])];
+        let over = _mm256_or_si256(
+            _mm256_or_si256(beyond(p[0], &b[0]), beyond(p[1], &b[1])),
+            _mm256_or_si256(beyond(p[2], &b[2]), beyond(p[3], &b[3])),
+        );
+        if _mm256_testz_si256(over, over) == 0 {
+            return None;
+        }
+        pass_narrow(
+            _mm256_mullo_epi16(p[0], as_vector(&w[0])),
+            _mm256_mullo_epi16(p[1], as_vector(&w[1])),
+            _mm256_mullo_epi16(p[2], as_vector(&w[2])),
+            _mm256_mullo_epi16(p[3], as_vector(&w[3])),
+            512,
+        )
+    } else {
+        let (rows02, rows13) = (interleave_rows(x[0], x[2]), interleave_rows(x[1], x[3]));
+        let over = _mm256_or_si256(beyond(rows02, &b[4]), beyond(rows13, &b[5]));
+        if _mm256_testz_si256(over, over) == 0 {
+            return None;
+        }
+        pass_narrow4(_mm256_mullo_epi16(rows02, as_vector(&w[4])), _mm256_mullo_epi16(rows13, as_vector(&w[5])), 512)
+    };
+    for v in &mut y {
+        *v = _mm256_srai_epi32::<10>(*v);
+    }
+    // Rows, gathered as in `idct_rows_narrow`; with the right columns zero
+    // only the pairs (0, 2) and (1, 3) are needed.
+    let bias = 512 + 65536 + (128 << 17);
+    let mut z = if right {
+        let m = _mm256_setr_epi8(0, 1, 8, 9, 4, 5, 12, 13, 2, 3, 14, 15, 6, 7, 10, 11, 0, 1, 8, 9, 4, 5, 12, 13, 2, 3, 14, 15, 6, 7, 10, 11);
+        let mut r = [_mm256_setzero_si256(); 4];
+        for (j, v) in r.iter_mut().enumerate() {
+            *v = _mm256_shuffle_epi8(_mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_packs_epi32(y[j], y[j + 4])), m);
+        }
+        let (t0, t1) = (_mm256_unpacklo_epi32(r[0], r[1]), _mm256_unpackhi_epi32(r[0], r[1]));
+        let (t2, t3) = (_mm256_unpacklo_epi32(r[2], r[3]), _mm256_unpackhi_epi32(r[2], r[3]));
+        pass_narrow(
+            _mm256_unpacklo_epi64(t0, t2),
+            _mm256_unpackhi_epi64(t0, t2),
+            _mm256_unpacklo_epi64(t1, t3),
+            _mm256_unpackhi_epi64(t1, t3),
+            bias,
+        )
+    } else {
+        // Each row's words reordered to pairs (0, 2) and (1, 3).
+        let m = _mm256_setr_epi8(0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+        let mut r = [_mm256_setzero_si256(); 4];
+        for (j, v) in r.iter_mut().enumerate() {
+            *v = _mm256_shuffle_epi8(_mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_packs_epi32(y[j], y[j + 4])), m);
+        }
+        let t0 = _mm256_unpacklo_epi32(r[0], r[1]);
+        let t2 = _mm256_unpacklo_epi32(r[2], r[3]);
+        pass_narrow4(_mm256_unpacklo_epi64(t0, t2), _mm256_unpackhi_epi64(t0, t2), bias)
+    };
+    for v in &mut z {
+        *v = _mm256_srai_epi32::<17>(*v);
+    }
+    Some(z)
+}
+
+/// Clamp the row pass's output `z` (register `k` holding output column `k`,
+/// lanes the rows) to bytes and store the block's eight rows, `stride` apart
+/// from `out`. Each value saturates to 16 bits, then to an unsigned byte, the
+/// clamp of the scalar twin, and a byte shuffle then puts the block in rows.
+///
+/// # Safety
+///
+/// `out` must be valid for writes of `7 * stride + 8` bytes.
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn store_block(z: &[__m256i; 8], out: &mut [u8], stride: usize) {
+    // Each 128-bit lane: columns 0 to 3 (then 4 to 7) of rows 0 to 3 (or 4
+    // to 7), column by column.
+    let left = _mm256_packus_epi16(_mm256_packs_epi32(z[0], z[1]), _mm256_packs_epi32(z[2], z[3]));
+    let right = _mm256_packus_epi16(_mm256_packs_epi32(z[4], z[5]), _mm256_packs_epi32(z[6], z[7]));
+    // Row by row within each lane: byte `4r + c` from byte `4c + r`.
+    let m = _mm256_setr_epi8(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15, 0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+    let (left, right) = (_mm256_shuffle_epi8(left, m), _mm256_shuffle_epi8(right, m));
+    // Rows 0 and 1 (then 4 and 5) whole, and rows 2 and 3 (then 6 and 7).
+    let lo = _mm256_unpacklo_epi32(left, right);
+    let hi = _mm256_unpackhi_epi32(left, right);
+    let row_pairs = [
+        _mm256_castsi256_si128(lo),
+        _mm256_castsi256_si128(hi),
+        _mm256_extracti128_si256::<1>(lo),
+        _mm256_extracti128_si256::<1>(hi),
+    ];
+    let p = out.as_mut_ptr();
+    for (k, h) in row_pairs.into_iter().enumerate() {
+        // SAFETY: rows `2k` and `2k + 1`, 8 bytes each, within the
+        // `7 * stride + 8` bytes the caller vouches for. Rows have no
+        // alignment, so the second is an unaligned write of the high half,
+        // which `_mm_storeh_pd`'s `f64` pointer would claim is aligned.
+        unsafe {
+            _mm_storel_epi64(p.add(2 * k * stride).cast(), h);
+            let high = _mm_cvtsd_f64(_mm_unpackhi_pd(_mm_castsi128_pd(h), _mm_castsi128_pd(h)));
+            p.add((2 * k + 1) * stride).cast::<f64>().write_unaligned(high);
+        }
+    }
+}
+
+/// [`idct`] of a block whose AC coefficients come as coded, dequantised here
+/// by `q`, guided by the mask `used`, the AVX2 form of
+/// [`crate::simd::idct_masked`].
+pub(crate) fn idct_masked(c: &[i32; 64], used: usize, q: &super::Quantiser, out: &mut [u8], stride: usize) -> bool {
     if !available() {
         return false;
     }
-    // SAFETY: AVX2 is present, checked above.
-    let block = if (used & 36) == 36 {
-        unsafe { idct_rows(c) }
-    } else {
-        unsafe { idct_rows_masked(c, (used & 32) != 0, (used & 4) != 0) }
-    };
-    for (r, row) in block.as_chunks::<8>().0.iter().enumerate() {
-        out[r * stride..r * stride + 8].copy_from_slice(row);
-    }
+    assert!(out.len() >= 7 * stride + 8, "a block past its plane");
+    // SAFETY: AVX2 is present, checked above, and `out` holds the eight rows.
+    unsafe { idct_masked_into(c, used, q, out, stride) };
     true
+}
+
+/// The transform [`idct_masked`] picks and [`store_block`], in one body
+/// compiled for AVX2 so the block stays in registers. A block whose products
+/// the 16-bit form cannot prove exact is dequantised in 32 bits and takes the
+/// 32-bit passes.
+///
+/// # Safety
+///
+/// `out` must be valid for writes of `7 * stride + 8` bytes.
+#[target_feature(enable = "avx2")]
+unsafe fn idct_masked_into(c: &[i32; 64], used: usize, q: &super::Quantiser, out: &mut [u8], stride: usize) {
+    let (bottom, right) = ((used & 32) != 0, (used & 4) != 0);
+    let z = match idct_rows_quant(c, q, bottom, right) {
+        Some(z) => z,
+        None => {
+            let mut d = *c;
+            super::dequantise(&mut d, q);
+            if bottom && right { idct_rows(&d) } else { idct_rows_masked(&d, bottom, right) }
+        }
+    };
+    // SAFETY: as the caller vouches.
+    unsafe { store_block(&z, out, stride) }
+}
+
+/// Sixteen words from `a`.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn as_vector(a: &[i16; 16]) -> __m256i {
+    // SAFETY: reads the 32 bytes of `a`.
+    unsafe { _mm256_loadu_si256(a.as_ptr().cast()) }
+}
+
+/// Non-zero in each word of `p` whose magnitude passes its bound in `bound`. A
+/// word saturated to -32768 has the magnitude 32768, past every bound but
+/// 65535, which only a quantiser of 0 has.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn beyond(p: __m256i, bound: &[u16; 16]) -> __m256i {
+    // SAFETY: reads the 32 bytes of `bound`.
+    let b = unsafe { _mm256_loadu_si256(bound.as_ptr().cast()) };
+    _mm256_subs_epu16(_mm256_abs_epi16(p), b)
 }
 
 /// [`idct_rows`] through [`pass4`] using caller-supplied `bottom` and `right` flags.
 #[target_feature(enable = "avx2")]
-fn idct_rows_masked(c: &[i32; 64], bottom: bool, right: bool) -> [u8; 64] {
+#[inline]
+fn idct_rows_masked(c: &[i32; 64], bottom: bool, right: bool) -> [__m256i; 8] {
     let rows = c.as_chunks::<8>().0;
     let mut y = if !bottom {
         // SAFETY: reads rows 0..4 (8 i32 each) from `c`.
@@ -263,20 +531,14 @@ fn idct_rows_masked(c: &[i32; 64], bottom: bool, right: bool) -> [u8; 64] {
     for v in &mut z {
         *v = _mm256_srai_epi32::<17>(*v);
     }
-    let w = transpose(z);
-    let mut out = [0u8; 64];
-    // SAFETY: two 32-byte stores into the 64-byte array.
-    unsafe {
-        _mm256_storeu_si256(out.as_mut_ptr().cast(), pack_rows(&w[..4]));
-        _mm256_storeu_si256(out.as_mut_ptr().add(32).cast(), pack_rows(&w[4..]));
-    }
-    out
+    z
 }
 
 /// [`idct_rows`] through [`pass4`] where the block's bottom rows or right
 /// columns are zero; see [`idct_sparse`].
 #[target_feature(enable = "avx2")]
-fn idct_rows_sparse(c: &[i32; 64]) -> [u8; 64] {
+#[inline]
+fn idct_rows_sparse(c: &[i32; 64]) -> [__m256i; 8] {
     let mut x = [_mm256_setzero_si256(); 8];
     for (v, row) in x.iter_mut().zip(c.as_chunks::<8>().0) {
         // SAFETY: reads the eight `i32` of `row`.
@@ -300,14 +562,7 @@ fn idct_rows_sparse(c: &[i32; 64]) -> [u8; 64] {
     for v in &mut z {
         *v = _mm256_srai_epi32::<17>(*v);
     }
-    let w = transpose(z);
-    let mut out = [0u8; 64];
-    // SAFETY: two 32-byte stores into the 64-byte array.
-    unsafe {
-        _mm256_storeu_si256(out.as_mut_ptr().cast(), pack_rows(&w[..4]));
-        _mm256_storeu_si256(out.as_mut_ptr().add(32).cast(), pack_rows(&w[4..]));
-    }
-    out
+    z
 }
 
 /// Shuffle masks interleaving three 16-byte planes into 48 bytes. Output
@@ -322,26 +577,32 @@ const MASKS: [[[i8; 16]; 3]; 3] = {
     m
 };
 
-/// Sixteen pixels of three planes, interleaved and stored at `out`.
+/// Thirty-two pixels of three planes, interleaved and stored at `out`. Each
+/// 128-bit lane interleaves its sixteen pixels into three 16-byte chunks;
+/// lane 0's chunks are the first 48 bytes and lane 1's the last 48.
 ///
 /// # Safety
 ///
-/// `out` must be valid for 48 bytes of writes.
+/// `out` must be valid for 96 bytes of writes.
 #[target_feature(enable = "avx2")]
 #[inline]
-unsafe fn store3(a: __m128i, b: __m128i, c: __m128i, out: *mut u8) {
+unsafe fn store3(a: __m256i, b: __m256i, c: __m256i, out: *mut u8) {
     for (k, m) in MASKS.iter().enumerate() {
         // SAFETY: the masks are 16-byte constants.
         let (ma, mb, mc) = unsafe {
             (
-                _mm_loadu_si128(m[0].as_ptr().cast()),
-                _mm_loadu_si128(m[1].as_ptr().cast()),
-                _mm_loadu_si128(m[2].as_ptr().cast()),
+                _mm256_broadcastsi128_si256(_mm_loadu_si128(m[0].as_ptr().cast())),
+                _mm256_broadcastsi128_si256(_mm_loadu_si128(m[1].as_ptr().cast())),
+                _mm256_broadcastsi128_si256(_mm_loadu_si128(m[2].as_ptr().cast())),
             )
         };
-        let v = _mm_or_si128(_mm_or_si128(_mm_shuffle_epi8(a, ma), _mm_shuffle_epi8(b, mb)), _mm_shuffle_epi8(c, mc));
-        // SAFETY: bytes `16k..16k + 16` of the 48 the caller vouches for.
-        unsafe { _mm_storeu_si128(out.add(16 * k).cast(), v) };
+        let v = _mm256_or_si256(_mm256_or_si256(_mm256_shuffle_epi8(a, ma), _mm256_shuffle_epi8(b, mb)), _mm256_shuffle_epi8(c, mc));
+        // SAFETY: bytes `16k..16k + 16` and `48 + 16k..64 + 16k` of the 96 the
+        // caller vouches for.
+        unsafe {
+            _mm_storeu_si128(out.add(16 * k).cast(), _mm256_castsi256_si128(v));
+            _mm_storeu_si128(out.add(48 + 16 * k).cast(), _mm256_extracti128_si256::<1>(v));
+        }
     }
 }
 
@@ -352,89 +613,108 @@ fn pair(cb: i16, cr: i16) -> __m256i {
     _mm256_set1_epi32((u32::from(cr as u16) << 16 | u32::from(cb as u16)) as i32)
 }
 
-/// [`crate::color::ycc_to_rgb`], 16 pixels at a time; returns the pixels done,
-/// leaving the rest to the scalar twin.
-pub(crate) fn ycc_to_rgb(y: &[u8], cb: &[u8], cr: &[u8], out: &mut [u8]) -> usize {
-    if !available() {
+/// [`crate::color::ycc_to_rgb`], 32 pixels at a time, the last 32 again
+/// where the row is not a multiple of 32; returns the pixels done, none on a
+/// row shorter than 32.
+pub(crate) fn ycc_to_rgb(y: &[u8], cb: &[u8], cr: &[u8], out: &mut [MaybeUninit<u8>]) -> usize {
+    let n = y.len().min(cb.len()).min(cr.len()).min(out.len() / 3);
+    if !available() || n < 32 {
         return 0;
     }
-    let n = y.len().min(cb.len()).min(cr.len()).min(out.len() / 3) / 16 * 16;
-    // SAFETY: AVX2 is present, and the inputs hold `n` pixels and `out` holds
-    // `3 * n` bytes.
+    // SAFETY: AVX2 is present, and the inputs hold `n >= 32` pixels and `out`
+    // holds `3 * n` bytes.
     unsafe { ycc_avx2(y, cb, cr, out, n) };
     n
 }
 
 /// Red and blue are `Y + c + mulhrs(c, 2k)` in 16-bit lanes, which rounds as
 /// the NEON form's `vqrdmulh` does; the NEON `ycc_to_rgb` says why that is
-/// the scalar value on every input. Green keeps the 32-bit sum.
+/// the scalar value on every input. Green keeps the 32-bit sum. The bytes
+/// widen within each 128-bit lane and the unsigned pack puts them back.
 ///
 /// # Safety
 ///
-/// The three inputs must hold `n` bytes, `out` `3 * n`; `n` is a multiple of 16.
+/// The three inputs must hold `n >= 32` bytes, `out` `3 * n`.
 #[target_feature(enable = "avx2")]
-unsafe fn ycc_avx2(y: &[u8], cb: &[u8], cr: &[u8], out: &mut [u8], n: usize) {
+unsafe fn ycc_avx2(y: &[u8], cb: &[u8], cr: &[u8], out: &mut [MaybeUninit<u8>], n: usize) {
+    let zero = _mm256_setzero_si256();
     let bias = _mm256_set1_epi16(128);
     let round = _mm256_set1_epi32((1 << 13) - 1);
     let kg = pair(-5638, -11700);
     let (kr, kb) = (_mm256_set1_epi16(13172), _mm256_set1_epi16(25296));
-    let mut i = 0;
-    while i < n {
-        // SAFETY: 16 bytes at `i < n` of inputs `n` long.
-        let (yv, cbv, crv) = unsafe {
-            (
-                _mm256_cvtepu8_epi16(_mm_loadu_si128(y.as_ptr().add(i).cast())),
-                _mm256_cvtepu8_epi16(_mm_loadu_si128(cb.as_ptr().add(i).cast())),
-                _mm256_cvtepu8_epi16(_mm_loadu_si128(cr.as_ptr().add(i).cast())),
-            )
-        };
+    let rgb = |yv: __m256i, cbv: __m256i, crv: __m256i| {
         let cbv = _mm256_sub_epi16(cbv, bias);
         let crv = _mm256_sub_epi16(crv, bias);
         let r = _mm256_add_epi16(_mm256_add_epi16(yv, crv), _mm256_mulhrs_epi16(crv, kr));
         let b = _mm256_add_epi16(_mm256_add_epi16(yv, cbv), _mm256_mulhrs_epi16(cbv, kb));
-        // The unpacks take pixels 0-3 and 8-11 (lo), 4-7 and 12-15 (hi); the
+        // The unpacks take words 0-3 of each lane (lo) and 4-7 (hi); the
         // signed pack puts them back in order.
         let glo = _mm256_srai_epi32::<14>(_mm256_add_epi32(round, _mm256_madd_epi16(_mm256_unpacklo_epi16(cbv, crv), kg)));
         let ghi = _mm256_srai_epi32::<14>(_mm256_add_epi32(round, _mm256_madd_epi16(_mm256_unpackhi_epi16(cbv, crv), kg)));
-        let g = _mm256_add_epi16(yv, _mm256_packs_epi32(glo, ghi));
-        let bytes = |v: __m256i| _mm_packus_epi16(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
-        let (r, g, b) = (bytes(r), bytes(g), bytes(b));
-        // SAFETY: 48 bytes at `3 * i`, inside `out`'s `3 * n`.
-        unsafe { store3(r, g, b, out.as_mut_ptr().add(3 * i)) };
-        i += 16;
+        (r, _mm256_add_epi16(yv, _mm256_packs_epi32(glo, ghi)), b)
+    };
+    let mut chunk = |i: usize| {
+        // SAFETY: 32 bytes at `i <= n - 32` of inputs `n` long.
+        let (yv, cbv, crv) = unsafe {
+            (
+                _mm256_loadu_si256(y.as_ptr().add(i).cast()),
+                _mm256_loadu_si256(cb.as_ptr().add(i).cast()),
+                _mm256_loadu_si256(cr.as_ptr().add(i).cast()),
+            )
+        };
+        let (r0, g0, b0) = rgb(_mm256_unpacklo_epi8(yv, zero), _mm256_unpacklo_epi8(cbv, zero), _mm256_unpacklo_epi8(crv, zero));
+        let (r1, g1, b1) = rgb(_mm256_unpackhi_epi8(yv, zero), _mm256_unpackhi_epi8(cbv, zero), _mm256_unpackhi_epi8(crv, zero));
+        let (r, g, b) = (_mm256_packus_epi16(r0, r1), _mm256_packus_epi16(g0, g1), _mm256_packus_epi16(b0, b1));
+        // SAFETY: 96 bytes at `3 * i`, inside `out`'s `3 * n`.
+        unsafe { store3(r, g, b, out.as_mut_ptr().cast::<u8>().add(3 * i)) };
+    };
+    let mut i = 0;
+    while i + 32 <= n {
+        chunk(i);
+        i += 32;
+    }
+    if i < n {
+        chunk(n - 32);
     }
 }
 
-/// [`crate::color::interleave3`], 16 pixels at a time; returns the pixels done.
-pub(crate) fn interleave3(a: &[u8], b: &[u8], c: &[u8], out: &mut [u8]) -> usize {
-    if !available() {
+/// [`crate::color::interleave3`], 32 pixels at a time as [`ycc_to_rgb`];
+/// returns the pixels done.
+pub(crate) fn interleave3(a: &[u8], b: &[u8], c: &[u8], out: &mut [MaybeUninit<u8>]) -> usize {
+    let n = a.len().min(b.len()).min(c.len()).min(out.len() / 3);
+    if !available() || n < 32 {
         return 0;
     }
-    let n = a.len().min(b.len()).min(c.len()).min(out.len() / 3) / 16 * 16;
-    // SAFETY: AVX2 is present, checked above.
+    // SAFETY: AVX2 is present, checked above, and `n >= 32`.
     unsafe { interleave3_avx2(a, b, c, out, n) };
     n
 }
 
 #[target_feature(enable = "avx2")]
-fn interleave3_avx2(a: &[u8], b: &[u8], c: &[u8], out: &mut [u8], n: usize) {
-    let mut i = 0;
-    while i < n {
-        // SAFETY: reads 16 bytes at `i < n` and writes 48 at `3 * i`.
+fn interleave3_avx2(a: &[u8], b: &[u8], c: &[u8], out: &mut [MaybeUninit<u8>], n: usize) {
+    let mut chunk = |i: usize| {
+        // SAFETY: reads 32 bytes at `i <= n - 32` and writes 96 at `3 * i`.
         unsafe {
             let (va, vb, vc) = (
-                _mm_loadu_si128(a.as_ptr().add(i).cast()),
-                _mm_loadu_si128(b.as_ptr().add(i).cast()),
-                _mm_loadu_si128(c.as_ptr().add(i).cast()),
+                _mm256_loadu_si256(a.as_ptr().add(i).cast()),
+                _mm256_loadu_si256(b.as_ptr().add(i).cast()),
+                _mm256_loadu_si256(c.as_ptr().add(i).cast()),
             );
-            store3(va, vb, vc, out.as_mut_ptr().add(3 * i));
+            store3(va, vb, vc, out.as_mut_ptr().cast::<u8>().add(3 * i));
         }
-        i += 16;
+    };
+    let mut i = 0;
+    while i + 32 <= n {
+        chunk(i);
+        i += 32;
+    }
+    if i < n {
+        chunk(n - 32);
     }
 }
 
 /// [`crate::color::gray_to_rgb`], 16 pixels at a time; returns the pixels done.
-pub(crate) fn gray_to_rgb(y: &[u8], out: &mut [u8]) -> usize {
+pub(crate) fn gray_to_rgb(y: &[u8], out: &mut [MaybeUninit<u8>]) -> usize {
     if !available() {
         return 0;
     }
@@ -445,7 +725,7 @@ pub(crate) fn gray_to_rgb(y: &[u8], out: &mut [u8]) -> usize {
 }
 
 #[target_feature(enable = "avx2")]
-fn gray_to_rgb_avx2(y: &[u8], out: &mut [u8], n: usize) {
+fn gray_to_rgb_avx2(y: &[u8], out: &mut [MaybeUninit<u8>], n: usize) {
     const M0: [i8; 16] = [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5];
     const M1: [i8; 16] = [5, 5, 6, 6, 6, 7, 7, 7, 8, 8, 8, 9, 9, 9, 10, 10];
     const M2: [i8; 16] = [10, 11, 11, 11, 12, 12, 12, 13, 13, 13, 14, 14, 14, 15, 15, 15];
@@ -462,7 +742,7 @@ fn gray_to_rgb_avx2(y: &[u8], out: &mut [u8], n: usize) {
         // SAFETY: reads 16 bytes at `i < n` and writes 48 at `3 * i`.
         unsafe {
             let v = _mm_loadu_si128(y.as_ptr().add(i).cast());
-            let o = out.as_mut_ptr().add(3 * i);
+            let o = out.as_mut_ptr().cast::<u8>().add(3 * i);
             _mm_storeu_si128(o.cast(), _mm_shuffle_epi8(v, m0));
             _mm_storeu_si128(o.add(16).cast(), _mm_shuffle_epi8(v, m1));
             _mm_storeu_si128(o.add(32).cast(), _mm_shuffle_epi8(v, m2));
@@ -489,25 +769,31 @@ pub(crate) fn upsample_v2(cur: &[u8], near: &[u8], out: &mut [u8]) -> usize {
     if !available() {
         return 0;
     }
-    let n = cur.len().min(near.len()).min(out.len()) & !31;
-    if n == 0 {
+    let n = cur.len().min(near.len()).min(out.len());
+    if n < 32 {
         return 0;
     }
-    // SAFETY: AVX2 is present, checked above; `n` is a multiple of 32 and within all slices.
+    // SAFETY: AVX2 is present, checked above; `32 <= n` and `n` is within all slices.
     unsafe { upsample_v2_avx2(cur, near, out, n) };
     n
 }
 
+/// All `n` (at least 32) samples, 32 at a time. The last pass overlaps the one
+/// before it rather than leave a tail, writing again the values it had.
 #[target_feature(enable = "avx2")]
 fn upsample_v2_avx2(cur: &[u8], near: &[u8], out: &mut [u8], n: usize) {
     let ones = _mm256_set1_epi8(1);
     let mut i = 0;
-    while i < n {
-        // SAFETY: `i + 32 <= n <= cur.len(), near.len(), out.len()`.
+    loop {
+        let at = i.min(n - 32);
+        // SAFETY: `at + 32 <= n <= cur.len(), near.len(), out.len()`.
         unsafe {
-            let c = _mm256_loadu_si256(cur.as_ptr().add(i).cast());
-            let r = _mm256_loadu_si256(near.as_ptr().add(i).cast());
-            _mm256_storeu_si256(out.as_mut_ptr().add(i).cast(), tri_avx2(c, r, ones));
+            let c = _mm256_loadu_si256(cur.as_ptr().add(at).cast());
+            let r = _mm256_loadu_si256(near.as_ptr().add(at).cast());
+            _mm256_storeu_si256(out.as_mut_ptr().add(at).cast(), tri_avx2(c, r, ones));
+        }
+        if at == n - 32 {
+            break;
         }
         i += 32;
     }
@@ -517,8 +803,8 @@ pub(crate) fn upsample_h2_pairs(input: &[u8], i0: usize, i1: usize, out: &mut [u
     if !available() || i0 == 0 || i1 <= i0 || i1 >= input.len() {
         return 0;
     }
-    let n = (i1 - i0).min(out.len() / 2) & !31;
-    if n == 0 {
+    let n = (i1 - i0).min(out.len() / 2);
+    if n < 32 {
         return 0;
     }
     // SAFETY: AVX2 is present; `i0 >= 1` and `i0 + n + 1 <= i1 + 1 <= input.len()`,
@@ -527,13 +813,17 @@ pub(crate) fn upsample_h2_pairs(input: &[u8], i0: usize, i1: usize, out: &mut [u
     n
 }
 
+/// All `n` (at least 32) samples, 32 at a time. The last pass overlaps the one
+/// before it rather than leave a tail, writing again the values it had.
 #[target_feature(enable = "avx2")]
 fn upsample_h2_pairs_avx2(input: &[u8], i0: usize, out: &mut [u8], n: usize) {
     let ones = _mm256_set1_epi8(1);
-    let mut k = 0;
-    while k < n {
+    let mut done = 0;
+    loop {
+        let k = done.min(n - 32);
         let idx = i0 + k;
-        // SAFETY: `idx >= 1`, `idx + 33 <= input.len()`, `2 * k + 64 <= out.len()`.
+        // SAFETY: `idx >= 1`, `idx + 33 <= i0 + n + 1 <= input.len()`, and
+        // `2 * k + 64 <= 2 * n <= out.len()`.
         unsafe {
             let left = _mm256_loadu_si256(input.as_ptr().add(idx - 1).cast());
             let cur = _mm256_loadu_si256(input.as_ptr().add(idx).cast());
@@ -548,6 +838,9 @@ fn upsample_h2_pairs_avx2(input: &[u8], i0: usize, out: &mut [u8], n: usize) {
             _mm256_storeu_si256(op.cast(), o0);
             _mm256_storeu_si256(op.add(32).cast(), o1);
         }
-        k += 32;
+        if k == n - 32 {
+            break;
+        }
+        done += 32;
     }
 }
