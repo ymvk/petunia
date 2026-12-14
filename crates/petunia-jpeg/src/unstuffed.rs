@@ -6,8 +6,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! Sequential entropy decoding over a copy of the coded data with its stuffed
-//! bytes taken out (T.81 F.2.2.5).
+//! Entropy decoding over a copy of the coded data with its stuffed bytes taken
+//! out (T.81 F.2.2.5), for lenient sequential scans and the scans of a
+//! progressive frame ([`crate::progressive`]).
 //!
 //! An [`Interval`] copies a restart interval's coded bytes a chunk at a time,
 //! a `0xFF 0x00` pair becoming one `0xFF` byte, and stops at the marker that
@@ -18,7 +19,7 @@
 //! inside a block. The copy is kept a whole MCU ahead of the read head, and
 //! [`Interval::ready`] checks that once per MCU.
 //!
-//! [`block`] decodes a block's AC codes from [`HuffTable::spans`], whose
+//! [`block`] decodes a block's AC codes from [`Sequential::spans`], whose
 //! entries describe every span alike. A span looks its pattern up, takes the
 //! magnitude bits from the buffer, and writes two coefficients, with no
 //! branch on what it decoded, a span of one code writing its first to a
@@ -31,6 +32,8 @@
 //! A lenient decode only asks whether bits past the end of the data were
 //! read, which a bit position answers. A strict decode also judges what is
 //! left in the reader's buffer at a marker, so it keeps that reader.
+//!
+//! [`Sequential::spans`]: crate::huffman::Sequential::spans
 
 use crate::Error;
 use crate::huffman::{CODE_BITS, HuffTable, LAST_MOVE, LOOKAHEAD, RUN16, SPAN_BITS, SPANS, extend};
@@ -40,7 +43,10 @@ use crate::markers::UNZIGZAG;
 const CHUNK: usize = 16 << 10;
 
 /// The most bytes one block can consume, being a DC code and magnitude of
-/// 32 bits, then 63 AC ones of 31 bits and an end of block of 16.
+/// 32 bits, then 63 AC ones of 31 bits and an end of block of 16. A block of
+/// a progressive scan takes less. A first AC scan has at most 64 codes of 31
+/// bits. A refinement has at most 63 codes of 17 bits with their sign bits,
+/// a correction bit for each of up to 63 coefficients and an end of band of 30.
 const BLOCK_BYTES: usize = (32 + 63 * 31 + 16usize).div_ceil(8);
 
 /// Per zig-zag position just past a coefficient, the natural position of
@@ -113,13 +119,17 @@ impl ReadHead {
         x << (self.pos & 7)
     }
 
-    /// The index in a [`HuffTable::codes`] table of the code at the read head.
+    /// The index in a [`Sequential::codes`] table of the code at the read head.
+    ///
+    /// [`Sequential::codes`]: crate::huffman::Sequential::codes
     #[inline(always)]
     fn index(&self) -> usize {
         (self.buf >> (64 - CODE_BITS)) as usize
     }
 
-    /// The index in a [`HuffTable::spans`] table of the span at the read head.
+    /// The index in a [`Sequential::spans`] table of the span at the read head.
+    ///
+    /// [`Sequential::spans`]: crate::huffman::Sequential::spans
     #[inline(always)]
     fn span_index(&self) -> usize {
         (self.buf >> (64 - SPAN_BITS)) as usize
@@ -128,11 +138,13 @@ impl ReadHead {
     /// Consume the code and magnitude bits DC entry `e` describes, at most
     /// [`FAST_BITS`] after a lookup and 32 after a load. Returns the difference's
     /// value (T.81 F.2.2.1, EXTEND), 0 for a category of 0, and the
-    /// [`HuffTable::spans`] index of the code after it, from this buffer
+    /// [`Sequential::spans`] index of the code after it, from this buffer
     /// shifted past both, which holds the code only for a span of at most
     /// [`FAST_BITS`].
     ///
     /// [`FAST_BITS`]: crate::huffman::FAST_BITS
+    ///
+    /// [`Sequential::spans`]: crate::huffman::Sequential::spans
     #[inline(always)]
     fn take(&mut self, bytes: &[u8], e: u32) -> (i32, usize) {
         let after = self.buf.wrapping_shl(e >> 8);
@@ -162,9 +174,11 @@ impl ReadHead {
         (raw.wrapping_sub(mask & !positive) as i32, next)
     }
 
-    /// Consume the span of [`HuffTable::spans`] entry `f`, whose first byte is
+    /// Consume the span of [`Sequential::spans`] entry `f`, whose first byte is
     /// not 0. Returns its last coefficient's value and the index of the span
     /// after it, as [`ReadHead::take_ac`] does.
+    ///
+    /// [`Sequential::spans`]: crate::huffman::Sequential::spans
     #[inline(always)]
     fn span(&mut self, bytes: &[u8], f: &[u8; 8]) -> (i32, usize) {
         let s = Span::of(f);
@@ -173,6 +187,36 @@ impl ReadHead {
         self.buf = self.fresh(bytes).wrapping_shl(s.total);
         self.pos += s.total as usize;
         ((raw as i32).wrapping_add(i32::from(s.bias)), next)
+    }
+
+    /// The copy's bits from the read head on, at least 57 of them, for the
+    /// progressive scans, which load them at the start of a step.
+    #[inline(always)]
+    pub(crate) fn ahead(&self, bytes: &[u8]) -> u64 {
+        self.fresh(bytes)
+    }
+
+    /// The buffered bits from the read head on, at least 16 of them after a
+    /// [`ReadHead::step`] by 41 or fewer, a load or a [`ReadHead::jump`].
+    #[inline(always)]
+    pub(crate) fn top(&self) -> u64 {
+        self.buf
+    }
+
+    /// Move on `n` bits, at most 57, from `ahead`, which [`ReadHead::ahead`]
+    /// gave at the read head. The next lookup reads the shifted bits, so it
+    /// does not wait for a load.
+    #[inline(always)]
+    pub(crate) fn step(&mut self, ahead: u64, n: u32) {
+        self.buf = ahead.wrapping_shl(n);
+        self.pos += n as usize;
+    }
+
+    /// Move on `n` bits, any number, and load the bits there.
+    #[inline(always)]
+    pub(crate) fn jump(&mut self, bytes: &[u8], n: u32) {
+        self.pos += n as usize;
+        self.load(bytes);
     }
 
     /// The next `n` bits (0 to 16), for [`exact_block`].
@@ -189,9 +233,11 @@ impl ReadHead {
     }
 }
 
-/// The fields of a [`HuffTable::spans`] entry. An x86 core reads each as a
+/// The fields of a [`Sequential::spans`] entry. An x86 core reads each as a
 /// byte load, which spares the shift ports a span leans on; other cores take
 /// the entry in one load and the fields out of the register.
+///
+/// [`Sequential::spans`]: crate::huffman::Sequential::spans
 #[derive(Clone, Copy)]
 struct Span {
     total: u32,
@@ -392,6 +438,19 @@ impl<'a> Interval<'a> {
         }
     }
 
+    /// The index of the `0xFF` that starts the marker ending this interval's
+    /// data, or the data's length when no marker follows.
+    pub(crate) fn marker_start(&mut self) -> usize {
+        let end = match self.end {
+            Some(end) => end,
+            None => self.find_end(),
+        };
+        match end {
+            End::Marker(_, after) => after - 2,
+            End::Data => self.data.len(),
+        }
+    }
+
     /// The marker after the copy's position, skipping stuffed bytes.
     fn find_end(&mut self) -> End {
         let data = self.data;
@@ -433,6 +492,20 @@ fn copy_clean(src: &[u8], dst: &mut [u8]) -> usize {
     let run = tail.iter().position(|&b| b == 0xFF).unwrap_or(tail.len());
     out_tail[..run].copy_from_slice(&tail[..run]);
     32 * chunks.len() + run
+}
+
+/// Where the next 0xFF byte of `data` lies, looking from `from` on, or
+/// `data.len()` when there is none; it tests 32 bytes at a time as
+/// [`copy_clean`] does.
+pub(crate) fn next_ff(data: &[u8], from: usize) -> usize {
+    let rest = &data[from..];
+    let (chunks, tail) = rest.as_chunks::<32>();
+    for (n, c) in chunks.iter().enumerate() {
+        if c.iter().fold(false, |any, &b| any | (b == 0xFF)) {
+            return from + 32 * n + first_ff(c);
+        }
+    }
+    from + 32 * chunks.len() + tail.iter().position(|&b| b == 0xFF).unwrap_or(tail.len())
 }
 
 /// The index of the first 0xFF byte of `c`, which holds one, with no branch on
@@ -683,6 +756,30 @@ mod tests {
             let mut c = [b; 32];
             c[17] = 0xFF;
             assert_eq!(first_ff(&c), if b == 0xFF { 0 } else { 17 });
+        }
+    }
+
+    #[test]
+    fn next_ff_finds_the_first_ff_byte_from_any_start() {
+        let mut data = vec![0x5Au8; 100];
+        let first = |data: &[u8], from: usize| data[from..].iter().position(|&b| b == 0xFF).map_or(data.len(), |i| from + i);
+        for from in 0..=100 {
+            assert_eq!(next_ff(&data, from), 100);
+        }
+        for at in [0, 1, 30, 31, 32, 33, 63, 64, 65, 95, 96, 99] {
+            for second in [None, Some(at + 1), Some(at + 32), Some(99)] {
+                data.fill(0x5A);
+                data[at] = 0xFF;
+                if let Some(j) = second.filter(|&j| j < 100) {
+                    data[j] = 0xFF;
+                }
+                if at > 0 {
+                    data[at - 1] = 0xFE;
+                }
+                for from in 0..=100 {
+                    assert_eq!(next_ff(&data, from), first(&data, from), "0xFF at {at}, from {from}");
+                }
+            }
         }
     }
 

@@ -555,9 +555,9 @@ pub fn restart_starts(data: &[u8]) -> Result<Vec<u64>, Error> {
     let mut starts = vec![entropy as u64];
     let mut i = entropy;
     while i + 1 < data.len() {
-        if data[i] != 0xFF {
-            i += 1;
-            continue;
+        i = unstuffed::next_ff(data, i);
+        if i + 1 >= data.len() {
+            break;
         }
         let mut q = i + 1;
         while q < data.len() && data[q] == 0xFF {

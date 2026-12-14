@@ -10,16 +10,17 @@
 //!
 //! A read of a whole level fills hundreds of megabytes it has just been
 //! given, and the system hands that memory over a page at a time, each first
-//! touch a trap into the kernel: fifty thousand of them for 200 MB at 4 KiB a
-//! page. Linux backs a range with 2 MiB pages instead when the process asks
-//! (`madvise`, where transparent huge pages are set to answer it, as they are
-//! by default on most distributions), which makes that a hundred traps. Any
-//! other system, and a Linux that has the feature off or always on, gets an
-//! ordinary zeroed buffer.
+//! touch a trap into the kernel. That is fifty thousand traps for 200 MB at
+//! 4 KiB a page. Linux backs a range with 2 MiB pages instead when the
+//! process asks (`madvise`, where transparent huge pages are set to answer
+//! it, as they are by default on most distributions), which makes that a
+//! hundred traps. Any other system, and a Linux that has the feature off or
+//! always on, gets an ordinary zeroed buffer.
 
 #![allow(unsafe_code)]
 
-/// The length from which a buffer asks for large pages: 4 MiB, two of them.
+/// The length from which a buffer asks for large pages. At 4 MiB it spans two
+/// of them.
 pub const LARGE: usize = 4 << 20;
 
 /// A buffer of `len` zeros, backed by large pages where the system grants
@@ -53,6 +54,25 @@ pub fn reserved(len: usize) -> Vec<u8> {
         imp::ask_for_large_pages(buf.as_ptr() as usize, len);
     }
     buf
+}
+
+/// Ask for large pages under `buf`, as [`zeroed`] does, for a buffer of any
+/// element type that is at least [`LARGE`] bytes long. It suits a buffer the
+/// caller has just made and not written, whose pages the system has yet to
+/// hand over; pages already handed over stay as they are.
+///
+/// ```
+/// let buf = vec![0u16; 3 << 20];
+/// petunia_kernels::mem::prefer_large_pages(&buf);
+/// assert!(buf.iter().all(|&v| v == 0));
+/// ```
+pub fn prefer_large_pages<T>(buf: &[T]) {
+    #[cfg(all(target_os = "linux", not(miri)))]
+    if std::mem::size_of_val(buf) >= LARGE {
+        imp::ask_for_large_pages(buf.as_ptr() as usize, std::mem::size_of_val(buf));
+    }
+    #[cfg(not(all(target_os = "linux", not(miri))))]
+    let _ = buf;
 }
 
 #[cfg(all(target_os = "linux", not(miri)))]

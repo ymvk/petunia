@@ -14,15 +14,15 @@
 //! value and the total bit count at once. Longer codes take the canonical
 //! `maxcode` walk.
 //!
-//! [`HuffTable::spans`] serves the sequential decoder of
+//! [`Sequential::spans`] serves the sequential decoder of
 //! [`crate::unstuffed`]. An entry describes one span, being a code and its
 //! magnitude bits, a block's last coefficient and the end of block after it,
 //! or two coefficients, and every entry the same way, so a span runs the same
-//! instructions whatever it meets. [`HuffTable::codes`] answers the codes the
+//! instructions whatever it meets. [`Sequential::codes`] answers the codes the
 //! spans leave out.
 
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::Error;
 use crate::bits::Window;
@@ -32,7 +32,7 @@ pub(crate) const LOOKAHEAD: u32 = 11;
 
 const LUT: usize = 1 << LOOKAHEAD;
 
-/// Bits a lookup in [`HuffTable::codes`] peeks. A shorter lookup than
+/// Bits a lookup in [`Sequential::codes`] peeks. A shorter lookup than
 /// [`LOOKAHEAD`] keeps a stream's tables in the first-level data cache, and
 /// the rare longer codes take a slower path.
 pub(crate) const CODE_BITS: u32 = 10;
@@ -42,14 +42,14 @@ const CODES: usize = 1 << CODE_BITS;
 const _: () = assert!(CODE_BITS <= LOOKAHEAD);
 
 /// The most bits, code and magnitude together, of an entry of
-/// [`HuffTable::codes`]. The sequential decoder reads a code from a load made
+/// [`Sequential::codes`]. The sequential decoder reads a code from a load made
 /// at the code before, at most this many bits back, which holds 57, so the
 /// code and the next lookup fit what is left.
 pub(crate) const FAST_BITS: u32 = 23;
 
 const _: () = assert!(57 - FAST_BITS >= FAST_BITS + CODE_BITS);
 
-/// Bits a lookup in [`HuffTable::spans`] peeks, as many as [`LOOKAHEAD`]. A
+/// Bits a lookup in [`Sequential::spans`] peeks, as many as [`LOOKAHEAD`]. A
 /// coefficient code of up to `SPAN_BITS - 1` bits has its first magnitude bit
 /// inside the pattern, which fixes the value's sign.
 pub(crate) const SPAN_BITS: u32 = 11;
@@ -85,6 +85,21 @@ pub(crate) struct HuffTable {
     /// the code and its magnitude bits fit the window and the size is not 0,
     /// otherwise 0. The total sits in the low six bits, as in `lut`.
     pub(crate) fast_ac: Option<Box<[i32; LUT]>>,
+    /// The lookups only the sequential decoder reads, built the first time it
+    /// asks for them (see [`HuffTable::sequential`]). A progressive frame
+    /// brings a table for almost every scan and never reads them.
+    sequential: OnceLock<Sequential>,
+    /// Whether this is an AC table.
+    ac: bool,
+    /// Largest code of each length, or -1 when the length has none.
+    maxcode: [i32; 17],
+    /// Per length, the index into `values` of a code minus the code.
+    offset: [i32; 17],
+    values: [u8; 256],
+}
+
+/// The parts of a [`HuffTable`] the sequential decoder reads.
+pub(crate) struct Sequential {
     /// Per [`CODE_BITS`]-bit pattern, the code it starts as [`packed_dc`] or
     /// [`packed_ac`] lays it out. In an AC table, a pattern that starts longer
     /// codes holds `offset << 8 | 128` instead, its low six bits 0, where the
@@ -100,13 +115,6 @@ pub(crate) struct HuffTable {
     /// For AC tables, per [`SPAN_BITS`]-bit pattern, the span that starts
     /// there (see [`span_entries`]).
     pub(crate) spans: Option<Box<[[u8; 8]; SPANS]>>,
-    /// Whether this is an AC table.
-    ac: bool,
-    /// Largest code of each length, or -1 when the length has none.
-    maxcode: [i32; 17],
-    /// Per length, the index into `values` of a code minus the code.
-    offset: [i32; 17],
-    values: [u8; 256],
 }
 
 impl HuffTable {
@@ -146,24 +154,17 @@ impl HuffTable {
             }
             code <<= 1;
         }
-        let fast_ac = ac.then(|| {
-            let mut fast = Box::new([0i32; LUT]);
-            for (pattern, &e) in lut.iter().enumerate() {
-                let len = u32::from(e & 63);
-                if len == 0 {
-                    continue;
-                }
-                let sym = (e >> 8) as u8;
-                let (run, size) = (u32::from(sym >> 4), u32::from(sym & 15));
-                if size == 0 || len + size > LOOKAHEAD {
-                    continue;
-                }
-                let raw = (pattern as u32 >> (LOOKAHEAD - len - size)) & ((1 << size) - 1);
-                let value = extend(raw, size);
-                fast[pattern] = value << 16 | (run << 8) as i32 | (len + size) as i32;
-            }
-            fast
-        });
+        let fast_ac = ac.then(|| fast_entries(counts, &values));
+        Ok(HuffTable { lut, fast_ac, sequential: OnceLock::new(), ac, maxcode, offset, values })
+    }
+
+    /// The sequential decoder's lookups, built on the first call.
+    pub(crate) fn sequential(&self) -> &Sequential {
+        self.sequential.get_or_init(|| self.build_sequential())
+    }
+
+    fn build_sequential(&self) -> Sequential {
+        let (lut, ac) = (&self.lut, self.ac);
         let mut codes = Box::new([0u32; CODES]);
         for (pattern, c) in codes.iter_mut().enumerate() {
             let e = lut[pattern << (LOOKAHEAD - CODE_BITS)];
@@ -181,20 +182,21 @@ impl HuffTable {
                 *c = 0;
             }
         }
-        let spans = ac.then(|| span_entries(&lut));
-        let mut table = HuffTable { lut, fast_ac, codes, long: Vec::new(), spans, ac, maxcode, offset, values };
+        let spans = ac.then(|| span_entries(lut));
+        let mut parts = Sequential { codes, long: Vec::new(), spans };
         if ac {
-            table.add_long_codes();
+            self.add_long_codes(&mut parts);
         }
-        Ok(table)
+        parts
     }
+
 
     /// Give each [`CODE_BITS`]-bit prefix that starts AC codes longer than
     /// that a second-level table, indexed by the bits up to the 16th.
-    fn add_long_codes(&mut self) {
+    fn add_long_codes(&self, parts: &mut Sequential) {
         let spare = 16 - CODE_BITS;
         for prefix in 0..CODES {
-            if self.codes[prefix] != 0 {
+            if parts.codes[prefix] != 0 {
                 continue;
             }
             let mut next = [0u32; 1 << (16 - CODE_BITS)];
@@ -207,8 +209,8 @@ impl HuffTable {
                 }
             }
             if next.iter().any(|&e| e != 0) {
-                self.codes[prefix] = (self.long.len() as u32) << 8 | 128;
-                self.long.extend_from_slice(&next);
+                parts.codes[prefix] = (parts.long.len() as u32) << 8 | 128;
+                parts.long.extend_from_slice(&next);
             }
         }
     }
@@ -248,7 +250,7 @@ impl HuffTable {
         Ok(sym)
     }
 
-    /// The entry of [`HuffTable::codes`] for the code at the top of `buf`, for
+    /// The entry of [`Sequential::codes`] for the code at the top of `buf`, for
     /// a code the table leaves at 0. `buf` holds at least 16 bits. A run of
     /// sixteen zeros comes back as [`RUN16`] and the code length.
     ///
@@ -294,6 +296,33 @@ impl HuffTable {
     }
 }
 
+/// [`HuffTable::fast_ac`] of a table, built code by code. A code of `len`
+/// bits and magnitude size `size` that fit [`LOOKAHEAD`] bits together owns
+/// `2^size` runs of patterns, one per magnitude, each filled with that
+/// magnitude's entry. Every other pattern is 0.
+fn fast_entries(counts: &[u8; 16], values: &[u8; 256]) -> Box<[i32; LUT]> {
+    let mut fast = Box::new([0i32; LUT]);
+    let (mut code, mut k) = (0u32, 0usize);
+    for len in 1..=LOOKAHEAD {
+        for _ in 0..counts[len as usize - 1] {
+            let sym = values[k];
+            let (run, size) = (u32::from(sym >> 4), u32::from(sym & 15));
+            if size != 0 && len + size <= LOOKAHEAD {
+                let free = LOOKAHEAD - len - size;
+                for raw in 0..1u32 << size {
+                    let start = ((code << size | raw) << free) as usize;
+                    let entry = extend(raw, size) << 16 | (run << 8) as i32 | (len + size) as i32;
+                    fast[start..start + (1 << free)].fill(entry);
+                }
+            }
+            code += 1;
+            k += 1;
+        }
+        code <<= 1;
+    }
+    fast
+}
+
 /// How far an end of block moves along the zig-zag order. It passes every
 /// coefficient, and every last coefficient taken with its end of block (see
 /// [`LAST_MOVE`]), even one that runs past the last position.
@@ -310,7 +339,7 @@ const RUN16_SYMBOL: u8 = 0xF0;
 /// code length in the low six bits.
 pub(crate) const RUN16: u32 = 1 << 6;
 
-/// The [`HuffTable::codes`] entry of a DC code of `len` bits for magnitude
+/// The [`Sequential::codes`] entry of a DC code of `len` bits for magnitude
 /// category `size` (at most 16). The fields are
 ///
 /// - bits 0 to 5, the bits the code consumes, magnitude included;
@@ -324,7 +353,7 @@ pub(crate) fn packed_dc(len: u32, size: u8) -> u32 {
     (len + size) | len << 8 | (63 - size) << 16
 }
 
-/// The [`HuffTable::codes`] entry of an AC code of `len` bits for symbol
+/// The [`Sequential::codes`] entry of an AC code of `len` bits for symbol
 /// `sym`, other than a run of sixteen zeros. The fields are those of
 /// [`packed_dc`] but for
 ///
@@ -342,7 +371,7 @@ pub(crate) fn packed_ac(len: u32, sym: u8) -> u32 {
     (len + size) | len << 8 | (64 - size) << 16 | (run + 1) << 24
 }
 
-/// The [`HuffTable::spans`] of an AC table whose [`HuffTable::lut`] is `lut`.
+/// The [`Sequential::spans`] of an AC table whose [`HuffTable::lut`] is `lut`.
 /// Each entry holds eight bytes, as follows.
 ///
 /// - 0: the bits the span consumes, or 0 for a pattern the span does not
@@ -481,7 +510,7 @@ mod tests {
         let tables = [(&AC_LUMA_BITS, &AC_LUMA_VALS[..]), (&AC_CHROMA_BITS, &AC_CHROMA_VALS[..]), (&wide_bits, &wide_vals[..])];
         for (bits, vals) in tables {
             let t = HuffTable::new(bits, vals, true).unwrap();
-            let spans = t.spans.as_deref().unwrap();
+            let spans = t.sequential().spans.as_deref().unwrap();
             let (mut pairs, mut ends) = (0, 0);
             for (pattern, s) in spans.iter().enumerate() {
                 for tail in [0u64, u64::MAX, 0x5A5A_5A5A_5A5A_5A5A] {
@@ -535,4 +564,49 @@ mod tests {
         assert_eq!(extend(0b100, 3), 4);
         assert_eq!(extend(0, 0), 0);
     }
+    #[test]
+    fn fast_entries_match_a_walk_over_the_patterns() {
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let (tables, mut built) = (if cfg!(miri) { 20 } else { 3000 }, 0);
+        for _ in 0..tables {
+            // A random table: per length, a count the codes of that length
+            // leave room for, keeping one code free so no code is all ones.
+            let mut counts = [0u8; 16];
+            let (mut room, mut total) = (2u64, 0usize);
+            for count in counts.iter_mut() {
+                let most = (room - 1).min(255 - total as u64).min(40);
+                let n = if most == 0 { 0 } else { next() % (most + 1) };
+                *count = n as u8;
+                total += n as usize;
+                room = (room - n) * 2;
+            }
+            if total == 0 {
+                continue;
+            }
+            let symbols: Vec<u8> = (0..total).map(|_| next() as u8).collect();
+            let t = HuffTable::new(&counts, &symbols, true).unwrap();
+            built += 1;
+            let fast = t.fast_ac.as_deref().unwrap();
+            for (pattern, &e) in t.lut.iter().enumerate() {
+                let len = u32::from(e & 63);
+                let sym = (e >> 8) as u8;
+                let (run, size) = (u32::from(sym >> 4), u32::from(sym & 15));
+                let want = if len == 0 || size == 0 || len + size > LOOKAHEAD {
+                    0
+                } else {
+                    let raw = (pattern as u32 >> (LOOKAHEAD - len - size)) & ((1 << size) - 1);
+                    extend(raw, size) << 16 | (run << 8) as i32 | (len + size) as i32
+                };
+                assert_eq!(fast[pattern], want, "pattern {pattern:b} counts {counts:?}");
+            }
+        }
+        assert!(3 * built > 2 * tables, "{built} of {tables} tables");
+    }
+
 }

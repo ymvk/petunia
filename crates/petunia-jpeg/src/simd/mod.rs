@@ -6,15 +6,13 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! The IDCT and colour conversion, in vector form where the CPU has one.
+//! The IDCT, the 2x chroma upsampling filters and colour conversion, in vector
+//! form where the CPU has one.
 //!
 //! aarch64 always has NEON; x86_64 uses AVX2 when the CPU reports it. A vector
 //! kernel does the whole block, or a prefix of the row, and the scalar twin
 //! does the rest, so each function here gives exactly the scalar result.
 //! Building with `--cfg petunia_force_scalar` keeps every call scalar.
-//!
-//! Upsampling has no kernel. The compiler vectorises the scalar loops, and
-//! hand-written ones measured no faster.
 
 use crate::color;
 use std::mem::MaybeUninit;
@@ -56,6 +54,112 @@ mod vector {
     pub(crate) fn upsample_h2_pairs(_: &[u8], _: usize, _: usize, _: &mut [u8]) -> usize {
         0
     }
+    pub(crate) fn settle(_: &mut [i16; 64], _: &super::Corrections) -> bool {
+        false
+    }
+    pub(crate) fn idct_row_coded(_: &[[i16; 64]], _: &[u64], _: &[i32; 64], _: bool, _: &mut [u8], _: usize) -> bool {
+        false
+    }
+}
+
+/// The correction bits of a progressive refinement for one block, laid out
+/// for a vector kernel that finds each coefficient's own bit by table
+/// lookups, a lane per coefficient in natural order.
+///
+/// A coefficient at zigzag position `z` is the `r`th prior one, `r` counting
+/// the prior positions below `z`. Those are the ones in the bytes of `prior`
+/// below byte `z / 8`, which `before` counts, and the ones below bit `z % 8`
+/// of that byte. Its bit is bit `7 - r % 8` of byte `r / 8` of `bits`, which
+/// is 0 from the `taken`th on.
+pub(crate) struct Corrections {
+    /// The prior positions, those earlier scans made nonzero, a bit each in
+    /// zigzag order, as eight bytes.
+    pub(crate) prior: u64,
+    /// Per byte of `prior`, how many prior positions the bytes below it hold.
+    pub(crate) before: u64,
+    /// The bits, the first taken in the top bit of byte 0 and on from there.
+    pub(crate) bits: u64,
+    /// The magnitude bit the refinement codes.
+    pub(crate) bit: i16,
+}
+
+impl Corrections {
+    /// The corrections of the first `taken` prior positions (1 to 63), whose
+    /// bits are the low `taken` bits of `gathered`, the first taken highest.
+    #[inline(always)]
+    pub(crate) fn new(prior: u64, gathered: u64, taken: u32, bit: i16) -> Corrections {
+        const ONES: u64 = 0x0101_0101_0101_0101;
+        let pairs = prior - ((prior >> 1) & 0x5555_5555_5555_5555);
+        let quads = (pairs & 0x3333_3333_3333_3333) + ((pairs >> 2) & 0x3333_3333_3333_3333);
+        let counts = (quads + (quads >> 4)) & 0x0F0F_0F0F_0F0F_0F0F;
+        // Running sums, shifted a byte up so each byte counts those below it.
+        let before = counts.wrapping_mul(ONES) << 8;
+        Corrections { prior, before, bits: (gathered << (64 - taken)).swap_bytes(), bit }
+    }
+}
+
+/// Per coefficient in natural order, the byte of a zigzag mask that holds its
+/// position, the bits of that byte below its position, and its own bit.
+#[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code, reason = "only the vector kernels read them"))]
+pub(crate) struct RankTables {
+    pub(crate) byte: [u8; 64],
+    pub(crate) below: [u8; 64],
+    pub(crate) own: [u8; 64],
+}
+
+#[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code, reason = "only the vector kernels read them"))]
+pub(crate) static RANK_TABLES: RankTables = {
+    let mut t = RankTables { byte: [0; 64], below: [0; 64], own: [0; 64] };
+    let mut z = 0;
+    while z < 64 {
+        let i = crate::markers::UNZIGZAG[z];
+        t.byte[i] = (z / 8) as u8;
+        t.own[i] = 1 << (z % 8);
+        t.below[i] = t.own[i] - 1;
+        z += 1;
+    }
+    t
+};
+
+/// Raise each coefficient of `blk` (natural order) that `c` gives a 1 bit and
+/// whose bit `c.bit` is clear, by `c.bit` away from zero, where a vector
+/// kernel can; `false` leaves it to the caller's scalar loop. The coefficients
+/// at the prior positions are not zero, as a block's fill keeps them.
+#[inline]
+pub(crate) fn settle(blk: &mut [i16; 64], c: &Corrections) -> bool {
+    vector::settle(blk, c)
+}
+
+/// Zigzag positions whose coefficient lies in rows 4 to 7, and those in
+/// columns 4 to 7. A block's fill against them gives the shape the transforms
+/// take.
+#[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code, reason = "only the vector kernels read them"))]
+pub(crate) const LOWER_ROWS: u64 = zigzag_where(32);
+#[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code, reason = "only the vector kernels read them"))]
+pub(crate) const RIGHT_COLUMNS: u64 = zigzag_where(4);
+
+/// The zigzag positions whose natural index has bit `b` set.
+const fn zigzag_where(b: usize) -> u64 {
+    let (mut m, mut k) = (0u64, 0);
+    while k < 64 {
+        if crate::markers::UNZIGZAG[k] & b != 0 {
+            m |= 1 << k;
+        }
+        k += 1;
+    }
+    m
+}
+
+/// [`idct`] of a row of blocks of coded coefficients, each dequantised first
+/// by `q` with a wrapping 32-bit multiply, [`idct_chroma`]'s choice of passes
+/// when `sparse`, block `k` making samples `8 * k` to `8 * k + 7` of `out`'s
+/// eight rows. A block whose fill says it has no AC coefficient takes
+/// [`crate::idct::dc_only`] of its dequantised DC coefficient. `false` when no
+/// vector kernel does it. One call does the row, from the blocks' 16-bit
+/// store to the samples, so no block pays for a call or a check of the CPU.
+#[inline]
+pub(crate) fn idct_row_coded(blocks: &[[i16; 64]], fills: &[u64], q: &[i32; 64], sparse: bool, out: &mut [u8], stride: usize) -> bool {
+    vector::idct_row_coded(blocks, fills, q, sparse, out, stride)
 }
 
 /// [`crate::idct::idct`].
@@ -76,32 +180,43 @@ pub(crate) struct Quantiser {
     pub(crate) ac: [i32; 64],
     /// For the 16-bit AVX2 form, the table as word pairs of rows (0, 4),
     /// (2, 6), (1, 7), (3, 5), then (0, 2) and (1, 3) for a block whose rows 4
-    /// to 7 are zero, lane `k` holding column `k` of the first row and then of
-    /// the second.
+    /// to 7 are zero, lane `k` holding column `COLUMN_ORDER[k]` of the first
+    /// row and then of the second; and last rows 0 and 2, then 1 and 3, once
+    /// more, for a block whose coefficients lie in rows 0 to 3 and columns 0 to
+    /// 3, lane `k` holding column `COLUMN_ORDER[k % 4]`, so that each 128-bit
+    /// lane carries columns 0 to 3.
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code, reason = "only the AVX2 kernel reads it"))]
-    pub(crate) vector_table: [[i16; 16]; 6],
+    pub(crate) vector_table: [[i16; 16]; 8],
     /// Laid out as `vector_table`, the largest coded magnitude whose product
     /// stays within [`crate::idct::NARROW`], so that one 16-bit comparison
     /// proves the products exact; 65535 for a quantiser of 0, whose products
     /// are 0.
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code, reason = "only the AVX2 kernel reads it"))]
-    pub(crate) vector_bounds: [[u16; 16]; 6],
+    pub(crate) vector_bounds: [[u16; 16]; 8],
 }
+
+/// The columns of a block across the eight lanes of the 16-bit AVX2 form. Each
+/// 128-bit lane holds its even columns ahead of its odd ones, so that packing
+/// two rows of 32-bit values leaves columns 0 and 2, 1 and 3, 4 and 6, and 5
+/// and 7 of each row side by side as word pairs.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code, reason = "only the AVX2 kernel reads it"))]
+pub(crate) const COLUMN_ORDER: [usize; 8] = [0, 2, 1, 3, 4, 6, 5, 7];
 
 impl Quantiser {
     /// The quantiser of table `qt` (natural order, each entry 0 to 65535).
     pub(crate) const fn new(qt: &[i32; 64]) -> Self {
         let mut ac = *qt;
         ac[0] = 1;
-        let row_pairs = [(0, 4), (2, 6), (1, 7), (3, 5), (0, 2), (1, 3)];
-        let mut vector_table = [[0i16; 16]; 6];
-        let mut vector_bounds = [[0u16; 16]; 6];
+        let row_pairs = [(0, 4), (2, 6), (1, 7), (3, 5), (0, 2), (1, 3), (0, 2), (1, 3)];
+        let mut vector_table = [[0i16; 16]; 8];
+        let mut vector_bounds = [[0u16; 16]; 8];
         let mut i = 0;
         while i < row_pairs.len() {
             let mut w = 0;
             while w < 16 {
                 let row = if w % 2 == 0 { row_pairs[i].0 } else { row_pairs[i].1 };
-                let q = ac[row * 8 + w / 2];
+                let col = COLUMN_ORDER[if i >= 6 { w / 2 % 4 } else { w / 2 }];
+                let q = ac[row * 8 + col];
                 // A quantiser past 16 bits has a bound of 0, which only a zero
                 // meets, so its wrapped word multiplies nothing.
                 vector_table[i][w] = q as i16;
@@ -192,6 +307,14 @@ pub(crate) fn entropy<A, B, R, F: FnOnce(A, B) -> R>(a: A, b: B, f: F) -> R {
         return bits::run(a, b, f);
     }
     f(a, b)
+}
+
+/// Whether the CPU has BMI1, BMI2 and LZCNT, for a caller that compiles a body
+/// of its own with them.
+#[cfg(all(target_arch = "x86_64", not(petunia_force_scalar)))]
+#[inline]
+pub(crate) fn bits_available() -> bool {
+    bits::available()
 }
 
 #[cfg(all(target_arch = "x86_64", not(petunia_force_scalar)))]
@@ -475,4 +598,56 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn idct_row_coded_matches_the_scalar_transform() {
+        for seed in 0..if cfg!(miri) { 30 } else { 4000u64 } {
+            let b = bytes(seed, 4096);
+            let n = 1 + (b[0] % 9) as usize;
+            let sparse = b[1].is_multiple_of(2);
+            let mut q = [0i32; 64];
+            for (k, v) in q.iter_mut().enumerate() {
+                *v = i32::from(b[2 + k] % 40) + if seed % 7 == 0 { 600 } else { 1 };
+            }
+            let mut blocks = vec![[0i16; 64]; n];
+            let mut fills = vec![0u64; n];
+            for (j, (blk, rec)) in blocks.iter_mut().zip(&mut fills).enumerate() {
+                let kind = b[100 + j] % 4;
+                let scale = [3i32, 40, 400, 9000][usize::from(b[110 + j] % 4)];
+                for z in 0..64usize {
+                    let i = crate::markers::UNZIGZAG[z];
+                    let inside = i % 8 < 4 && i / 8 < 4;
+                    let keep = match kind {
+                        0 => z == 0,
+                        1 => inside && b[200 + 64 * j + z].is_multiple_of(3),
+                        _ => b[200 + 64 * j + z].is_multiple_of(3),
+                    };
+                    if keep {
+                        let raw = i32::from(i16::from_le_bytes([b[800 + 128 * j + 2 * z % 128], b[801 + 128 * j + 2 * z % 128]]));
+                        blk[i] = (raw % scale) as i16;
+                        if blk[i] != 0 && z != 0 {
+                            *rec |= 1 << z;
+                        }
+                    }
+                }
+            }
+            let stride = 8 * n + 5;
+            let mut got = vec![0u8; 7 * stride + 8 * n];
+            let mut want = got.clone();
+            for (j, (blk, &rec)) in blocks.iter().zip(&fills).enumerate() {
+                let mut d = [0i32; 64];
+                for ((o, &x), &m) in d.iter_mut().zip(blk).zip(&q) {
+                    *o = i32::from(x).wrapping_mul(m);
+                }
+                if rec == 0 {
+                    crate::idct::dc_only(d[0], &mut want[8 * j..], stride);
+                } else {
+                    crate::idct::idct(&mut d, &mut want[8 * j..], stride);
+                }
+            }
+            if idct_row_coded(&blocks, &fills, &q, sparse, &mut got, stride) {
+                assert_eq!(got, want, "seed {seed}");
+            }
+        }
+    }
+
 }

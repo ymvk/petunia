@@ -444,7 +444,7 @@ fn whole_in_bands(tables: &[u8], body: &[u8], channels: Channels, max_dim: usize
         _ => return None,
     };
     let (w, h) = (usize::from(info.width), usize::from(info.height));
-    if info.precision != 8 || w == 0 || h == 0 || w.max(h) > max_dim {
+    if info.precision != 8 || w == 0 || h == 0 || w.max(h) > max_dim || !splits(&info, 0, h) {
         return None;
     }
     let mut pixels = frame(w * h * n);
@@ -453,6 +453,15 @@ fn whole_in_bands(tables: &[u8], body: &[u8], channels: Channels, max_dim: usize
     rows_in_bands(tables, body, channels, max_dim, &info, src, &mut rows, budget)?;
     drop(rows);
     Array::from_raw(pixels, [1, 1, h as u32, w as u32, n as u32], ChannelStorage::Interleaved, SampleType::U8).ok()
+}
+
+/// Whether `rows` rows of the tile `info` describes, from row `y0`, split into
+/// at least two bands. They do when the tile restarts a whole number of times
+/// a row of MCUs and the rows span two bands of
+/// [`partial::JpegInfo::band_least`] MCU rows each.
+fn splits(info: &partial::JpegInfo, y0: usize, rows: usize) -> bool {
+    let step = info.mcu_h as usize;
+    info.restarts_per_row().is_some() && (y0 % step + rows).div_ceil(step) >= 2 * info.band_least(0) as usize
 }
 
 /// Decode `src` of the tile `info` describes into `rows`, one for each row of
@@ -469,19 +478,15 @@ fn rows_in_bands(
     rows: &mut [&mut [u8]],
     budget: usize,
 ) -> Option<(u32, u32)> {
-    info.restarts_per_row()?;
     let (width, height) = (u32::from(info.width), u32::from(info.height));
     let (x1, y1) = (src.x1.min(width), src.y1.min(height));
-    if src.x0 >= x1 || src.y0 >= y1 {
+    if src.x0 >= x1 || src.y0 >= y1 || !splits(info, src.y0 as usize, (y1 - src.y0) as usize) {
         return None;
     }
     let step = info.mcu_h as usize;
     let lead = src.y0 as usize % step;
     let least = info.band_least(0) as usize;
     let inside = &mut rows[..(y1 - src.y0) as usize];
-    if (lead + inside.len()).div_ceil(step) < 2 * least {
-        return None;
-    }
     let parsed = if tables.is_empty() { None } else { Some(Tables::parse(tables).ok()?) };
     let starts = petunia_jpeg::restart_starts(body).ok()?;
     let opts = channels.options(max_dim);

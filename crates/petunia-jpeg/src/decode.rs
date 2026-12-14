@@ -37,7 +37,7 @@ thread_local! {
     static PLANE_POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
 }
 
-fn take_buf(n: usize) -> Vec<u8> {
+pub(crate) fn take_buf(n: usize) -> Vec<u8> {
     PLANE_POOL.with(|pool| {
         let mut pool = pool.borrow_mut();
         if let Some(pos) = pool.iter().position(|b| b.capacity() >= n) {
@@ -55,7 +55,7 @@ fn take_buf(n: usize) -> Vec<u8> {
     })
 }
 
-fn give_buf(b: Vec<u8>) {
+pub(crate) fn give_buf(b: Vec<u8>) {
     if b.capacity() == 0 || b.capacity() > POOL_MAX_BUF {
         return;
     }
@@ -410,17 +410,49 @@ impl Planes {
         }
     }
 
+    /// [`Planes::transform_coded`] of block row `by` of component `c` in MCU
+    /// row `my`, from its coded blocks `row` (the frame's columns, block 0
+    /// first) and their fills. The blocks the window reads go to a vector
+    /// kernel a row at a time where there is one.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn transform_row_coded(&mut self, c: usize, my: usize, by: usize, row: &[[i16; 64]], fills: &[u64], q: &[i32; 64], coef: &mut [i32; 64]) {
+        let sparse = c > 0 && self.convert == Convert::YccToRgb;
+        let slot = my & (self.slots - 1);
+        let p = &mut self.comps[c];
+        if !p.needed {
+            return;
+        }
+        let (b0, b1) = (p.blocks.0, p.blocks.1.min(row.len()));
+        if b0 >= b1 {
+            return;
+        }
+        if (p.bw, p.bh) == (8, 8) {
+            let start = by * 8 * p.stride + b0 * 8 - p.base;
+            if simd::idct_row_coded(&row[b0..b1], &fills[b0..b1], q, sparse, &mut p.planes[slot][start..], p.stride) {
+                return;
+            }
+        }
+        for bx in b0..b1 {
+            self.transform_coded(c, my, bx, by, &row[bx], q, fills[bx] != 0, coef);
+        }
+    }
+
     /// Transform block `(bx, by)` of component `c` in MCU row `my` into its
-    /// place in the plane. `bx` counts blocks across the frame, `by` blocks
-    /// down within the MCU row; `has_ac` says whether any AC coefficient was
-    /// coded. `coef` is clobbered.
-    pub(crate) fn transform(&mut self, c: usize, my: usize, bx: usize, by: usize, coef: &mut [i32; 64], has_ac: bool) {
+    /// place in the plane, from its coded coefficients `blk`, which `q`
+    /// dequantises, for a block [`Planes::transform_row_coded`] leaves to it.
+    /// `has_ac` says whether any AC coefficient was coded, and `coef` is
+    /// scratch.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn transform_coded(&mut self, c: usize, my: usize, bx: usize, by: usize, blk: &[i16; 64], q: &[i32; 64], has_ac: bool, coef: &mut [i32; 64]) {
+        let sparse = c > 0 && self.convert == Convert::YccToRgb;
         let p = &mut self.comps[c];
         let (bw, bh, width) = (p.bw, p.bh, p.stride);
         let out = &mut p.planes[my & (self.slots - 1)][by * bh * width + bx * bw - p.base..];
+        for ((o, &x), &m) in coef.iter_mut().zip(blk).zip(q) {
+            *o = i32::from(x).wrapping_mul(m);
+        }
         match ((bw, bh) == (8, 8), has_ac) {
-            // Chroma blocks are mostly zero, luma blocks mostly full.
-            (true, true) if c > 0 && self.convert == Convert::YccToRgb => simd::idct_chroma(coef, out, width),
+            (true, true) if sparse => simd::idct_chroma(coef, out, width),
             (true, true) => simd::idct(coef, out, width),
             (true, false) => idct::dc_only(coef[0], out, width),
             (false, _) => reduce::block(coef, has_ac, bw, bh, out, width),
@@ -603,8 +635,9 @@ impl<'a> Sequential<'a> {
             for (d, &s) in qt.iter_mut().zip(&q) {
                 *d = i32::from(s);
             }
-            let ac_spans = ac.spans.as_deref().ok_or(Error::Corrupt("AC table without its spans"))?;
-            let tables = Tables { dc, ac, dc_codes: &dc.codes, ac_codes: &ac.codes, ac_spans, ac_long: &ac.long };
+            let (dc_parts, ac_parts) = (dc.sequential(), ac.sequential());
+            let ac_spans = ac_parts.spans.as_deref().ok_or(Error::Corrupt("AC table without its spans"))?;
+            let tables = Tables { dc, ac, dc_codes: &dc_parts.codes, ac_codes: &ac_parts.codes, ac_spans, ac_long: &ac_parts.long };
             comps.push(SeqComp { qt, dc, ac, fast_ac, tables, pred: 0 });
         }
         let planes = Planes::new(frame, &g, convert, sink.x0, sink.x1, sink.shift);

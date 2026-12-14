@@ -54,6 +54,79 @@ unsafe fn idct_into(c: &[i32; 64], out: &mut [u8], stride: usize) {
     unsafe { store_block(&z, out, stride) }
 }
 
+/// [`super::idct_row_coded`], each block as [`idct_coded_into`] does it or a
+/// flat fill, in one body.
+pub(crate) fn idct_row_coded(blocks: &[[i16; 64]], fills: &[u64], q: &[i32; 64], sparse: bool, out: &mut [u8], stride: usize) -> bool {
+    if !available() {
+        return false;
+    }
+    assert!(fills.len() == blocks.len(), "a fill per block");
+    assert!(blocks.is_empty() || out.len() >= 7 * stride + 8 * blocks.len(), "a block past its plane");
+    // SAFETY: AVX2 is present, checked above, and `out` holds the row's
+    // blocks.
+    unsafe { idct_row_coded_into(blocks, fills, q, sparse, out, stride) };
+    true
+}
+
+/// # Safety
+///
+/// `out` must be valid for writes of `7 * stride + 8 * blocks.len()` bytes.
+#[target_feature(enable = "avx2")]
+unsafe fn idct_row_coded_into(blocks: &[[i16; 64]], fills: &[u64], q: &[i32; 64], sparse: bool, out: &mut [u8], stride: usize) {
+    for (k, (c, &fill)) in blocks.iter().zip(fills).enumerate() {
+        let at = &mut out[8 * k..];
+        if fill == 0 {
+            crate::idct::dc_only(i32::from(c[0]).wrapping_mul(q[0]), at, stride);
+        } else if sparse && fill & (super::LOWER_ROWS | super::RIGHT_COLUMNS) == 0 {
+            // A block coded only in rows 0 to 3 and columns 0 to 3, the usual
+            // chroma block, through the corner form once dequantised.
+            let mut d = [0i32; 64];
+            for ((to, from), m) in d.as_chunks_mut::<8>().0.iter_mut().zip(c.as_chunks::<8>().0).zip(q.as_chunks::<8>().0).take(4) {
+                // SAFETY: reads the eight `i16` of `from` and `i32` of `m`, and
+                // writes the eight `i32` of `to`.
+                unsafe {
+                    let v = _mm256_cvtepi16_epi32(_mm_loadu_si128(from.as_ptr().cast()));
+                    _mm256_storeu_si256(to.as_mut_ptr().cast(), _mm256_mullo_epi32(v, _mm256_loadu_si256(m.as_ptr().cast())));
+                }
+            }
+            match idct_rows_corner(&d, &super::UNIT) {
+                // SAFETY: `at` holds this block's eight rows, as the caller vouches.
+                Some(z) => unsafe { store_rows(&z, &CORNER_ROWS_BY_LANE, at, stride) },
+                // SAFETY: as above.
+                None => unsafe { idct_coded_into(c, q, sparse, at, stride) },
+            }
+        } else {
+            // SAFETY: `at` holds this block's eight rows, as the caller vouches.
+            unsafe { idct_coded_into(c, q, sparse, at, stride) };
+        }
+    }
+}
+
+/// A block of coded coefficients `c` dequantised by `q` with a wrapping 32-bit
+/// multiply, then [`idct_into`]'s passes, or [`idct_sparse_into`]'s when
+/// `sparse`, and the store, in one body, so the dequantised block never goes
+/// through memory.
+///
+/// # Safety
+///
+/// `out` must be valid for writes of `7 * stride + 8` bytes.
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn idct_coded_into(c: &[i16; 64], q: &[i32; 64], sparse: bool, out: &mut [u8], stride: usize) {
+    let mut d = [0i32; 64];
+    for ((to, from), m) in d.as_chunks_mut::<8>().0.iter_mut().zip(c.as_chunks::<8>().0).zip(q.as_chunks::<8>().0) {
+        // SAFETY: reads the eight `i16` of `from` and `i32` of `m`, and writes
+        // the eight `i32` of `to`.
+        unsafe {
+            let v = _mm256_cvtepi16_epi32(_mm_loadu_si128(from.as_ptr().cast()));
+            _mm256_storeu_si256(to.as_mut_ptr().cast(), _mm256_mullo_epi32(v, _mm256_loadu_si256(m.as_ptr().cast())));
+        }
+    }
+    let z = idct_rows_narrow(&d).unwrap_or_else(|| if sparse { idct_rows_sparse(&d) } else { idct_rows(&d) });
+    // SAFETY: as the caller vouches.
+    unsafe { store_block(&z, out, stride) }
+}
+
 /// [`idct`] taking a cheaper pass where the bottom half of the block's rows
 /// (coefficient rows 4 to 7) or the right half of its columns is zero, the
 /// usual shape of a chroma block.
@@ -267,6 +340,45 @@ fn interleave_rows(a: __m256i, b: __m256i) -> __m256i {
     _mm256_shuffle_epi8(_mm256_packs_epi32(a, b), m)
 }
 
+/// [`interleave_rows`] with the columns across the lanes in
+/// [`super::COLUMN_ORDER`]. Each 128-bit lane holds the word pairs of its even
+/// columns, then those of its odd ones.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn interleave_rows_ordered(a: __m256i, b: __m256i) -> __m256i {
+    let m = _mm256_setr_epi8(0, 1, 8, 9, 4, 5, 12, 13, 2, 3, 10, 11, 6, 7, 14, 15, 0, 1, 8, 9, 4, 5, 12, 13, 2, 3, 10, 11, 6, 7, 14, 15);
+    _mm256_shuffle_epi8(_mm256_packs_epi32(a, b), m)
+}
+
+/// Four 32-bit values in each 128-bit lane, two from `a` and then two from
+/// `b`, which `M` selects as `_mm256_shuffle_ps` does.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn pick_dwords<const M: i32>(a: __m256i, b: __m256i) -> __m256i {
+    _mm256_castps_si256(_mm256_shuffle_ps::<M>(_mm256_castsi256_ps(a), _mm256_castsi256_ps(b)))
+}
+
+/// [`pass_narrow`] on inputs paired among 0 to 3 and among 4 to 7. In each lane
+/// `cols02` holds inputs 0 and 2 as a word pair, `cols46` inputs 4 and 6,
+/// `cols13` 1 and 3, and `cols57` 5 and 7. Its factors are [`pass_narrow`]'s grouped by
+/// these pairs, so the sums are the same.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn pass_narrow_paired(cols02: __m256i, cols46: __m256i, cols13: __m256i, cols57: __m256i, bias: i32) -> [__m256i; 8] {
+    use crate::idct::{FLIPPED_FACTORS, SHARED_FACTORS};
+    let b = _mm256_set1_epi32(bias);
+    let mut out = [_mm256_setzero_si256(); 8];
+    for i in 0..4 {
+        let [(s0, s4), (s2, s6)] = SHARED_FACTORS[i];
+        let [(f1, f7), (f3, f5)] = FLIPPED_FACTORS[i];
+        let s = add(add(_mm256_madd_epi16(cols02, pair(s0, s2)), _mm256_madd_epi16(cols46, pair(s4, s6))), b);
+        let f = add(_mm256_madd_epi16(cols13, pair(f1, f3)), _mm256_madd_epi16(cols57, pair(f5, f7)));
+        out[i] = add(s, f);
+        out[7 - i] = sub(s, f);
+    }
+    out
+}
+
 /// [`idct_rows`] in 16-bit lanes, or `None` when a coefficient lies outside
 /// `±NARROW` ([`crate::idct::NARROW`]), past which 16 bits would not hold the
 /// column pass's output. Within it the passes make [`idct_rows`]'s values.
@@ -333,7 +445,12 @@ fn idct_rows_quant(c: &[i32; 64], q: &super::Quantiser, bottom: bool, right: boo
     // its product, which the bound keeps within 16 bits.
     let (w, b) = (&q.vector_table, &q.vector_bounds);
     let mut y = if bottom {
-        let p = [interleave_rows(x[0], x[4]), interleave_rows(x[2], x[6]), interleave_rows(x[1], x[7]), interleave_rows(x[3], x[5])];
+        let p = [
+            interleave_rows_ordered(x[0], x[4]),
+            interleave_rows_ordered(x[2], x[6]),
+            interleave_rows_ordered(x[1], x[7]),
+            interleave_rows_ordered(x[3], x[5]),
+        ];
         let over = _mm256_or_si256(
             _mm256_or_si256(beyond(p[0], &b[0]), beyond(p[1], &b[1])),
             _mm256_or_si256(beyond(p[2], &b[2]), beyond(p[3], &b[3])),
@@ -349,7 +466,7 @@ fn idct_rows_quant(c: &[i32; 64], q: &super::Quantiser, bottom: bool, right: boo
             512,
         )
     } else {
-        let (rows02, rows13) = (interleave_rows(x[0], x[2]), interleave_rows(x[1], x[3]));
+        let (rows02, rows13) = (interleave_rows_ordered(x[0], x[2]), interleave_rows_ordered(x[1], x[3]));
         let over = _mm256_or_si256(beyond(rows02, &b[4]), beyond(rows13, &b[5]));
         if _mm256_testz_si256(over, over) == 0 {
             return None;
@@ -359,40 +476,93 @@ fn idct_rows_quant(c: &[i32; 64], q: &super::Quantiser, bottom: bool, right: boo
     for v in &mut y {
         *v = _mm256_srai_epi32::<10>(*v);
     }
-    // Rows, gathered as in `idct_rows_narrow`; with the right columns zero
-    // only the pairs (0, 2) and (1, 3) are needed.
+    // Rows. Packing two of the column pass's outputs pairs each row's columns
+    // 0 and 2, then 1 and 3, in the low lanes, and 4 and 6, then 5 and 7, in
+    // the high ones. Lanes swapped, rows 0 and 1 share registers with rows 4
+    // and 5, and rows 2 and 3 with 6 and 7, so one pick of 32-bit values per
+    // pair gathers it for all eight rows, lane `r` holding row `r`.
     let bias = 512 + 65536 + (128 << 17);
+    let p = [_mm256_packs_epi32(y[0], y[1]), _mm256_packs_epi32(y[2], y[3]), _mm256_packs_epi32(y[4], y[5]), _mm256_packs_epi32(y[6], y[7])];
+    let low01 = _mm256_permute2x128_si256::<0x20>(p[0], p[2]);
+    let low23 = _mm256_permute2x128_si256::<0x20>(p[1], p[3]);
     let mut z = if right {
-        let m = _mm256_setr_epi8(0, 1, 8, 9, 4, 5, 12, 13, 2, 3, 14, 15, 6, 7, 10, 11, 0, 1, 8, 9, 4, 5, 12, 13, 2, 3, 14, 15, 6, 7, 10, 11);
-        let mut r = [_mm256_setzero_si256(); 4];
-        for (j, v) in r.iter_mut().enumerate() {
-            *v = _mm256_shuffle_epi8(_mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_packs_epi32(y[j], y[j + 4])), m);
-        }
-        let (t0, t1) = (_mm256_unpacklo_epi32(r[0], r[1]), _mm256_unpackhi_epi32(r[0], r[1]));
-        let (t2, t3) = (_mm256_unpacklo_epi32(r[2], r[3]), _mm256_unpackhi_epi32(r[2], r[3]));
-        pass_narrow(
-            _mm256_unpacklo_epi64(t0, t2),
-            _mm256_unpackhi_epi64(t0, t2),
-            _mm256_unpacklo_epi64(t1, t3),
-            _mm256_unpackhi_epi64(t1, t3),
+        let high01 = _mm256_permute2x128_si256::<0x31>(p[0], p[2]);
+        let high23 = _mm256_permute2x128_si256::<0x31>(p[1], p[3]);
+        pass_narrow_paired(
+            pick_dwords::<0x88>(low01, low23),
+            pick_dwords::<0x88>(high01, high23),
+            pick_dwords::<0xDD>(low01, low23),
+            pick_dwords::<0xDD>(high01, high23),
             bias,
         )
     } else {
-        // Each row's words reordered to pairs (0, 2) and (1, 3).
-        let m = _mm256_setr_epi8(0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
-        let mut r = [_mm256_setzero_si256(); 4];
-        for (j, v) in r.iter_mut().enumerate() {
-            *v = _mm256_shuffle_epi8(_mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_packs_epi32(y[j], y[j + 4])), m);
-        }
-        let t0 = _mm256_unpacklo_epi32(r[0], r[1]);
-        let t2 = _mm256_unpacklo_epi32(r[2], r[3]);
-        pass_narrow4(_mm256_unpacklo_epi64(t0, t2), _mm256_unpackhi_epi64(t0, t2), bias)
+        pass_narrow4(pick_dwords::<0x88>(low01, low23), pick_dwords::<0xDD>(low01, low23), bias)
     };
     for v in &mut z {
         *v = _mm256_srai_epi32::<17>(*v);
     }
     Some(z)
 }
+
+/// [`idct_rows_quant`] for a block whose coded coefficients all lie in rows 0
+/// to 3 and columns 0 to 3, where columns 4 to 7 would leave four of the
+/// eight 32-bit lanes idle. Each 128-bit lane of an input carries columns 0
+/// to 3 of its rows instead, so one product gives two output rows of the
+/// column pass, one per 128-bit lane (rows 0 and 2, 7 and 5, 1 and 3, then 6
+/// and 4). The row pass then holds rows 0, 1, 6, 7, 2, 3, 4 and 5 in lane
+/// order, which [`CORNER_ROWS_BY_LANE`] tells the store. `None` as for
+/// [`idct_rows_quant`].
+#[target_feature(enable = "avx2")]
+#[inline]
+fn idct_rows_corner(c: &[i32; 64], q: &super::Quantiser) -> Option<[__m256i; 8]> {
+    use crate::idct::{FLIPPED_FACTORS, SHARED_FACTORS};
+    let rows = c.as_chunks::<8>().0;
+    // Columns 0 to 3 of row `r` in both 128-bit lanes.
+    // SAFETY: reads the first four `i32` of the row, 16 bytes.
+    let cols03 = |r: usize| _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(rows[r].as_ptr().cast()) });
+    let (rows02, rows13) = (interleave_rows_ordered(cols03(0), cols03(2)), interleave_rows_ordered(cols03(1), cols03(3)));
+    let (w, b) = (&q.vector_table, &q.vector_bounds);
+    let over = _mm256_or_si256(beyond(rows02, &b[6]), beyond(rows13, &b[7]));
+    if _mm256_testz_si256(over, over) == 0 {
+        return None;
+    }
+    let (in02, in13) = (_mm256_mullo_epi16(rows02, as_vector(&w[6])), _mm256_mullo_epi16(rows13, as_vector(&w[7])));
+    // The factors of output row `i` in the low 128-bit lane and of row `i + 2`
+    // in the high one.
+    let per_lane = |lo: __m256i, hi: __m256i| _mm256_permute2x128_si256::<0x30>(lo, hi);
+    let bias = _mm256_set1_epi32(512);
+    let mut y = [_mm256_setzero_si256(); 4];
+    for i in 0..2 {
+        let [(s0, _), (s2, _)] = SHARED_FACTORS[i];
+        let [(t0, _), (t2, _)] = SHARED_FACTORS[i + 2];
+        let [(f1, _), (f3, _)] = FLIPPED_FACTORS[i];
+        let [(g1, _), (g3, _)] = FLIPPED_FACTORS[i + 2];
+        let s = add(_mm256_madd_epi16(in02, per_lane(pair(s0, s2), pair(t0, t2))), bias);
+        let f = _mm256_madd_epi16(in13, per_lane(pair(f1, f3), pair(g1, g3)));
+        // Rows `i` and `i + 2`, then rows `7 - i` and `5 - i`, one per 128-bit
+        // lane.
+        y[i] = _mm256_srai_epi32::<10>(add(s, f));
+        y[2 + i] = _mm256_srai_epi32::<10>(sub(s, f));
+    }
+    // In each 128-bit lane, packing two rows pairs each row's columns 0 and 2,
+    // then 1 and 3. Picking the first pair of each row and then the second
+    // gathers them for all eight rows: rows 0 and 1, and 6 and 7, in the low
+    // lanes, rows 2 and 3, and 4 and 5, in the high ones.
+    let (low, high) = (_mm256_packs_epi32(y[0], y[1]), _mm256_packs_epi32(y[3], y[2]));
+    let mut z = pass_narrow4(pick_dwords::<0x88>(low, high), pick_dwords::<0xDD>(low, high), 512 + 65536 + (128 << 17));
+    for v in &mut z {
+        *v = _mm256_srai_epi32::<17>(*v);
+    }
+    Some(z)
+}
+
+/// The first of the two rows [`store_rows`] writes from lanes 0 and 1, 2 and
+/// 3, 4 and 5, then 6 and 7, after [`idct_rows_corner`].
+const CORNER_ROWS_BY_LANE: [usize; 4] = [0, 6, 2, 4];
+
+/// [`CORNER_ROWS_BY_LANE`] for [`idct_rows`] and its kin, whose lanes hold the
+/// rows in order.
+const ROWS_BY_LANE: [usize; 4] = [0, 2, 4, 6];
 
 /// Clamp the row pass's output `z` (register `k` holding output column `k`,
 /// lanes the rows) to bytes and store the block's eight rows, `stride` apart
@@ -405,6 +575,20 @@ fn idct_rows_quant(c: &[i32; 64], q: &super::Quantiser, bottom: bool, right: boo
 #[target_feature(enable = "avx2")]
 #[inline]
 unsafe fn store_block(z: &[__m256i; 8], out: &mut [u8], stride: usize) {
+    // SAFETY: as the caller vouches.
+    unsafe { store_rows(z, &ROWS_BY_LANE, out, stride) }
+}
+
+/// [`store_block`] for a row pass whose lanes hold the rows in another order.
+/// Lanes 0 and 1 write rows `first[0]` and `first[0] + 1`, lanes 2 and 3 rows
+/// `first[1]` and `first[1] + 1`, and so on.
+///
+/// # Safety
+///
+/// As [`store_block`], and each `first[k]` is 0, 2, 4 or 6.
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn store_rows(z: &[__m256i; 8], first: &[usize; 4], out: &mut [u8], stride: usize) {
     // Each 128-bit lane: columns 0 to 3 (then 4 to 7) of rows 0 to 3 (or 4
     // to 7), column by column.
     let left = _mm256_packus_epi16(_mm256_packs_epi32(z[0], z[1]), _mm256_packs_epi32(z[2], z[3]));
@@ -423,14 +607,13 @@ unsafe fn store_block(z: &[__m256i; 8], out: &mut [u8], stride: usize) {
     ];
     let p = out.as_mut_ptr();
     for (k, h) in row_pairs.into_iter().enumerate() {
-        // SAFETY: rows `2k` and `2k + 1`, 8 bytes each, within the
-        // `7 * stride + 8` bytes the caller vouches for. Rows have no
-        // alignment, so the second is an unaligned write of the high half,
-        // which `_mm_storeh_pd`'s `f64` pointer would claim is aligned.
+        // SAFETY: rows `first[k]` and `first[k] + 1`, at most row 7, 8 bytes
+        // each, within the `7 * stride + 8` bytes the caller vouches for. Both
+        // writes are unaligned, since a row may start at any byte.
         unsafe {
-            _mm_storel_epi64(p.add(2 * k * stride).cast(), h);
+            _mm_storel_epi64(p.add(first[k] * stride).cast(), h);
             let high = _mm_cvtsd_f64(_mm_unpackhi_pd(_mm_castsi128_pd(h), _mm_castsi128_pd(h)));
-            p.add((2 * k + 1) * stride).cast::<f64>().write_unaligned(high);
+            p.add((first[k] + 1) * stride).cast::<f64>().write_unaligned(high);
         }
     }
 }
@@ -444,8 +627,32 @@ pub(crate) fn idct_masked(c: &[i32; 64], used: usize, q: &super::Quantiser, out:
     }
     assert!(out.len() >= 7 * stride + 8, "a block past its plane");
     // SAFETY: AVX2 is present, checked above, and `out` holds the eight rows.
-    unsafe { idct_masked_into(c, used, q, out, stride) };
+    // A block coded only in rows 0 to 3 and columns 0 to 3 takes a body of its
+    // own, which leaves the other shapes' body as small as it was.
+    unsafe {
+        if used & (32 | 4) == 0 {
+            idct_corner_into(c, used, q, out, stride);
+        } else {
+            idct_masked_into(c, used, q, out, stride);
+        }
+    }
     true
+}
+
+/// [`idct_rows_corner`] and its store in one body compiled for AVX2, or
+/// [`idct_masked_into`] for a block the 16-bit form cannot prove exact.
+///
+/// # Safety
+///
+/// As [`idct_masked_into`].
+#[target_feature(enable = "avx2")]
+unsafe fn idct_corner_into(c: &[i32; 64], used: usize, q: &super::Quantiser, out: &mut [u8], stride: usize) {
+    match idct_rows_corner(c, q) {
+        // SAFETY: as the caller vouches.
+        Some(z) => unsafe { store_rows(&z, &CORNER_ROWS_BY_LANE, out, stride) },
+        // SAFETY: as the caller vouches.
+        None => unsafe { idct_masked_into(c, used, q, out, stride) },
+    }
 }
 
 /// The transform [`idct_masked`] picks and [`store_block`], in one body
@@ -844,3 +1051,65 @@ fn upsample_h2_pairs_avx2(input: &[u8], i0: usize, out: &mut [u8], n: usize) {
         done += 32;
     }
 }
+
+/// [`super::settle`], 32 coefficients at a time. Each one's rank among the
+/// prior positions comes from byte lookups and a nibble popcount, its
+/// correction bit from the bits by that rank, and the raise of the 1 bits is
+/// done across the 16-bit lanes.
+pub(crate) fn settle(blk: &mut [i16; 64], c: &super::Corrections) -> bool {
+    if !available() {
+        return false;
+    }
+    // SAFETY: AVX2 is present, checked above.
+    unsafe { settle_into(blk, c) };
+    true
+}
+
+#[target_feature(enable = "avx2")]
+fn settle_into(blk: &mut [i16; 64], c: &super::Corrections) {
+    let t = &super::RANK_TABLES;
+    let prior = _mm256_set1_epi64x(c.prior as i64);
+    let before = _mm256_set1_epi64x(c.before as i64);
+    let bits = _mm256_set1_epi64x(c.bits as i64);
+    let nibble_counts = _mm256_setr_epi8(0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4, 0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4);
+    let bit_of = _mm256_setr_epi8(
+        -128, 64, 32, 16, 8, 4, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, -128, 64, 32, 16, 8, 4, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+    );
+    let (low4, low3) = (_mm256_set1_epi8(15), _mm256_set1_epi8(7));
+    let step = _mm256_set1_epi16(c.bit);
+    for half in 0..2 {
+        // SAFETY: the loads read 32 bytes of the 64-byte tables.
+        let (byte, below, own) = unsafe {
+            (
+                _mm256_loadu_si256(t.byte.as_ptr().add(32 * half).cast()),
+                _mm256_loadu_si256(t.below.as_ptr().add(32 * half).cast()),
+                _mm256_loadu_si256(t.own.as_ptr().add(32 * half).cast()),
+            )
+        };
+        let k = _mm256_shuffle_epi8(prior, byte);
+        let lower = _mm256_and_si256(k, below);
+        let count = _mm256_add_epi8(
+            _mm256_shuffle_epi8(nibble_counts, _mm256_and_si256(lower, low4)),
+            _mm256_shuffle_epi8(nibble_counts, _mm256_and_si256(_mm256_srli_epi16::<4>(lower), low4)),
+        );
+        let rank = _mm256_add_epi8(count, _mm256_shuffle_epi8(before, byte));
+        let is_prior = _mm256_cmpeq_epi8(_mm256_and_si256(k, own), own);
+        let held = _mm256_shuffle_epi8(bits, _mm256_and_si256(_mm256_srli_epi16::<3>(rank), low3));
+        let which = _mm256_shuffle_epi8(bit_of, _mm256_and_si256(rank, low3));
+        let set = _mm256_cmpeq_epi8(_mm256_and_si256(held, which), which);
+        let lift = _mm256_and_si256(set, is_prior);
+        for (quarter, lanes) in [_mm256_castsi256_si128(lift), _mm256_extracti128_si256::<1>(lift)].into_iter().enumerate() {
+            let at = 32 * half + 16 * quarter;
+            // SAFETY: reads and writes 16 of the block's 64 coefficients.
+            unsafe {
+                let p = blk.as_mut_ptr().add(at).cast::<__m256i>();
+                let v = _mm256_loadu_si256(p);
+                // The step where the lane takes it and its bit is clear, given
+                // the coefficient's sign, which is never 0 at a prior position.
+                let up = _mm256_and_si256(_mm256_andnot_si256(v, step), _mm256_cvtepi8_epi16(lanes));
+                _mm256_storeu_si256(p, _mm256_add_epi16(v, _mm256_sign_epi16(up, v)));
+            }
+        }
+    }
+}
+

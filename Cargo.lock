@@ -3704,6 +3704,9 @@ dependencies = [
 [[package]]
 name = "petunia-jpeg"
 version = "0.1.2"
+dependencies = [
+ "petunia-kernels",
+]
 
 [[package]]
 name = "petunia-jpeg-xr"

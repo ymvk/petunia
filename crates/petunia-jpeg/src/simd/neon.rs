@@ -294,6 +294,77 @@ pub(crate) fn idct_masked(c: &[i32; 64], used: usize, q: &super::Quantiser, out:
     true
 }
 
+/// [`idct`] of a block from its 16-bit store, each row dequantised by `q` as
+/// it is loaded.
+fn full_coded(c: &[i16; 64], q: &[i32; 64], out: &mut [u8], stride: usize) {
+    assert!(out.len() >= 7 * stride + 8);
+    // SAFETY: the loads read rows of `c` and `q` inside their 64 entries, and
+    // `out` holds `7 * stride + 8` bytes as `store` requires.
+    unsafe {
+        let mut x = [V8::splat(0); 8];
+        for (k, v) in x.iter_mut().enumerate() {
+            let row = vld1q_s16(c.as_ptr().add(8 * k));
+            let (lo, hi) = (vmovl_s16(vget_low_s16(row)), vmovl_high_s16(row));
+            *v = V8(vmulq_s32(lo, vld1q_s32(q.as_ptr().add(8 * k))), vmulq_s32(hi, vld1q_s32(q.as_ptr().add(8 * k + 4))));
+        }
+        let mut y: [V8; 8] = pass(x, 512);
+        for v in &mut y {
+            *v = V8(vshrq_n_s32::<10>(v.0), vshrq_n_s32::<10>(v.1));
+        }
+        store(pass(t8(y), ROW_BIAS), out, stride);
+    }
+}
+
+/// [`idct_masked`] of a block coded only in rows 0 to 3 and columns 0 to 3,
+/// from its 16-bit store. Those sixteen coefficients are dequantised by `q` as
+/// they are loaded, then the passes run over four columns.
+fn corner_coded(c: &[i16; 64], q: &[i32; 64], out: &mut [u8], stride: usize) {
+    assert!(out.len() >= 7 * stride + 8);
+    // SAFETY: the loads read the first four entries of rows 0 to 3 of `c`
+    // and `q`, and `out` holds `7 * stride + 8` bytes as `store` requires.
+    unsafe {
+        let ld = |o: usize| V4(vmulq_s32(vmovl_s16(vld1_s16(c.as_ptr().add(o))), vld1q_s32(q.as_ptr().add(o))));
+        let left: [V4; 8] = pass4([ld(0), ld(8), ld(16), ld(24)], 512);
+        let y: [int32x4_t; 8] = left.map(|v| vshrq_n_s32::<10>(v.0));
+        let a = t4(y[0], y[1], y[2], y[3]);
+        let b = t4(y[4], y[5], y[6], y[7]);
+        let t = [V8(a[0], b[0]), V8(a[1], b[1]), V8(a[2], b[2]), V8(a[3], b[3])];
+        store(pass4(t, ROW_BIAS), out, stride);
+    }
+}
+
+/// [`super::idct_row_coded`], per block a flat fill, [`corner_coded`], the
+/// passes its fill's shape allows, or [`full_coded`]. Always done, so always
+/// `true`.
+pub(crate) fn idct_row_coded(blocks: &[[i16; 64]], fills: &[u64], q: &[i32; 64], sparse: bool, out: &mut [u8], stride: usize) -> bool {
+    for (k, (c, &fill)) in blocks.iter().zip(fills).enumerate() {
+        let at = &mut out[8 * k..];
+        if fill == 0 {
+            crate::idct::dc_only(i32::from(c[0]).wrapping_mul(q[0]), at, stride);
+        } else if sparse && fill & (super::LOWER_ROWS | super::RIGHT_COLUMNS) == 0 {
+            corner_coded(c, q, at, stride);
+        } else if sparse {
+            // The shape from the fill rather than from the coefficients: a
+            // coded zero stays zero once dequantised, so it covers them.
+            let used = 1 | usize::from(fill & super::LOWER_ROWS != 0) << 5 | usize::from(fill & super::RIGHT_COLUMNS != 0) << 2;
+            let mut d = [0i32; 64];
+            for ((to, from), m) in d.as_chunks_mut::<8>().0.iter_mut().zip(c.as_chunks::<8>().0).zip(q.as_chunks::<8>().0) {
+                // SAFETY: reads the eight `i16` of `from` and `i32` of `m`, and
+                // writes the eight `i32` of `to`.
+                unsafe {
+                    let v = vld1q_s16(from.as_ptr());
+                    vst1q_s32(to.as_mut_ptr(), vmulq_s32(vmovl_s16(vget_low_s16(v)), vld1q_s32(m.as_ptr())));
+                    vst1q_s32(to.as_mut_ptr().add(4), vmulq_s32(vmovl_high_s16(v), vld1q_s32(m.as_ptr().add(4))));
+                }
+            }
+            idct_masked(&d, used, &super::UNIT, at, stride);
+        } else {
+            full_coded(c, q, at, stride);
+        }
+    }
+    true
+}
+
 /// [`idct`] taking cheaper passes where the bottom half of the block's rows
 /// (coefficient rows 4 to 7) or the right half of its columns is zero, which
 /// is the common shape of a chroma block. Always done, so always `true`.
@@ -501,3 +572,46 @@ pub(crate) fn upsample_h2_pairs(input: &[u8], i0: usize, i1: usize, out: &mut [u
     }
     count
 }
+
+/// [`super::settle`], 16 coefficients at a time. Each one's rank among the
+/// prior positions comes from byte lookups and a byte popcount, its
+/// correction bit from the bits by that rank, and the raise of the 1 bits is
+/// done across the 16-bit lanes. Always done, so always `true`.
+pub(crate) fn settle(blk: &mut [i16; 64], c: &super::Corrections) -> bool {
+    // Miri has no NEON table lookup, so under it the scalar loop does the work.
+    if cfg!(miri) {
+        return false;
+    }
+    let t = &super::RANK_TABLES;
+    // SAFETY: register-only NEON arithmetic and lookups, the table loads read
+    // 16 bytes of the 64-byte tables, and the block loads and stores read and
+    // write 8 of its 64 coefficients.
+    unsafe {
+        let prior = vreinterpretq_u8_u64(vdupq_n_u64(c.prior));
+        let before = vreinterpretq_u8_u64(vdupq_n_u64(c.before));
+        let bits = vreinterpretq_u8_u64(vdupq_n_u64(c.bits));
+        let bit_of = vcombine_u8(vcreate_u8(0x0102_0408_1020_4080), vdup_n_u8(0));
+        let (low3, step) = (vdupq_n_u8(7), vdupq_n_s16(c.bit));
+        for sixteenth in 0..4 {
+            let at = 16 * sixteenth;
+            let byte = vld1q_u8(t.byte.as_ptr().add(at));
+            let k = vqtbl1q_u8(prior, byte);
+            let rank = vaddq_u8(vcntq_u8(vandq_u8(k, vld1q_u8(t.below.as_ptr().add(at)))), vqtbl1q_u8(before, byte));
+            let held = vqtbl1q_u8(bits, vshrq_n_u8::<3>(rank));
+            let which = vqtbl1q_u8(bit_of, vandq_u8(rank, low3));
+            let lift = vandq_u8(vtstq_u8(held, which), vtstq_u8(k, vld1q_u8(t.own.as_ptr().add(at))));
+            let lift = vreinterpretq_s8_u8(lift);
+            for (eighth, lanes) in [vmovl_s8(vget_low_s8(lift)), vmovl_high_s8(lift)].into_iter().enumerate() {
+                let p = blk.as_mut_ptr().add(at + 8 * eighth);
+                let v = vld1q_s16(p);
+                // The step where the lane takes it and its bit is clear, then
+                // negated for a negative coefficient.
+                let up = vandq_s16(vbicq_s16(step, v), lanes);
+                let away = vbslq_s16(vcltzq_s16(v), vnegq_s16(up), up);
+                vst1q_s16(p, vaddq_s16(v, away));
+            }
+        }
+    }
+    true
+}
+

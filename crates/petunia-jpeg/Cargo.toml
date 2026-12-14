@@ -10,6 +10,7 @@ repository.workspace = true
 description = "Pure-Rust JPEG decoder for the baseline, extended and progressive streams whole-slide formats store, with region and restart-segment decoding."
 
 [dependencies]
+petunia-kernels = { path = "../petunia-kernels", version = "0.1.2" }
 
 [lints.rust]
 # `--cfg petunia_force_scalar` turns the vector kernels off, to compare against them.

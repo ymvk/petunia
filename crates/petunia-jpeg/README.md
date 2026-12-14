@@ -48,4 +48,4 @@ let jpg = encode(&img.pixels, img.width, img.height, 3, &EncodeOptions { quality
 
 ## Dependencies
 
-None.
+`petunia-kernels`.
