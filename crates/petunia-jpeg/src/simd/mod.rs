@@ -57,7 +57,7 @@ mod vector {
     pub(crate) fn settle(_: &mut [i16; 64], _: &super::Corrections) -> bool {
         false
     }
-    pub(crate) fn idct_row_coded(_: &[[i16; 64]], _: &[u64], _: &[i32; 64], _: bool, _: &mut [u8], _: usize) -> bool {
+    pub(crate) fn idct_row_coded(_: &[[i16; 64]], _: &[u64], _: &super::Quantiser, _: bool, _: &mut [u8], _: usize) -> bool {
         false
     }
 }
@@ -151,22 +151,24 @@ const fn zigzag_where(b: usize) -> u64 {
 }
 
 /// [`idct`] of a row of blocks of coded coefficients, each dequantised first
-/// by `q` with a wrapping 32-bit multiply, [`idct_chroma`]'s choice of passes
-/// when `sparse`, block `k` making samples `8 * k` to `8 * k + 7` of `out`'s
-/// eight rows. A block whose fill says it has no AC coefficient takes
+/// by `q` (made by [`Quantiser::coded`]) with a wrapping 32-bit multiply,
+/// through the passes its fill's shape allows (the NEON kernel takes the full
+/// passes for a block unless `sparse`), block `k` making samples `8 * k` to
+/// `8 * k + 7` of `out`'s eight rows. A block whose fill says it has no AC coefficient takes
 /// [`crate::idct::dc_only`] of its dequantised DC coefficient. `false` when no
 /// vector kernel does it. One call does the row, from the blocks' 16-bit
 /// store to the samples, so no block pays for a call or a check of the CPU.
 #[inline]
-pub(crate) fn idct_row_coded(blocks: &[[i16; 64]], fills: &[u64], q: &[i32; 64], sparse: bool, out: &mut [u8], stride: usize) -> bool {
+pub(crate) fn idct_row_coded(blocks: &[[i16; 64]], fills: &[u64], q: &Quantiser, sparse: bool, out: &mut [u8], stride: usize) -> bool {
     vector::idct_row_coded(blocks, fills, q, sparse, out, stride)
 }
 
-/// [`crate::idct::idct`].
+/// [`crate::idct::idct`], leaving `c` as it was. The scalar twin transforms in
+/// place, so it works on a copy.
 #[inline]
-pub(crate) fn idct(c: &mut [i32; 64], out: &mut [u8], stride: usize) {
+pub(crate) fn idct(c: &[i32; 64], out: &mut [u8], stride: usize) {
     if !vector::idct(c, out, stride) {
-        crate::idct::idct(c, out, stride);
+        crate::idct::idct(&mut c.clone(), out, stride);
     }
 }
 
@@ -176,7 +178,8 @@ pub(crate) fn idct(c: &mut [i32; 64], out: &mut [u8], stride: usize) {
 /// spends no multiply on a coefficient, and a vector transform dequantises
 /// eight or sixteen at a time.
 pub(crate) struct Quantiser {
-    /// The table in natural order, with 1 at the DC position.
+    /// The table in natural order, with 1 at the DC position, or the table's
+    /// own DC quantiser for [`Quantiser::coded`].
     pub(crate) ac: [i32; 64],
     /// For the 16-bit AVX2 form, the table as word pairs of rows (0, 4),
     /// (2, 6), (1, 7), (3, 5), then (0, 2) and (1, 3) for a block whose rows 4
@@ -205,8 +208,20 @@ pub(crate) const COLUMN_ORDER: [usize; 8] = [0, 2, 1, 3, 4, 6, 5, 7];
 impl Quantiser {
     /// The quantiser of table `qt` (natural order, each entry 0 to 65535).
     pub(crate) const fn new(qt: &[i32; 64]) -> Self {
+        Self::with_dc(qt, 1)
+    }
+
+    /// The quantiser of table `qt` for blocks whose DC coefficient comes as
+    /// coded too, as a progressive frame's store keeps it, so that `ac` is the
+    /// whole table.
+    pub(crate) const fn coded(qt: &[i32; 64]) -> Self {
+        Self::with_dc(qt, qt[0])
+    }
+
+    /// The quantiser of `qt` with `dc` at the DC position.
+    const fn with_dc(qt: &[i32; 64], dc: i32) -> Self {
         let mut ac = *qt;
-        ac[0] = 1;
+        ac[0] = dc;
         let row_pairs = [(0, 4), (2, 6), (1, 7), (3, 5), (0, 2), (1, 3), (0, 2), (1, 3)];
         let mut vector_table = [[0i16; 16]; 8];
         let mut vector_bounds = [[0u16; 16]; 8];
@@ -236,13 +251,22 @@ pub(crate) static UNIT: Quantiser = Quantiser::new(&[1; 64]);
 /// [`crate::idct::idct`] of block `c`, its AC coefficients as coded and
 /// dequantised here by `q`, guided by the caller's bitmask `used` of coded
 /// coefficient indices (`(used & 32) == 0` skips rows 4..7, `(used & 4) == 0`
-/// skips columns 4..7).
+/// skips columns 4..7). `c` is left as it was.
 #[inline]
-pub(crate) fn idct_masked(c: &mut [i32; 64], used: usize, q: &Quantiser, out: &mut [u8], stride: usize) {
+pub(crate) fn idct_masked(c: &[i32; 64], used: usize, q: &Quantiser, out: &mut [u8], stride: usize) {
     if !vector::idct_masked(c, used, q, out, stride) {
-        dequantise(c, q);
-        crate::idct::idct(c, out, stride);
+        idct_masked_scalar(c, q, out, stride);
     }
+}
+
+/// [`idct_masked`] by the scalar twin, on a copy of `c`, out of line so that
+/// the decode loops a vector kernel serves do not carry it.
+#[cold]
+#[inline(never)]
+fn idct_masked_scalar(c: &[i32; 64], q: &Quantiser, out: &mut [u8], stride: usize) {
+    let mut d = *c;
+    dequantise(&mut d, q);
+    crate::idct::idct(&mut d, out, stride);
 }
 
 /// Dequantise the AC coefficients of `c` by `q` in place, multiplying in 32
@@ -256,11 +280,12 @@ pub(crate) fn dequantise(c: &mut [i32; 64], q: &Quantiser) {
 
 /// [`crate::idct::idct`] for a block that is mostly zero, as chroma blocks
 /// are. The vector form skips the zero half of the rows or columns where it
-/// can; luma blocks are mostly full, and the test would cost them time.
+/// can; luma blocks are mostly full, and the test would cost them time. `c` is
+/// left as it was.
 #[inline]
-pub(crate) fn idct_chroma(c: &mut [i32; 64], out: &mut [u8], stride: usize) {
+pub(crate) fn idct_chroma(c: &[i32; 64], out: &mut [u8], stride: usize) {
     if !vector::idct_sparse(c, out, stride) {
-        crate::idct::idct(c, out, stride);
+        crate::idct::idct(&mut c.clone(), out, stride);
     }
 }
 
@@ -376,7 +401,7 @@ mod tests {
             let mut want = vec![0u8; 7 * 13 + 8];
             crate::idct::idct(&mut c.clone(), &mut want, 13);
             stride_out.fill(0);
-            idct(&mut c.clone(), &mut stride_out, 13);
+            idct(&c, &mut stride_out, 13);
             assert_eq!(stride_out, want, "seed {seed}");
             // The sparse form on the full block and on each zero pattern its
             // shortcuts test for: the bottom rows, the right columns, both.
@@ -397,14 +422,14 @@ mod tests {
                 let mut want = vec![0u8; 7 * 13 + 8];
                 crate::idct::idct(&mut s.clone(), &mut want, 13);
                 stride_out.fill(0);
-                idct_chroma(&mut s.clone(), &mut stride_out, 13);
+                idct_chroma(&s, &mut stride_out, 13);
                 assert_eq!(stride_out, want, "seed {seed} sparse {k}");
                 // The masked form, with the mask of the AC coefficients set,
                 // as the decoder builds it from the positions it writes.
                 let used = s.iter().enumerate().skip(1).filter(|&(_, &v)| v != 0).fold(0, |m, (i, _)| m | i);
                 if used != 0 {
                     stride_out.fill(0);
-                    idct_masked(&mut s, used, &UNIT, &mut stride_out, 13);
+                    idct_masked(&s, used, &UNIT, &mut stride_out, 13);
                     assert_eq!(stride_out, want, "seed {seed} masked {k}");
                 }
             }
@@ -452,10 +477,10 @@ mod tests {
             let mut want = vec![0u8; 7 * 11 + 8];
             crate::idct::idct(&mut c.clone(), &mut want, 11);
             got.fill(0);
-            idct(&mut c.clone(), &mut got, 11);
+            idct(&c, &mut got, 11);
             assert_eq!(got, want, "{c:?}");
             got.fill(0);
-            idct_masked(&mut c.clone(), 63, &UNIT, &mut got, 11);
+            idct_masked(&c, 63, &UNIT, &mut got, 11);
             assert_eq!(got, want, "masked {c:?}");
             // With the bottom rows, the right columns, or both, zeroed, and
             // the mask the decoder would build.
@@ -465,7 +490,7 @@ mod tests {
                 let mut want = vec![0u8; 7 * 11 + 8];
                 crate::idct::idct(&mut s.clone(), &mut want, 11);
                 got.fill(0);
-                idct_masked(&mut s.clone(), used, &UNIT, &mut got, 11);
+                idct_masked(&s, used, &UNIT, &mut got, 11);
                 assert_eq!(got, want, "masked bottom {bottom} right {right} {s:?}");
             }
         }
@@ -510,7 +535,7 @@ mod tests {
                 _ => i32::from_le_bytes([b[384], b[385], b[386], b[387]]),
             };
             for (bottom, right) in [(true, true), (false, true), (true, false), (false, false)] {
-                let mut s: [i32; 64] =
+                let s: [i32; 64] =
                     std::array::from_fn(|n| if (n / 8 >= 4 && !bottom) || (n % 8 >= 4 && !right) { 0 } else { c[n] });
                 let used = s.iter().enumerate().skip(1).filter(|&(_, &v)| v != 0).fold(0, |m, (i, _)| m | i);
                 if used == 0 {
@@ -520,7 +545,7 @@ mod tests {
                 dequantise(&mut d, &q);
                 crate::idct::idct(&mut d, &mut want, 11);
                 got.fill(0);
-                idct_masked(&mut s, used, &q, &mut got, 11);
+                idct_masked(&s, used, &q, &mut got, 11);
                 assert_eq!(got, want, "seed {seed} bottom {bottom} right {right}");
             }
         }
@@ -606,12 +631,13 @@ mod tests {
             let sparse = b[1].is_multiple_of(2);
             let mut q = [0i32; 64];
             for (k, v) in q.iter_mut().enumerate() {
-                *v = i32::from(b[2 + k] % 40) + if seed % 7 == 0 { 600 } else { 1 };
+                // Some tables past `NARROW` and some past 16 bits.
+                *v = i32::from(b[2 + k] % 40) + if seed % 7 == 0 { 600 } else if seed % 11 == 0 { 32_740 } else { 1 };
             }
             let mut blocks = vec![[0i16; 64]; n];
             let mut fills = vec![0u64; n];
             for (j, (blk, rec)) in blocks.iter_mut().zip(&mut fills).enumerate() {
-                let kind = b[100 + j] % 4;
+                let kind = b[100 + j] % 6;
                 let scale = [3i32, 40, 400, 9000][usize::from(b[110 + j] % 4)];
                 for z in 0..64usize {
                     let i = crate::markers::UNZIGZAG[z];
@@ -619,6 +645,9 @@ mod tests {
                     let keep = match kind {
                         0 => z == 0,
                         1 => inside && b[200 + 64 * j + z].is_multiple_of(3),
+                        // Rows 0 to 3 only, then columns 0 to 3 only.
+                        2 => i / 8 < 4 && b[200 + 64 * j + z].is_multiple_of(3),
+                        3 => i % 8 < 4 && b[200 + 64 * j + z].is_multiple_of(3),
                         _ => b[200 + 64 * j + z].is_multiple_of(3),
                     };
                     if keep {
@@ -644,7 +673,7 @@ mod tests {
                     crate::idct::idct(&mut d, &mut want[8 * j..], stride);
                 }
             }
-            if idct_row_coded(&blocks, &fills, &q, sparse, &mut got, stride) {
+            if idct_row_coded(&blocks, &fills, &Quantiser::coded(&q), sparse, &mut got, stride) {
                 assert_eq!(got, want, "seed {seed}");
             }
         }

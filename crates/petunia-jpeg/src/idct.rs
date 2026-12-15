@@ -86,7 +86,7 @@ fn column(x: [i32; 8], bias: i32) -> [i32; 8] {
 /// and `F[i]`, the part whose sign flips between them, the same of inputs 1 and
 /// 7, then 3 and 5, with `FLIPPED_FACTORS[i]`.
 /// They are [`column()`]'s products multiplied out, so the sums are its own.
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code, reason = "only the AVX2 kernels use it"))]
+#[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code, reason = "only the vector kernels use it"))]
 pub(crate) const SHARED_FACTORS: [[(i16, i16); 2]; 4] = [
     [(4096, 4096), (5352, 2217)],
     [(4096, -4096), (2217, -5350)],
@@ -95,7 +95,7 @@ pub(crate) const SHARED_FACTORS: [[(i16, i16); 2]; 4] = [
 ];
 
 /// See [`SHARED_FACTORS`].
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code, reason = "only the AVX2 kernels use it"))]
+#[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code, reason = "only the vector kernels use it"))]
 pub(crate) const FLIPPED_FACTORS: [[(i16, i16); 2]; 4] = [
     [(5683, 1131), (4816, 3219)],
     [(4816, -3218), (-1129, -5681)],

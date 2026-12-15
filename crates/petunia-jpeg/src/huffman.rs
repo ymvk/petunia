@@ -299,7 +299,11 @@ impl HuffTable {
 /// [`HuffTable::fast_ac`] of a table, built code by code. A code of `len`
 /// bits and magnitude size `size` that fit [`LOOKAHEAD`] bits together owns
 /// `2^size` runs of patterns, one per magnitude, each filled with that
-/// magnitude's entry. Every other pattern is 0.
+/// magnitude's entry. A code of an end-of-band run (size 0, run below 15)
+/// owns its patterns with an entry whose value is 0, its run's size where a
+/// coefficient's run goes, and its length with the run's bits. Every other
+/// pattern is 0. A coefficient's value is never 0, so the value tells the two
+/// kinds of entry apart.
 fn fast_entries(counts: &[u8; 16], values: &[u8; 256]) -> Box<[i32; LUT]> {
     let mut fast = Box::new([0i32; LUT]);
     let (mut code, mut k) = (0u32, 0usize);
@@ -314,6 +318,10 @@ fn fast_entries(counts: &[u8; 16], values: &[u8; 256]) -> Box<[i32; LUT]> {
                     let entry = extend(raw, size) << 16 | (run << 8) as i32 | (len + size) as i32;
                     fast[start..start + (1 << free)].fill(entry);
                 }
+            } else if size == 0 && run < 15 {
+                let free = LOOKAHEAD - len;
+                let start = (code << free) as usize;
+                fast[start..start + (1 << free)].fill((run << 8 | (len + run)) as i32);
             }
             code += 1;
             k += 1;
@@ -597,7 +605,9 @@ mod tests {
                 let len = u32::from(e & 63);
                 let sym = (e >> 8) as u8;
                 let (run, size) = (u32::from(sym >> 4), u32::from(sym & 15));
-                let want = if len == 0 || size == 0 || len + size > LOOKAHEAD {
+                let want = if len != 0 && size == 0 && run < 15 {
+                    (run << 8 | (len + run)) as i32
+                } else if len == 0 || size == 0 || len + size > LOOKAHEAD {
                     0
                 } else {
                     let raw = (pattern as u32 >> (LOOKAHEAD - len - size)) & ((1 << size) - 1);

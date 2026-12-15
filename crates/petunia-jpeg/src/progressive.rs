@@ -114,7 +114,7 @@ pub(crate) fn decode(
     let mut qts = Vec::with_capacity(frame.comps.len());
     for c in &frame.comps {
         let q = st.qt[usize::from(c.tq)].ok_or(Error::Corrupt("missing quantisation table"))?;
-        qts.push(q.map(i32::from));
+        qts.push(crate::simd::Quantiser::coded(&q.map(i32::from)));
     }
     let mut store = Store { blocks: Vec::new(), fill: Vec::new(), stride: Vec::new(), preds: vec![0; frame.comps.len()], eobrun: 0 };
     for &(h, v) in &g.factors {
@@ -492,7 +492,8 @@ fn ac_first(
         loop {
             *w = bits.refill_window(*w);
             let f = fast[w.peek(LOOKAHEAD) as usize];
-            if f != 0 {
+            // A coefficient's entry; an end-of-band run goes the long way.
+            if f >> 16 != 0 {
                 k += ((f >> 8) & 15) as usize;
                 put(blk, fill, k.min(63), ((f >> 16) as i16).wrapping_mul(bit));
                 w.consume_low(f as u32);
@@ -1038,7 +1039,7 @@ fn ac_first_unstuffed<const GENERAL: bool>(
     let result = loop {
         let w = head.ahead(bytes);
         let f = fast[(head.top() >> (64 - LOOKAHEAD)) as usize];
-        if f != 0 {
+        if f >> 16 != 0 {
             k += ((f >> 8) & 15) as usize;
             let at = k.min(63);
             let v = ((f >> 16) as i16).wrapping_mul(bit);
@@ -1050,6 +1051,14 @@ fn ac_first_unstuffed<const GENERAL: bool>(
             }
             k += 1;
             head.step(w, (f & 63) as u32);
+        } else if f != 0 {
+            // An end-of-band run whose code the fast table holds, this block
+            // counted. The entry gives the run's size `r` and the length with
+            // its `r` bits.
+            let (r, len) = (((f >> 8) & 15) as u32, (f & 63) as u32);
+            *eobrun = (1u32 << r) + top_bits(w << (len - r), r) as u32 - 1;
+            head.step(w, len);
+            break Ok(());
         } else {
             let (len, sym) = match ac.code((head.top() >> 48) as u32) {
                 Ok(code) => code,
@@ -1256,7 +1265,7 @@ mod twins {
         loop {
             *w = bits.refill_window(*w);
             let f = fast[w.peek(LOOKAHEAD) as usize];
-            if f != 0 {
+            if f >> 16 != 0 {
                 k += ((f >> 8) & 15) as usize;
                 blk[UNZIGZAG[k.min(63)]] = ((f >> 16) as i16).wrapping_mul(bit);
                 w.consume_low(f as u32);

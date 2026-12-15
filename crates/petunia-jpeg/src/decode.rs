@@ -415,7 +415,7 @@ impl Planes {
     /// first) and their fills. The blocks the window reads go to a vector
     /// kernel a row at a time where there is one.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn transform_row_coded(&mut self, c: usize, my: usize, by: usize, row: &[[i16; 64]], fills: &[u64], q: &[i32; 64], coef: &mut [i32; 64]) {
+    pub(crate) fn transform_row_coded(&mut self, c: usize, my: usize, by: usize, row: &[[i16; 64]], fills: &[u64], q: &Quantiser, coef: &mut [i32; 64]) {
         let sparse = c > 0 && self.convert == Convert::YccToRgb;
         let slot = my & (self.slots - 1);
         let p = &mut self.comps[c];
@@ -439,16 +439,17 @@ impl Planes {
 
     /// Transform block `(bx, by)` of component `c` in MCU row `my` into its
     /// place in the plane, from its coded coefficients `blk`, which `q`
-    /// dequantises, for a block [`Planes::transform_row_coded`] leaves to it.
+    /// (made by [`Quantiser::coded`]) dequantises, for a block
+    /// [`Planes::transform_row_coded`] leaves to it.
     /// `has_ac` says whether any AC coefficient was coded, and `coef` is
     /// scratch.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn transform_coded(&mut self, c: usize, my: usize, bx: usize, by: usize, blk: &[i16; 64], q: &[i32; 64], has_ac: bool, coef: &mut [i32; 64]) {
+    pub(crate) fn transform_coded(&mut self, c: usize, my: usize, bx: usize, by: usize, blk: &[i16; 64], q: &Quantiser, has_ac: bool, coef: &mut [i32; 64]) {
         let sparse = c > 0 && self.convert == Convert::YccToRgb;
         let p = &mut self.comps[c];
         let (bw, bh, width) = (p.bw, p.bh, p.stride);
         let out = &mut p.planes[my & (self.slots - 1)][by * bh * width + bx * bw - p.base..];
-        for ((o, &x), &m) in coef.iter_mut().zip(blk).zip(q) {
+        for ((o, &x), &m) in coef.iter_mut().zip(blk).zip(&q.ac) {
             *o = i32::from(x).wrapping_mul(m);
         }
         match ((bw, bh) == (8, 8), has_ac) {
@@ -938,9 +939,19 @@ impl<'a> Sequential<'a> {
             } else if transform && self.planes.wants(comp, bx) {
                 self.planes.transform_masked(comp, my, bx, by, block, used, &self.quant[comp]);
             }
-            // The whole block, with no branch on whether only its DC
-            // coefficient was set.
-            *block = [0; 64];
+            // Only what the block can have set, which is rows 0 to 3 when it
+            // coded nothing below them, and of those columns 0 to 3 when it
+            // coded nothing right of them either. The transforms write no
+            // more of it than dequantising its coded coefficients in place.
+            if used & 32 != 0 {
+                *block = [0; 64];
+            } else if used & 4 != 0 {
+                block[..32].fill(0);
+            } else {
+                for row in block[..32].as_chunks_mut::<8>().0 {
+                    row[..4].fill(0);
+                }
+            }
         }
         Ok(())
     }
@@ -1009,7 +1020,8 @@ fn coefficients(
     while k < 64 {
         *w = bits.refill_window(*w);
         let f = fast[w.peek(LOOKAHEAD) as usize];
-        if f != 0 {
+        // A coefficient's entry; an end of block goes the long way.
+        if f >> 16 != 0 {
             k += ((f >> 8) & 15) as usize;
             let z = UNZIGZAG[k.min(63)] & 63;
             c[z] = f >> 16;
@@ -1023,7 +1035,7 @@ fn coefficients(
                 break;
             }
             let f = fast[w.peek(LOOKAHEAD) as usize];
-            if f != 0 {
+            if f >> 16 != 0 {
                 k += ((f >> 8) & 15) as usize;
                 let z = UNZIGZAG[k.min(63)] & 63;
                 c[z] = f >> 16;
