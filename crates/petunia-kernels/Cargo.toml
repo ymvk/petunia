@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Platform kernels for petunia behind safe functions: vector byte swaps, byte and bit shuffles, Adler-32, reads into uninitialised buffers, each with a portable fallback, and the body of an LZ4 block."
+description = "Platform kernels for petunia behind safe functions: vector byte swaps, byte and bit shuffles, Adler-32, the HTJ2K sample stage, reads into uninitialised buffers, each with a portable fallback, and the body of an LZ4 block."
 
 [dependencies]
 

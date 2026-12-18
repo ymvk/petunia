@@ -85,7 +85,7 @@ pub(crate) static CXT_VLC_LUT: [[[u16; 128]; 8]; 2] =
 /// Codewords are filled longest first, so a shorter one claims the window
 /// wherever two would prefix it, as the bit-at-a-time search finds the shorter
 /// one first.
-const fn build_cxt_vlc_lut(rows: &[CxtVlcRow]) -> [[u16; 128]; 8] {
+pub(crate) const fn build_cxt_vlc_lut(rows: &[CxtVlcRow]) -> [[u16; 128]; 8] {
     let mut lut = [[0u16; 128]; 8];
     let mut len = 7u8;
     while len >= 1 {

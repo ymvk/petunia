@@ -225,7 +225,7 @@ fn ceil_shift(v: i64, shift: u32) -> i64 {
 }
 
 /// Count of code-blocks in the full band, which sizes the per-band
-/// `block_states` array once during setup.
+/// `blocks` array once during setup.
 pub fn band_codeblock_grid(
     band_box: ResolutionBox,
     cblk_x_exp: u32,

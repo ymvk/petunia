@@ -462,6 +462,25 @@ pub fn peek_size(bytes: &[u8]) -> Option<(u32, u32)> {
     Some((word(8).checked_sub(word(16))?, word(12).checked_sub(word(20))?))
 }
 
+/// How many tiles the SIZ segment right after SOC lays over the image, read
+/// without parsing the header: `None` when the bytes don't start so or the
+/// sizes make no tiles.
+pub(crate) fn peek_tiles(bytes: &[u8]) -> Option<u64> {
+    // SOC (2), SIZ marker (2), Lsiz (2), Rsiz (2), then Xsiz, Ysiz, XOsiz,
+    // YOsiz, XTsiz, YTsiz, XTOsiz, YTOsiz.
+    if bytes.len() < 40 || bytes[..4] != [0xFF, 0x4F, 0xFF, 0x51] {
+        return None;
+    }
+    let word = |at: usize| u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+    let (xsiz, ysiz, xtsiz, ytsiz, xtosiz, ytosiz) = (word(8), word(12), word(24), word(28), word(32), word(36));
+    if xtsiz == 0 || ytsiz == 0 {
+        return None;
+    }
+    let across = xsiz.checked_sub(xtosiz)?.div_ceil(xtsiz);
+    let down = ysiz.checked_sub(ytosiz)?.div_ceil(ytsiz);
+    Some(u64::from(across) * u64::from(down))
+}
+
 pub(crate) fn parse_siz(seg: &[u8]) -> Result<SizSegment> {
     if seg.len() < 36 {
         return Err(DecodeError::Truncated { at: "SIZ", pos: 0 });

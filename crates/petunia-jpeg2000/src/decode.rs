@@ -65,7 +65,66 @@ pub const MAX_IMAGE_SAMPLES: u64 = 1 << 28;
 
 /// Decode a full codestream byte slice (starts with `SOC`).
 pub fn decode(codestream_bytes: &[u8]) -> Result<Image> {
+    Ok(decode_with(codestream_bytes, false, false, None)?.0)
+}
+
+/// What [`decode_with`] left for the caller to do to the samples, in this
+/// order: each component's last 5-3 level, when `last` holds them (then no
+/// component has samples yet), the inverse RCT over components 0-2, then each
+/// component's DC level shift and clamp (ISO/IEC 15444-1 G.1.2), as [`Level`]
+/// gives them.
+#[derive(Default)]
+struct Deferred<'b> {
+    rct: bool,
+    level: bool,
+    last: Vec<dwt::LevelRows53<'b>>,
+    /// A sink was given and the decode stopped without handing it every
+    /// tile: the codestream is not one it takes, or a tile could not leave
+    /// its last levels.
+    refused: bool,
+}
+
+/// One tile of a codestream of several, as [`decode_with`] hands it to a
+/// sink: its place on the image grid, and its components' last 5-3 levels
+/// with whether the inverse RCT follows them. A tile the codestream holds no
+/// data for comes with no levels.
+struct Placed<'b> {
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    rct: bool,
+    last: Vec<dwt::LevelRows53<'b>>,
+}
+
+/// Where [`decode_with`] sends the tiles of a codestream of several, with
+/// the image's components (sized, without samples). It answers whether it
+/// took the tile.
+type Sink<'s, 'b> = &'s mut dyn FnMut(&[ImageComponent], Placed<'b>) -> Result<bool>;
+
+/// [`decode`], which with `defer` leaves the inverse RCT and the DC level shift
+/// and clamp of a single-tile codestream to the caller, who can fold them into
+/// its own pass over the samples. Returns what it left.
+///
+/// With a `sink`, a codestream of several tiles, of one or three components
+/// on the image grid, hands the sink each tile's last levels as the tile is
+/// decoded, and no component is ever held whole: the image comes back without
+/// samples. A codestream it doesn't take, or a tile it can't hand on, stops
+/// the decode with `refused` set.
+fn decode_with<'b>(
+    codestream_bytes: &'b [u8],
+    defer: bool,
+    lazy: bool,
+    mut sink: Option<Sink<'_, 'b>>,
+) -> Result<(Image, Deferred<'b>)> {
     let header = codestream::parse_main_header(codestream_bytes)?;
+    // A sink takes a codestream of several tiles, of one or three components
+    // on the image grid, coded with the 5-3 wavelet and at least one level, as
+    // its main header says; anything else is refused before any tile is read.
+    if sink.is_some() && !sink_takes(&header) {
+        let none = Image { width: 0, height: 0, components: Vec::new(), mct_applied: false };
+        return Ok((none, Deferred { refused: true, ..Deferred::default() }));
+    }
     let tileparts = tilepart::walk_tile_parts(codestream_bytes, &header)?;
     check_supported(&header)?;
 
@@ -166,6 +225,23 @@ pub fn decode(codestream_bytes: &[u8]) -> Result<Image> {
     // every tile so only the first tile pays the allocation. Entry
     // count scales with ncomp * num_res * precincts-per-resolution.
     let mut walker_scratch: Vec<PackProgEntry> = Vec::new();
+    // Only a codestream of one tile, which the tile's samples are the whole
+    // of, and whose depths a shift of `bit_depth - 1` serves, hands its last
+    // steps on.
+    let tiles = num_tiles_x(siz) as u64 * siz_tiles_y(siz) as u64;
+    let depths = comps.iter().all(|c| (1..=31).contains(&c.bit_depth));
+    let defer = defer && tiles == 1 && depths;
+    let mut deferred = Deferred { rct: false, level: defer, last: Vec::new(), refused: false };
+    // Report image dims as the first component's dims, regardless of
+    // subsampling: callers expect the reference grid of component 0.
+    let image = |components: Vec<ImageComponent>| Image {
+        width: components.first().map(|c| c.width).unwrap_or(w),
+        height: components.first().map(|c| c.height).unwrap_or(h),
+        components,
+        mct_applied,
+    };
+    // A sink is handed the tiles with data, in order, then those without.
+    let held: Vec<u64> = if sink.is_some() { tile_bodies.keys().map(|&t| u64::from(t)).collect() } else { Vec::new() };
     for (tile_index, body) in tile_bodies {
         let tx = (tile_index as u32) % num_tiles_x(siz);
         let ty = (tile_index as u32) / num_tiles_x(siz);
@@ -184,7 +260,13 @@ pub fn decode(codestream_bytes: &[u8]) -> Result<Image> {
         };
         let eff_cod = ov.and_then(|o| o.cod.as_ref()).unwrap_or(cod);
         let eff_qcd = ov.and_then(|o| o.qcd.as_ref()).unwrap_or(qcd);
-        decode_tile(
+        // A tile's body borrowed from the codestream outlives the decode, so
+        // its bands can be decoded later, as the caller's output reaches them.
+        let lazy_body = match &body {
+            std::borrow::Cow::Borrowed(b) if lazy => Some(*b),
+            _ => None,
+        };
+        let (rct, last) = decode_tile(
             &body,
             &header,
             eff_cod,
@@ -195,11 +277,43 @@ pub fn decode(codestream_bytes: &[u8]) -> Result<Image> {
             ov,
             ppm_hdr,
             &mut walker_scratch,
+            defer || sink.is_some(),
+            lazy_body,
+            sink.is_some(),
         )?;
+        match sink.as_mut() {
+            Some(sink) => {
+                let at = tile_place(siz, tx, ty);
+                if last.is_empty() || !sink(&comps, Placed { rct, last, ..at })? {
+                    deferred.refused = true;
+                    return Ok((image(comps), deferred));
+                }
+            }
+            None => (deferred.rct, deferred.last) = (rct, last),
+        }
     }
 
-    // A component no tile wrote to stays zero.
-    for c in comps.iter_mut() {
+    if let Some(sink) = sink.as_mut() {
+        // A tile the codestream holds no data for is zero, as in a component
+        // no tile wrote to.
+        // (Each tile holds a pixel of the image, so there are no more tiles
+        // than samples.)
+        let across = u64::from(num_tiles_x(siz));
+        let mut held = held.into_iter().peekable();
+        for t in 0..tiles {
+            if held.next_if_eq(&t).is_none()
+                && !sink(&comps, tile_place(siz, (t % across) as u32, (t / across) as u32))?
+            {
+                deferred.refused = true;
+                break;
+            }
+        }
+        return Ok((image(comps), deferred));
+    }
+
+    // A component no tile wrote to stays zero; one whose last level is
+    // deferred has its samples made from it.
+    for c in comps.iter_mut().filter(|_| deferred.last.is_empty()) {
         if c.samples.is_empty() {
             c.samples = vec![0i32; c.width as usize * c.height as usize];
         }
@@ -214,7 +328,7 @@ pub fn decode(codestream_bytes: &[u8]) -> Result<Image> {
     //   - signed: no DC shift; clamp to `[-2^(prec-1), 2^(prec-1) - 1]`.
     // We previously skipped the signed branch entirely; that left
     // p0_07's 12-bit signed samples unclamped and non-conformant.
-    {
+    if !deferred.level {
         for c in comps.iter_mut() {
             let bd = c.bit_depth as u32;
             if c.is_signed {
@@ -229,16 +343,140 @@ pub fn decode(codestream_bytes: &[u8]) -> Result<Image> {
         }
     }
 
-    // Report image dims as the first component's dims, regardless of
-    // subsampling: callers expect the reference grid of component 0.
-    let out_w = comps.first().map(|c| c.width).unwrap_or(w);
-    let out_h = comps.first().map(|c| c.height).unwrap_or(h);
-    Ok(Image {
-        width: out_w,
-        height: out_h,
-        components: comps,
-        mct_applied,
-    })
+    Ok((image(comps), deferred))
+}
+
+/// Whether [`decode_with`]'s sink takes the codestream `header` heads, as far
+/// as its main header tells: several tiles, one or three components of 1 to 31
+/// bits on the image grid, and HT code-blocks under the 5-3 wavelet with at
+/// least one level for every component. HT blocks write their 16-bit stripes
+/// directly, where other blocks go through 32-bit blocks of their own, which
+/// costs small tiles more than streaming saves. A tile whose own markers say
+/// otherwise refuses later.
+fn sink_takes(header: &CodestreamHeader) -> bool {
+    let siz = &header.siz;
+    let tiles = u64::from(num_tiles_x(siz)) * u64::from(siz_tiles_y(siz));
+    let comps = &siz.components;
+    let ht_five_three = |transform: u8, levels: u8, style: u8| {
+        transform == 1 && levels >= 1 && written_by_blocks(u32::from(style))
+    };
+    tiles >= 2
+        && (comps.len() == 1 || comps.len() == 3)
+        && comps.iter().all(|c| c.xrsiz == 1 && c.yrsiz == 1 && (1..=31).contains(&c.bit_depth()))
+        && header
+            .cod
+            .as_ref()
+            .is_some_and(|c| ht_five_three(c.transform, c.num_decomposition_levels, c.code_block_style))
+        && header.coc.values().all(|c| ht_five_three(c.transform, c.num_decomposition_levels, c.code_block_style))
+}
+
+/// Tile `(tx, ty)`'s place on the grid of a component that is not
+/// subsampled, with no levels yet.
+fn tile_place<'b>(siz: &codestream::SizSegment, tx: u32, ty: u32) -> Placed<'b> {
+    let b = geometry::tile_component_box(siz, 0, tx, ty);
+    Placed {
+        x: (b.tcx0 - siz.xosiz) as usize,
+        y: (b.tcy0 - siz.yosiz) as usize,
+        w: b.width() as usize,
+        h: b.height() as usize,
+        rct: false,
+        last: Vec::new(),
+    }
+}
+
+/// Do to `img` what [`decode_with`] left undone, as its own passes did.
+fn finish(img: &mut Image, deferred: Deferred) -> Result<()> {
+    for (c, level) in img.components.iter_mut().zip(deferred.last) {
+        c.samples = level.into_level()?;
+    }
+    if deferred.rct {
+        let (a, rest) = img.components.split_first_mut().unwrap();
+        let (b, rest) = rest.split_first_mut().unwrap();
+        color::rct_inverse_planar(&mut a.samples, &mut b.samples, &mut rest[0].samples);
+    }
+    if deferred.level {
+        for c in &mut img.components {
+            let level = Level::of(c);
+            for s in c.samples.iter_mut() {
+                *s = level.apply(*s);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A component's DC level shift and clamp (ISO/IEC 15444-1 G.1.2) as one
+/// step, `clamp(sample + offset, lo, hi)`: for an unsigned component the shift
+/// by `2^(depth-1)` and the clamp to `[0, 2^depth - 1]`, for a signed one the
+/// clamp to `[-2^(depth-1), 2^(depth-1) - 1]` alone. Depths 1 to 31.
+#[derive(Clone, Copy)]
+struct Level {
+    offset: i32,
+    lo: i32,
+    hi: i32,
+}
+
+impl Level {
+    fn of(c: &ImageComponent) -> Level {
+        let bd = u32::from(c.bit_depth);
+        let half = 1i32 << (bd - 1);
+        if c.is_signed {
+            Level { offset: 0, lo: -half, hi: half - 1 }
+        } else {
+            Level { offset: half, lo: 0, hi: if bd >= 31 { i32::MAX } else { (1i32 << bd) - 1 } }
+        }
+    }
+
+    #[inline(always)]
+    fn apply(self, s: i32) -> i32 {
+        s.wrapping_add(self.offset).clamp(self.lo, self.hi)
+    }
+
+    /// The level step followed by the clamp to a byte, as one clamp: both
+    /// ranges hold 0, so they meet.
+    fn to_byte(self) -> Level {
+        Level { offset: self.offset, lo: self.lo.max(0), hi: self.hi.min(255) }
+    }
+}
+
+/// The codestream inside `bytes`, raw or JP2, decoded with what can be left
+/// to the caller left: only a codestream whose container does nothing after
+/// the decode defers, `plain` being what [`plain_codestream`] found.
+fn decode_any_deferring<'b>(bytes: &'b [u8], plain: Option<&'b [u8]>, lazy: bool) -> Result<(Image, Deferred<'b>)> {
+    match plain {
+        Some(cs) => decode_with(cs, true, lazy, None),
+        None => Ok((decode_any(bytes)?, Deferred::default())),
+    }
+}
+
+/// Whether [`tiles_u8`] or [`tiles_u16`] may take the codestream `cs`: one
+/// Tier-1 thread, bands decoded as the output reaches them, and more than one
+/// tile, as its SIZ says before anything is parsed.
+fn by_tiles(cs: Option<&[u8]>, lazy: bool) -> Option<&[u8]> {
+    cs.filter(|cs| lazy && t1_threads() == 1 && codestream::peek_tiles(cs).is_some_and(|n| n > 1))
+}
+
+/// The codestream in `bytes` when [`decode_any`] makes of `bytes` just what
+/// [`decode`] makes of it: a raw codestream, or a JP2 file that doesn't put
+/// its colour channels in another order.
+fn plain_codestream(bytes: &[u8]) -> Result<Option<&[u8]>> {
+    match crate::container::sniff(bytes)? {
+        crate::container::ContainerKind::RawCodestream => Ok(Some(bytes)),
+        crate::container::ContainerKind::Jp2 => {
+            let cs = crate::container::find_codestream(bytes)?;
+            Ok(jp2_channel_order(bytes).is_none().then_some(cs))
+        }
+    }
+}
+
+/// The components a JP2 file's `cdef` puts in its red, green and blue slots,
+/// when that is another order than the codestream's first three and names
+/// only those. An unreadable `cdef` names none.
+fn jp2_channel_order(bytes: &[u8]) -> Option<[usize; 3]> {
+    let Ok(Some(cd)) = crate::container::find_channel_def(bytes) else {
+        return None;
+    };
+    cd.srgb_permutation().filter(|&[r, g, b]| r < 3 && g < 3 && b < 3 && (r != 0 || g != 1 || b != 2))
 }
 
 /// Decode a JPEG 2000 codestream (raw or JP2) and materialise an 8-bit
@@ -249,10 +487,359 @@ pub fn decode(codestream_bytes: &[u8]) -> Result<Image> {
 /// reader in this workspace wants from a J2K tile. A caller that needs 16-bit
 /// output or per-component i32 samples should use [`decode_any`] directly.
 pub fn decode_tile_u8(bytes: &[u8]) -> Result<TileU8> {
-    let img = decode_any(bytes)?;
-    let tile = tile_u8(&img);
+    // Bands decoded as the output reaches them meet a broken block late and
+    // in their own order: a decode with such bands that fails runs again with
+    // every block decoded first, so that it fails as that decode does.
+    match tile_u8_deferring(bytes, crate::recycle::lazy_bands()) {
+        Err((e, true)) => retry(e, || tile_u8_deferring(bytes, false).map_err(|(e, _)| e)),
+        other => other.map_err(|(e, _)| e),
+    }
+}
+
+/// The eager run after a decode failed with `e`, counted for the tests.
+fn retry<T>(e: DecodeError, eager: impl FnOnce() -> Result<T>) -> Result<T> {
+    let _ = &e;
+    #[cfg(test)]
+    crate::recycle::EAGER_RETRIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let r = eager();
+    #[cfg(test)]
+    if r.is_ok() {
+        crate::recycle::RECOVERED.lock().unwrap().push(e.to_string());
+    }
+    r
+}
+
+/// [`decode_tile_u8`] with its last steps deferred into the output, and with
+/// `lazy` its bands decoded as the output reaches them. An error comes with
+/// whether lazy bands were in play.
+fn tile_u8_deferring(bytes: &[u8], lazy: bool) -> std::result::Result<TileU8, (DecodeError, bool)> {
+    let plain = plain_codestream(bytes).map_err(|e| (e, false))?;
+    if let Some(cs) = by_tiles(plain, lazy)
+        && let Some(tile) = tiles_u8(cs)
+    {
+        return tile.map_err(|e| (e, true));
+    }
+    let (mut img, mut deferred) = decode_any_deferring(bytes, plain, lazy).map_err(|e| (e, false))?;
+    let lazy = deferred.last.iter().any(|l| l.is_lazy());
+    let tile = match fused_u8(&img, &mut deferred) {
+        Some(tile) => tile,
+        None => finish(&mut img, deferred).and_then(|()| tile_u8(&img)),
+    };
     recycle_samples(img);
-    tile
+    tile.map_err(|e| (e, lazy))
+}
+
+/// Where a fused output reads a component's rows: its samples, or a cursor
+/// over its last transform level. (A cursor is large, but a decode makes one
+/// source a component a strip.)
+#[allow(clippy::large_enum_variant)]
+enum RowSource<'a> {
+    Plane(&'a [i32]),
+    Level(dwt::LevelCursor<'a>),
+}
+
+impl RowSource<'_> {
+    /// Row `y` of `w` samples; a cursor hands its rows out in order.
+    fn row(&mut self, y: usize, w: usize) -> Result<&[i32]> {
+        match self {
+            RowSource::Plane(p) => Ok(&p[y * w..(y + 1) * w]),
+            RowSource::Level(l) => l.next_row(),
+        }
+    }
+}
+
+/// Whether every component of `img` is `w x h`, with its samples there or,
+/// when `last` holds levels, a `w x h` last level for each.
+fn rows_fit(img: &Image, last: &[dwt::LevelRows53<'_>], w: usize, h: usize) -> bool {
+    img.components.iter().all(|c| c.width as usize == w && c.height as usize == h)
+        && if last.is_empty() {
+            img.components.iter().all(|c| c.samples.len() >= w * h)
+        } else {
+            last.len() == img.components.len() && last.iter().all(|l| l.w == w && l.h == h)
+        }
+}
+
+/// The components' row sources, from row `from`, over what [`rows_fit`]
+/// found.
+fn row_sources<'a>(
+    img: &'a Image,
+    last: &'a [dwt::LevelRows53<'a>],
+    w: usize,
+    h: usize,
+    from: usize,
+) -> Vec<RowSource<'a>> {
+    if last.is_empty() {
+        img.components.iter().map(|c| RowSource::Plane(&c.samples[..w * h])).collect()
+    } else {
+        last.iter().map(|l| RowSource::Level(l.rows(from))).collect()
+    }
+}
+
+/// Make a fused tile's `out` (`w * ncomp * bytes` a row) a strip of rows at a
+/// time, the strips on as many threads as decode the tile's blocks: `put`
+/// writes rows from `from` into its strip from the sources that start there.
+/// A row of a cursor needs the two above it, so a strip of at least 16 rows
+/// repeats at most an eighth of its work.
+fn by_strips(
+    out: &mut [u8],
+    row_bytes: usize,
+    h: usize,
+    put: impl Fn(usize, &mut [u8]) -> Result<()> + Sync,
+) -> Result<()> {
+    let strips = crate::image::t1_threads().min(h.div_ceil(16)).max(1);
+    let per = h.div_ceil(strips);
+    let chunks: Vec<_> = out.chunks_mut(per * row_bytes).map(std::sync::Mutex::new).collect();
+    let failed = std::sync::Mutex::new(None);
+    petunia_kernels::pool::for_units(chunks.len(), strips, |i| {
+        let mut chunk = chunks[i].lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Err(e) = put(i * per, &mut chunk) {
+            failed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert(e);
+        }
+    });
+    failed.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner).map_or(Ok(()), Err)
+}
+
+/// The magnitude below which a 16-bit output row takes the inverse RCT, the
+/// level shift and the clamp in 16 bits: every sum on the way stays below
+/// `2^15`.
+const NARROW_OUTPUT: u32 = 1 << 13;
+
+/// [`fused_u8`]'s rows from `from` on, for components of at most 14 bits
+/// whose levels are all 16-bit stripes: their 16-bit cursors' rows into
+/// `rows`, of `w` pixels each, through the inverse RCT, level shift and clamp
+/// in 16-bit lanes. A row too wide for that stops it with
+/// [`dwt::Halt::TooWide`].
+fn narrow_rows_u8<'o>(
+    last: &[dwt::LevelRows53<'_>],
+    level: &[Level],
+    rct: bool,
+    w: usize,
+    from: usize,
+    rows: impl Iterator<Item = &'o mut [u8]>,
+) -> std::result::Result<(), dwt::Halt> {
+    let mut cursors: Vec<dwt::LevelCursor16> = last.iter().map(|l| l.rows16(from)).collect();
+    // A level step's offset and bounds, all within 16 bits for a byte.
+    let narrow = |k: Level| (k.offset as i16, k.lo as i16, k.hi as i16);
+    if let [c0] = cursors.as_mut_slice() {
+        let (off, lo, hi) = narrow(level[0]);
+        for out in rows {
+            let (r, b) = c0.next_row()?;
+            #[cfg(test)]
+            crate::recycle::NARROW_PEAK.fetch_max(b, std::sync::atomic::Ordering::Relaxed);
+            if b >= NARROW_OUTPUT {
+                return Err(dwt::Halt::TooWide);
+            }
+            for (px, &v) in out.iter_mut().zip(r) {
+                *px = v.wrapping_add(off).clamp(lo, hi) as u8;
+            }
+        }
+    } else if let [c0, c1, c2] = cursors.as_mut_slice() {
+        let [k0, k1, k2] = [narrow(level[0]), narrow(level[1]), narrow(level[2])];
+        let mut planes = vec![0u8; 3 * w];
+        let (p0, rest) = planes.split_at_mut(w);
+        let (p1, p2) = rest.split_at_mut(w);
+        for out in rows {
+            let ((r0, b0), (r1, b1), (r2, b2)) = (c0.next_row()?, c1.next_row()?, c2.next_row()?);
+            #[cfg(test)]
+            crate::recycle::NARROW_PEAK.fetch_max(b0.max(b1).max(b2), std::sync::atomic::Ordering::Relaxed);
+            if b0.max(b1).max(b2) >= NARROW_OUTPUT {
+                return Err(dwt::Halt::TooWide);
+            }
+            let px = p0.iter_mut().zip(p1.iter_mut()).zip(p2.iter_mut()).zip(r0.iter().zip(r1).zip(r2));
+            let byte = |v: i16, (off, lo, hi): (i16, i16, i16)| v.wrapping_add(off).clamp(lo, hi) as u8;
+            if rct {
+                for (((r, g), b), ((&y, &cb), &cr)) in px {
+                    let gg = y.wrapping_sub(cb.wrapping_add(cr) >> 2);
+                    (*r, *g, *b) = (byte(cr.wrapping_add(gg), k0), byte(gg, k1), byte(cb.wrapping_add(gg), k2));
+                }
+            } else {
+                for (((r, g), b), ((&a, &bb), &c)) in px {
+                    (*r, *g, *b) = (byte(a, k0), byte(bb, k1), byte(c, k2));
+                }
+            }
+            petunia_kernels::planar::interleave_u8_3(p0, p1, p2, out);
+        }
+    }
+    Ok(())
+}
+
+/// [`tile_u8`] with what [`decode_with`] deferred folded into the same pass,
+/// for one or three components on the full grid; `None` otherwise.
+fn fused_u8(img: &Image, deferred: &mut Deferred) -> Option<Result<TileU8>> {
+    let w = img.width as usize;
+    let h = img.height as usize;
+    let ncomp = img.components.len();
+    if w == 0 || h == 0 || !(ncomp == 1 || ncomp == 3) || !deferred.level || !rows_fit(img, &deferred.last, w, h) {
+        return None;
+    }
+    let level: Vec<Level> = img.components.iter().map(|c| Level::of(c).to_byte()).collect();
+    let (rct, last) = (deferred.rct, std::mem::take(&mut deferred.last));
+    let mut data = vec![0u8; w * h * ncomp];
+    // Components of at most 14 bits whose levels are all 16-bit stripes take
+    // the 16-bit transform; rows too wide for it are made in 32 bits below,
+    // over the same levels.
+    let shallow = img.components.iter().all(|c| c.bit_depth <= 14);
+    if shallow && !last.is_empty() && last.iter().all(|l| l.is_narrow()) {
+        let wide = std::sync::atomic::AtomicBool::new(false);
+        let made = by_strips(&mut data, w * ncomp, h, |from, out| {
+            match narrow_rows_u8(&last, &level, rct, w, from, out.chunks_exact_mut(w * ncomp)) {
+                Ok(()) => Ok(()),
+                Err(dwt::Halt::Broken(e)) => Err(e),
+                Err(dwt::Halt::TooWide) => {
+                    wide.store(true, std::sync::atomic::Ordering::Relaxed);
+                    Ok(())
+                }
+            }
+        });
+        #[cfg(test)]
+        if wide.load(std::sync::atomic::Ordering::Relaxed) {
+            crate::recycle::NARROW_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if !wide.load(std::sync::atomic::Ordering::Relaxed) {
+            for l in last {
+                l.recycle();
+            }
+            let (width, height, components, mct_applied) = (img.width, img.height, ncomp as u8, img.mct_applied);
+            return Some(made.map(|()| TileU8 { width, height, components, data, mct_applied }));
+        }
+    }
+    let made = by_strips(&mut data, w * ncomp, h, |from, out| {
+        let mut sources = row_sources(img, &last, w, h, from);
+        wide_rows_u8(&mut sources, &level, rct, w, from, out.chunks_exact_mut(w * ncomp))
+    });
+    for l in last {
+        l.recycle();
+    }
+    let (width, height, components, mct_applied) = (img.width, img.height, ncomp as u8, img.mct_applied);
+    let tile = TileU8 { width, height, components, data, mct_applied };
+    Some(made.map(|()| tile))
+}
+
+/// [`fused_u8`]'s rows from `from` on in 32 bits: `sources`' rows into
+/// `rows`, of `w` pixels each, through the inverse RCT, level shift and clamp.
+fn wide_rows_u8<'o>(
+    sources: &mut [RowSource<'_>],
+    level: &[Level],
+    rct: bool,
+    w: usize,
+    from: usize,
+    rows: impl Iterator<Item = &'o mut [u8]>,
+) -> Result<()> {
+    if let [c0] = sources {
+        let k = level[0];
+        for (y, out) in (from..).zip(rows) {
+            for (px, &s) in out.iter_mut().zip(c0.row(y, w)?) {
+                *px = k.apply(s) as u8;
+            }
+        }
+    } else if let [c0, c1, c2] = sources {
+        // A row at a time: the three bytes of each pixel into three
+        // planes, which vectorises, then interleaved by the kernel.
+        let [k0, k1, k2] = [level[0], level[1], level[2]];
+        let mut planes = vec![0u8; 3 * w];
+        let (p0, rest) = planes.split_at_mut(w);
+        let (p1, p2) = rest.split_at_mut(w);
+        for (y, out) in (from..).zip(rows) {
+            let (r0, r1, r2) = (c0.row(y, w)?, c1.row(y, w)?, c2.row(y, w)?);
+            let px = p0.iter_mut().zip(p1.iter_mut()).zip(p2.iter_mut()).zip(r0.iter().zip(r1).zip(r2));
+            if rct {
+                for (((r, g), b), ((&y, &cb), &cr)) in px {
+                    let (vr, vg, vb) = color::rct_inverse(y, cb, cr);
+                    (*r, *g, *b) = (k0.apply(vr) as u8, k1.apply(vg) as u8, k2.apply(vb) as u8);
+                }
+            } else {
+                for (((r, g), b), ((&a, &bb), &c)) in px {
+                    (*r, *g, *b) = (k0.apply(a) as u8, k1.apply(bb) as u8, k2.apply(c) as u8);
+                }
+            }
+            petunia_kernels::planar::interleave_u8_3(p0, p1, p2, out);
+        }
+    }
+    Ok(())
+}
+
+/// The output rows of a tile at `t` in an image whose rows are `stride`
+/// bytes of `n` components a pixel: `t.h` rows of `t.w` pixels each.
+fn tile_rows<'o>(data: &'o mut [u8], stride: usize, n: usize, t: &Placed) -> impl Iterator<Item = &'o mut [u8]> {
+    let (x0, x1) = (t.x * n, (t.x + t.w) * n);
+    data[t.y * stride..].chunks_exact_mut(stride).take(t.h).map(move |r| &mut r[x0..x1])
+}
+
+/// Whether a tile at `t` lies in a `w x h` image, each of its `n` levels the
+/// tile's size.
+fn tile_fits(t: &Placed, w: usize, h: usize, n: usize) -> bool {
+    t.x + t.w <= w
+        && t.y + t.h <= h
+        && t.w > 0
+        && n > 0
+        && (t.last.is_empty() || (t.last.len() == n && t.last.iter().all(|l| l.w == t.w && l.h == t.h)))
+}
+
+/// [`decode_tile_u8`] of the codestream `cs` of several tiles, one thread
+/// decoding: each tile's levels go into its place in the output as the tile is
+/// decoded, so neither a component nor a band is ever held whole. `None` for a
+/// codestream [`decode_with`]'s sink doesn't take.
+fn tiles_u8(cs: &[u8]) -> Option<Result<TileU8>> {
+    // The output, the image's size, each component's level step and clamp,
+    // and whether every component is shallow enough for 16-bit rows, made
+    // when the first tile arrives.
+    type Made = (Vec<u8>, (usize, usize), Vec<Level>, bool);
+    let mut made: Option<Made> = None;
+    let mut sink = |comps: &[ImageComponent], t: Placed| -> Result<bool> {
+        let (data, (w, h), level, shallow) = made.get_or_insert_with(|| {
+            let (w, h) = (comps[0].width as usize, comps[0].height as usize);
+            let level = comps.iter().map(|c| Level::of(c).to_byte()).collect();
+            let shallow = comps.iter().all(|c| c.bit_depth <= 14);
+            (vec![0u8; w * h * comps.len()], (w, h), level, shallow)
+        });
+        let n = level.len();
+        if !tile_fits(&t, *w, *h, n) {
+            return Ok(false);
+        }
+        let stride = *w * n;
+        if t.last.is_empty() {
+            // Zero, through the level step.
+            let px: Vec<u8> = level.iter().map(|k| k.apply(0) as u8).collect();
+            for row in tile_rows(data, stride, n, &t) {
+                for out in row.chunks_exact_mut(n) {
+                    out.copy_from_slice(&px);
+                }
+            }
+            return Ok(true);
+        }
+        if *shallow && t.last.iter().all(|l| l.is_narrow()) {
+            match narrow_rows_u8(&t.last, level, t.rct, t.w, 0, tile_rows(data, stride, n, &t)) {
+                Ok(()) => {
+                    for l in t.last {
+                        l.recycle();
+                    }
+                    return Ok(true);
+                }
+                Err(dwt::Halt::Broken(e)) => return Err(e),
+                Err(dwt::Halt::TooWide) => {
+                    #[cfg(test)]
+                    crate::recycle::NARROW_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
+        let mut sources: Vec<RowSource> = t.last.iter().map(|l| RowSource::Level(l.rows(0))).collect();
+        wide_rows_u8(&mut sources, level, t.rct, t.w, 0, tile_rows(data, stride, n, &t))?;
+        drop(sources);
+        for l in t.last {
+            l.recycle();
+        }
+        Ok(true)
+    };
+    let (img, deferred) = match decode_with(cs, true, true, Some(&mut sink)) {
+        Ok(d) => d,
+        Err(e) => return Some(Err(e)),
+    };
+    if deferred.refused {
+        return None;
+    }
+    let (data, ..) = made?;
+    let (width, height, components, mct_applied) = (img.width, img.height, img.components.len() as u8, img.mct_applied);
+    Some(Ok(TileU8 { width, height, components, data, mct_applied }))
 }
 
 /// Give a decoded image's sample planes back to [`crate::recycle`] once a tile
@@ -334,10 +921,153 @@ fn tile_u8(img: &Image) -> Result<TileU8> {
 /// nearest-neighbour upsampled; signed sources are level-shifted into unsigned
 /// space.
 pub fn decode_tile_u16(bytes: &[u8]) -> Result<TileU16> {
-    let img = decode_any(bytes)?;
-    let tile = tile_u16(&img);
+    // Bands decoded as the output reaches them meet a broken block late and
+    // in their own order: a decode with such bands that fails runs again with
+    // every block decoded first, so that it fails as that decode does.
+    match tile_u16_deferring(bytes, crate::recycle::lazy_bands()) {
+        Err((e, true)) => retry(e, || tile_u16_deferring(bytes, false).map_err(|(e, _)| e)),
+        other => other.map_err(|(e, _)| e),
+    }
+}
+
+/// [`decode_tile_u16`] with its last steps deferred into the output, and with
+/// `lazy` its bands decoded as the output reaches them. An error comes with
+/// whether lazy bands were in play.
+fn tile_u16_deferring(bytes: &[u8], lazy: bool) -> std::result::Result<TileU16, (DecodeError, bool)> {
+    let plain = plain_codestream(bytes).map_err(|e| (e, false))?;
+    if let Some(cs) = by_tiles(plain, lazy)
+        && let Some(tile) = tiles_u16(cs)
+    {
+        return tile.map_err(|e| (e, true));
+    }
+    let (mut img, mut deferred) = decode_any_deferring(bytes, plain, lazy).map_err(|e| (e, false))?;
+    let lazy = deferred.last.iter().any(|l| l.is_lazy());
+    let tile = match fused_u16(&img, &mut deferred) {
+        Some(tile) => tile,
+        None => finish(&mut img, deferred).and_then(|()| tile_u16(&img)),
+    };
     recycle_samples(img);
-    tile
+    tile.map_err(|e| (e, lazy))
+}
+
+/// [`tile_u16`] with what [`decode_with`] deferred folded into the same pass,
+/// for one or three 16-bit components on the full grid; `None` otherwise.
+fn fused_u16(img: &Image, deferred: &mut Deferred) -> Option<Result<TileU16>> {
+    let w = img.width as usize;
+    let h = img.height as usize;
+    let ncomp = img.components.len();
+    if w == 0 || h == 0 || !(ncomp == 1 || ncomp == 3) || !deferred.level || !rows_fit(img, &deferred.last, w, h) {
+        return None;
+    }
+    let wide: Option<Vec<Wide16>> =
+        img.components.iter().map(|c| Stretch::new(c.bit_depth as u32, c.is_signed).wide16()).collect();
+    let wide = wide?;
+    // A closure, not `Level::of` itself: in the x86-64-v3 copy that carries
+    // target features, and such a function is not `Fn`.
+    #[allow(clippy::redundant_closure)]
+    let level: Vec<Level> = img.components.iter().map(|c| Level::of(c)).collect();
+    let (rct, last) = (deferred.rct, std::mem::take(&mut deferred.last));
+    let mut data = vec![0u8; w * h * ncomp * 2];
+    let made = by_strips(&mut data, 2 * w * ncomp, h, |from, out| {
+        let mut sources = row_sources(img, &last, w, h, from);
+        wide_rows_u16(&mut sources, &level, &wide, rct, w, from, out.chunks_exact_mut(2 * w * ncomp))
+    });
+    for l in last {
+        l.recycle();
+    }
+    let (width, height, components, mct_applied) = (img.width, img.height, ncomp as u8, img.mct_applied);
+    let tile = TileU16 { width, height, components, data, mct_applied };
+    Some(made.map(|()| tile))
+}
+
+/// [`fused_u16`]'s rows from `from` on: `sources`' rows into `rows`, of `w`
+/// pixels each, through the inverse RCT, level shift and clamp, and the
+/// stretch to 16 bits.
+fn wide_rows_u16<'o>(
+    sources: &mut [RowSource<'_>],
+    level: &[Level],
+    wide: &[Wide16],
+    rct: bool,
+    w: usize,
+    from: usize,
+    rows: impl Iterator<Item = &'o mut [u8]>,
+) -> Result<()> {
+    if let [c0] = sources {
+        let (l, k) = (level[0], wide[0]);
+        for (y, out) in (from..).zip(rows) {
+            for (px, &s) in out.as_chunks_mut::<2>().0.iter_mut().zip(c0.row(y, w)?) {
+                *px = k.apply(l.apply(s)).to_le_bytes();
+            }
+        }
+    } else if let [c0, c1, c2] = sources {
+        let (l, k) = ([level[0], level[1], level[2]], [wide[0], wide[1], wide[2]]);
+        for (y, out) in (from..).zip(rows) {
+            let (r0, r1, r2) = (c0.row(y, w)?, c1.row(y, w)?, c2.row(y, w)?);
+            for (px, ((&a, &b), &c)) in out.as_chunks_mut::<6>().0.iter_mut().zip(r0.iter().zip(r1).zip(r2)) {
+                let (a, b, c) = if rct { color::rct_inverse(a, b, c) } else { (a, b, c) };
+                let [a0, a1] = k[0].apply(l[0].apply(a)).to_le_bytes();
+                let [b0, b1] = k[1].apply(l[1].apply(b)).to_le_bytes();
+                let [c0, c1] = k[2].apply(l[2].apply(c)).to_le_bytes();
+                *px = [a0, a1, b0, b1, c0, c1];
+            }
+        }
+    }
+    Ok(())
+}
+
+/// [`decode_tile_u16`] of the codestream `cs` of several tiles of 16-bit
+/// components, as [`tiles_u8`] makes 8-bit ones.
+fn tiles_u16(cs: &[u8]) -> Option<Result<TileU16>> {
+    // The output, the image's size, and each component's level step and
+    // stretch, made when the first tile arrives; none when a component is
+    // not 16-bit.
+    type Made = (Vec<u8>, (usize, usize), Vec<Level>, Vec<Wide16>);
+    let mut made: Option<Option<Made>> = None;
+    let mut sink = |comps: &[ImageComponent], t: Placed| -> Result<bool> {
+        let made = made.get_or_insert_with(|| {
+            let (w, h) = (comps[0].width as usize, comps[0].height as usize);
+            #[allow(clippy::redundant_closure)]
+            let level = comps.iter().map(|c| Level::of(c)).collect();
+            let wide: Option<Vec<Wide16>> =
+                comps.iter().map(|c| Stretch::new(c.bit_depth as u32, c.is_signed).wide16()).collect();
+            Some((vec![0u8; w * h * comps.len() * 2], (w, h), level, wide?))
+        });
+        let Some((data, (w, h), level, wide)) = made else {
+            return Ok(false);
+        };
+        let n = level.len();
+        if !tile_fits(&t, *w, *h, n) {
+            return Ok(false);
+        }
+        let stride = *w * n * 2;
+        if t.last.is_empty() {
+            // Zero, through the level step and the stretch.
+            let px: Vec<u8> = level.iter().zip(wide.iter()).flat_map(|(l, k)| k.apply(l.apply(0)).to_le_bytes()).collect();
+            for row in tile_rows(data, stride, 2 * n, &t) {
+                for out in row.chunks_exact_mut(2 * n) {
+                    out.copy_from_slice(&px);
+                }
+            }
+            return Ok(true);
+        }
+        let mut sources: Vec<RowSource> = t.last.iter().map(|l| RowSource::Level(l.rows(0))).collect();
+        wide_rows_u16(&mut sources, level, wide, t.rct, t.w, 0, tile_rows(data, stride, 2 * n, &t))?;
+        drop(sources);
+        for l in t.last {
+            l.recycle();
+        }
+        Ok(true)
+    };
+    let (img, deferred) = match decode_with(cs, true, true, Some(&mut sink)) {
+        Ok(d) => d,
+        Err(e) => return Some(Err(e)),
+    };
+    if deferred.refused {
+        return None;
+    }
+    let (data, ..) = made??;
+    let (width, height, components, mct_applied) = (img.width, img.height, img.components.len() as u8, img.mct_applied);
+    Some(Ok(TileU16 { width, height, components, data, mct_applied }))
 }
 
 /// The body of [`decode_tile_u16`].
@@ -365,6 +1095,39 @@ fn tile_u16(img: &Image) -> Result<TileU16> {
         .all(|c| c.width as usize == w && c.height as usize == h);
     let pixels = w * h;
     let mut data = Vec::with_capacity(pixels * ncomp * 2);
+    // At 16 bits every component's stretch is a shift and a clamp, which the
+    // loops below do in 32 bits with nothing decided per sample, so they
+    // vectorise.
+    let wide: Option<Vec<Wide16>> = stretch.iter().map(|s| s.wide16()).collect();
+    if let (true, Some(wide)) = (no_subsample, wide) {
+        if ncomp == 1 {
+            let c0 = &img.components[0].samples[..pixels];
+            data.resize(pixels * 2, 0);
+            let k = wide[0];
+            for (px, &s) in data.as_chunks_mut::<2>().0.iter_mut().zip(c0) {
+                *px = k.apply(s).to_le_bytes();
+            }
+        } else {
+            let c0 = &img.components[0].samples[..pixels];
+            let c1 = &img.components[1].samples[..pixels];
+            let c2 = &img.components[2].samples[..pixels];
+            data.resize(pixels * 6, 0);
+            let [k0, k1, k2] = [wide[0], wide[1], wide[2]];
+            for (px, ((&a, &b), &c)) in data.as_chunks_mut::<6>().0.iter_mut().zip(c0.iter().zip(c1).zip(c2)) {
+                let [a0, a1] = k0.apply(a).to_le_bytes();
+                let [b0, b1] = k1.apply(b).to_le_bytes();
+                let [c0, c1] = k2.apply(c).to_le_bytes();
+                *px = [a0, a1, b0, b1, c0, c1];
+            }
+        }
+        return Ok(TileU16 {
+            width: img.width,
+            height: img.height,
+            components: ncomp as u8,
+            data,
+            mct_applied: img.mct_applied,
+        });
+    }
     if no_subsample {
         if ncomp == 1 {
             let c0 = &img.components[0].samples[..pixels];
@@ -439,6 +1202,26 @@ impl Stretch {
             m => ((u64::from(v) * 65535) / u64::from(m)) as u16,
         }
     }
+
+    /// The same mapping in 32 bits, for a 16-bit component.
+    fn wide16(&self) -> Option<Wide16> {
+        (self.max == 65535).then_some(Wide16 { offset: self.offset as i32 })
+    }
+}
+
+/// [`Stretch`] at 16 bits: `clamp(s + offset, 0, 65535)`, with the clamp taken
+/// before the add so the sum cannot overflow.
+#[derive(Clone, Copy)]
+struct Wide16 {
+    /// 0, or 32768 for a signed component.
+    offset: i32,
+}
+
+impl Wide16 {
+    #[inline(always)]
+    fn apply(self, s: i32) -> u16 {
+        (s.clamp(-self.offset, 65535 - self.offset) + self.offset) as u16
+    }
 }
 
 /// Nearest-neighbour addressing of a `cw x ch` component on the `w x h` image
@@ -502,12 +1285,7 @@ pub fn decode_any(bytes: &[u8]) -> Result<Image> {
             // through unchanged; callers can inspect the cdef
             // themselves via `container::find_channel_def`.
             if img.components.len() == 3
-                && let Ok(Some(cd)) = crate::container::find_channel_def(bytes)
-                    && let Some([r_src, g_src, b_src]) = cd.srgb_permutation()
-                        && r_src < 3
-                            && g_src < 3
-                            && b_src < 3
-                            && (r_src != 0 || g_src != 1 || b_src != 2)
+                && let Some([r_src, g_src, b_src]) = jp2_channel_order(bytes)
                         {
                             let mut old = std::mem::take(&mut img.components);
                             let take_or_clone = |old: &mut [ImageComponent], i: usize, used: &mut [bool; 3]| {
@@ -548,6 +1326,10 @@ pub fn decode_any(bytes: &[u8]) -> Result<Image> {
 
 fn num_tiles_x(siz: &codestream::SizSegment) -> u32 {
     (siz.xsiz - siz.xtosiz).div_ceil(siz.xtsiz)
+}
+
+fn siz_tiles_y(siz: &codestream::SizSegment) -> u32 {
+    (siz.ysiz - siz.ytosiz).div_ceil(siz.ytsiz)
 }
 
 /// Per-tile override state accumulated from tile-part headers.
@@ -758,8 +1540,12 @@ fn check_supported(header: &CodestreamHeader) -> Result<()> {
 /// (main-header defaults, already replaced by tile-part overrides
 /// when present). Tile-part per-component COC / QCC / RGN overrides
 /// and POC entries arrive in `tile_overrides`.
+///
+/// With `defer_rct`, a tile that is the whole of its components returns
+/// their last levels instead of writing them; with `part` too, a tile that
+/// is a part of them does.
 #[allow(clippy::too_many_arguments)]
-fn decode_tile(
+fn decode_tile<'b>(
     body: &[u8],
     header: &CodestreamHeader,
     cod: &CodSegment,
@@ -770,7 +1556,10 @@ fn decode_tile(
     tile_overrides: Option<&TileOverrides>,
     ppm_hdr: Option<&[u8]>,
     walker_scratch: &mut Vec<PackProgEntry>,
-) -> Result<()> {
+    defer_rct: bool,
+    lazy_body: Option<&'b [u8]>,
+    part: bool,
+) -> Result<(bool, Vec<dwt::LevelRows53<'b>>)> {
     let nl = cod.num_decomposition_levels as u32;
     let num_res = nl + 1;
 
@@ -823,11 +1612,8 @@ fn decode_tile(
         let ctb = geometry::tile_component_box(&header.siz, c_idx, tile_x, tile_y);
         let mut res_states: Vec<ResolutionState> = Vec::with_capacity(comp_num_res as usize);
         for r in 0..comp_num_res {
-            let subbands = if r == 0 {
-                vec![Orientation::Ll]
-            } else {
-                vec![Orientation::Hl, Orientation::Lh, Orientation::Hh]
-            };
+            let subbands: &[Orientation] =
+                if r == 0 { &[Orientation::Ll] } else { &[Orientation::Hl, Orientation::Lh, Orientation::Hh] };
             let res_box = geometry::resolution_box(ctb, comp_nl, r);
             let prec = precinct::resolution_precincts(
                 res_box,
@@ -839,7 +1625,7 @@ fn decode_tile(
             // Build per-band state (full-band code-block grid and
             // flat state arrays).
             let mut bands: Vec<BandState> = Vec::with_capacity(subbands.len());
-            for o in &subbands {
+            for o in subbands {
                 let sb_box = geometry::subband_box(ctb, comp_nl, r, *o);
                 let (nbx_total, nby_total) =
                     precinct::band_codeblock_grid(sb_box, prec.cblk_x_exp, prec.cblk_y_exp);
@@ -849,10 +1635,11 @@ fn decode_tile(
                     sb_box,
                     nbx_total,
                     nby_total,
-                    block_states: vec![CodeblockLayerState::default(); total_blocks],
-                    block_seg_info: vec![smallvec::SmallVec::new(); total_blocks],
-                    block_total_passes: vec![0u32; total_blocks],
-                    coeffs: crate::recycle::zeroed((sb_box.width() * sb_box.height()) as usize),
+                    blocks: vec![BlockEntry::default(); total_blocks],
+                    // Made for the blocks to be written into when the tile's
+                    // blocks are decoded together; a band decoded a row of
+                    // blocks at a time never has one.
+                    coeffs: Vec::new(),
                 });
             }
             // Build per-precinct per-band sub-grids + tag trees.
@@ -861,7 +1648,7 @@ fn decode_tile(
             for pidx in 0..total_precincts as u32 {
                 let px = pidx % prec.pw;
                 let py = pidx / prec.pw;
-                let mut prec_bands: Vec<PrecinctBandState> = Vec::with_capacity(bands.len());
+                let mut prec_bands: smallvec::SmallVec<[PrecinctBandState; 3]> = smallvec::SmallVec::new();
                 for band in &bands {
                     let ext = precinct::precinct_band_extent(prec, px, py, band.sb_box);
                     let inclusion_tree = TagTree::new(ext.cw.max(1), ext.ch.max(1));
@@ -1018,6 +1805,71 @@ fn decode_tile(
             }
         }
     }
+    // With the RCT and level shift deferred, a single tile of one or three
+    // 5-3 components, each the whole of its component, leaves each
+    // component's last level for the caller to run a row at a time into its
+    // output, so no component's samples are ever held whole.
+    let to_last = defer_rct
+        && (ncomp == 1 || ncomp == 3)
+        && per_component.iter().zip(comps.iter()).enumerate().all(|(c_idx, (state, comp))| {
+            let xorig = header.siz.xosiz.div_ceil(header.siz.components[c_idx].xrsiz as u32);
+            let yorig = header.siz.yosiz.div_ceil(header.siz.components[c_idx].yrsiz as u32);
+            let whole = state.ctb.tcx0 == xorig
+                && state.ctb.tcy0 == yorig
+                && state.ctb.width() == comp.width
+                && state.ctb.height() == comp.height;
+            state.reversible
+                && state.nl >= 1
+                && comp.samples.is_empty()
+                && (whole || part)
+                && (1..=state.nl).all(|r| level_shape(state.ctb, state.nl, r).is_some())
+        });
+    // A part of its components that cannot leave its levels is handed back
+    // before any block is decoded: the caller decodes the codestream the
+    // other way, from the start.
+    if part && !to_last {
+        tile_scratch.return_pooled();
+        return Ok((false, Vec::new()));
+    }
+    // With one thread, and the tile's body borrowed for as long as the levels
+    // live, every band is decoded a row of code-blocks at a time as the
+    // output reaches it, so no band is held whole either.
+    if let Some(body) = lazy_body
+        && to_last
+        && invalid.is_none()
+        && t1_threads() == 1
+        && plan_is_every_band_once(&per_component, &plan)
+    {
+        let mct = cod.mct == 1 && ncomp >= 3;
+        let levels: Option<Vec<dwt::LevelRows53>> = per_component
+            .into_iter()
+            .enumerate()
+            .map(|(c_idx, comp)| lazy_levels(comp, c_idx, &plan, body))
+            .collect();
+        if let Some(levels) = levels {
+            let same = |f: fn(&dwt::LevelRows53) -> usize| levels.iter().all(|l| f(l) == f(&levels[0]));
+            if !mct || (same(|l| l.w) && same(|l| l.h)) {
+                tile_scratch.return_pooled();
+                #[cfg(test)]
+                crate::recycle::LAZY_BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                // The RCT, as the transform below would choose it.
+                return Ok((mct && cod.reversible(), levels));
+            }
+        }
+        return Err(DecodeError::Unsupported(
+            "a multiple component transform over components of different sizes or wavelets".into(),
+        ));
+    }
+    // Each band gets its buffer, which the blocks are written into: zeroed,
+    // or for an HT band, whose blocks write every sample, as it comes.
+    for comp in per_component.iter_mut() {
+        for res in comp.resolutions.iter_mut() {
+            for band in res.bands.iter_mut() {
+                let n = (band.sb_box.width() * band.sb_box.height()) as usize;
+                band.coeffs = band_buffer(res.cblksty, n);
+            }
+        }
+    }
     // Each planned band's zeroed coefficients become the buffer its blocks
     // are written into, so they are zeroed once.
     let outs: Vec<Vec<i32>> = plan
@@ -1051,17 +1903,18 @@ fn decode_tile(
     // MCT=1 path and shift results by 1 ULP.
     let mut comp_f32: Vec<Vec<f32>> = vec![Vec::new(); ncomp];
     let mut comp_i32: Vec<Vec<i32>> = vec![Vec::new(); ncomp];
+    let mut comp_last: Vec<Option<dwt::LevelRows53>> = (0..ncomp).map(|_| None).collect();
     // A component's subbands and its samples are its own, so the components
     // are synthesised on whichever threads take them.
     let synthesis: Vec<_> = per_component
         .iter_mut()
-        .zip(comp_f32.iter_mut().zip(comp_i32.iter_mut()))
+        .zip(comp_f32.iter_mut().zip(comp_i32.iter_mut()).zip(comp_last.iter_mut()))
         .map(std::sync::Mutex::new)
         .collect();
     let depths: Vec<u32> = comps.iter().map(|c| u32::from(c.bit_depth)).collect();
     petunia_kernels::pool::for_units(ncomp, t1_threads(), |c_idx| {
         let mut own = synthesis[c_idx].lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (comp_state, (out_f32, out_i32)) = &mut *own;
+        let (comp_state, ((out_f32, out_i32), out_last)) = &mut *own;
         let ctb = comp_state.ctb;
         let comp_nl = comp_state.nl;
         let comp_reversible = comp_state.reversible;
@@ -1070,7 +1923,12 @@ fn decode_tile(
             .and_then(|o| o.qcc.get(&(c_idx as u16)))
             .or_else(|| header.qcc.get(&(c_idx as u16)))
             .unwrap_or(qcd);
-        if comp_reversible {
+        if comp_reversible && to_last {
+            match reversible_to_last(&mut comp_state.resolutions, comp_nl, ctb) {
+                Ok(rows) => **out_last = Some(rows),
+                Err(samples) => **out_i32 = samples,
+            }
+        } else if comp_reversible {
             **out_i32 = reconstruct_reversible(&mut comp_state.resolutions, comp_nl, ctb);
         } else {
             // HT code-blocks place their own reconstruction mid-points in whole
@@ -1090,6 +1948,31 @@ fn decode_tile(
         }
     });
     drop(synthesis);
+    if to_last {
+        let same = |a: usize, b: usize, c: usize| a == b && a == c;
+        let fits = |l: &[Option<dwt::LevelRows53>]| match l {
+            [Some(a), Some(b), Some(c)] => same(a.w, b.w, c.w) && same(a.h, b.h, c.h),
+            _ => false,
+        };
+        let mct = cod.mct == 1 && ncomp >= 3;
+        if comp_last.iter().all(Option::is_some) && (!mct || fits(&comp_last)) {
+            for comp in per_component {
+                for res in comp.resolutions {
+                    for band in res.bands {
+                        crate::recycle::give(band.coeffs);
+                    }
+                }
+            }
+            // The RCT, as the transform below would choose it.
+            return Ok((mct && cod.reversible(), comp_last.into_iter().flatten().collect()));
+        }
+        // A component left whole after all: every one is finished here.
+        for (last, out) in comp_last.iter_mut().zip(comp_i32.iter_mut()) {
+            if let Some(rows) = last.take() {
+                *out = rows.into_level()?;
+            }
+        }
+    }
 
     // Per-tile MCT. Standard requires components 0, 1, 2 to share tile
     // dimensions AND transform when MCT is in effect. Per COD.mct the
@@ -1114,10 +1997,12 @@ fn decode_tile(
             ));
         }
         if tile_reversible {
-            let (a, rest) = comp_i32.split_first_mut().unwrap();
-            let (b, rest) = rest.split_first_mut().unwrap();
-            let (c, _) = rest.split_first_mut().unwrap();
-            color::rct_inverse_planar(a, b, c);
+            if !defer_rct {
+                let (a, rest) = comp_i32.split_first_mut().unwrap();
+                let (b, rest) = rest.split_first_mut().unwrap();
+                let (c, _) = rest.split_first_mut().unwrap();
+                color::rct_inverse_planar(a, b, c);
+            }
         } else {
             let (a, rest) = comp_f32.split_first_mut().unwrap();
             let (b, rest) = rest.split_first_mut().unwrap();
@@ -1162,7 +2047,7 @@ fn decode_tile(
         }
     }
 
-    Ok(())
+    Ok((defer_rct && mct_applied && tile_reversible, Vec::new()))
 }
 
 // -------- Per-tile state -------------------------------------------
@@ -1221,20 +2106,23 @@ struct BandState {
     nbx_total: u32,
     nby_total: u32,
     /// Flat per-block state keyed by (by_total * nbx_total + bx_total).
-    block_states: Vec<CodeblockLayerState>,
-    /// Per-block list of segment entries.
+    blocks: Vec<BlockEntry>,
+    coeffs: Vec<i32>,
+}
+
+/// One code-block's packet-header state and its segments, kept together so
+/// that a band makes one allocation for its blocks.
+#[derive(Clone, Default)]
+struct BlockEntry {
+    state: CodeblockLayerState,
+    /// The block's segment entries.
     ///
     /// Each segment references its raw bytes directly by body offset ranges (no
     /// copy); see `SegInfo::parts`. For default-style blocks (no LAZY /
     /// TERMALL) this is always length 1, one segment covering all accumulated
     /// passes. For LAZY / TERMALL, each entry covers one MQ / RAW segment with
     /// its own byte length and pass count.
-    block_seg_info: Vec<smallvec::SmallVec<[SegInfo; 1]>>,
-    /// Sum of all segments' passes per block, which sizes the
-    /// pass loop in Tier-1 and to spot "no bitplanes transmitted"
-    /// early.
-    block_total_passes: Vec<u32>,
-    coeffs: Vec<i32>,
+    segs: smallvec::SmallVec<[SegInfo; 1]>,
 }
 
 #[derive(Clone, Default, Debug)]
@@ -1260,8 +2148,9 @@ struct PrecinctState {
     /// One entry per band at this resolution.
     ///
     /// For `r == 0` length is 1 (LL), and for `r > 0` length is 3 (HL, LH,
-    /// HH), matching the subband order the packet header expects.
-    bands: Vec<PrecinctBandState>,
+    /// HH), matching the subband order the packet header expects. Held in
+    /// place, as there are at most three.
+    bands: smallvec::SmallVec<[PrecinctBandState; 3]>,
 }
 
 struct PrecinctBandState {
@@ -1668,7 +2557,7 @@ fn read_packet_header_in_place(
                 let g_idx = (row_base + bx) as usize;
                 packet::decode_block_header_in_place(
                     hdr_br,
-                    &mut band.block_states[g_idx],
+                    &mut band.blocks[g_idx].state,
                     &mut pb.inclusion_tree,
                     &mut pb.zerobp_tree,
                     bx,
@@ -1728,8 +2617,7 @@ fn decode_one_packet(
     // append to the corresponding code-block segment.
     for &(band_idx, g_idx, ref part) in part_scratch.iter() {
         let band = &mut res.bands[band_idx];
-        band.block_total_passes[g_idx] += part.passes;
-        let seg_list = &mut band.block_seg_info[g_idx];
+        let seg_list = &mut band.blocks[g_idx].segs;
         if part.starts_segment || seg_list.is_empty() {
             seg_list.push(SegInfo {
                 parts: smallvec::SmallVec::new(),
@@ -1778,13 +2666,373 @@ struct BandPlan {
     reversible: bool,
 }
 
+/// Whether `plan` names every band of every component once.
+fn plan_is_every_band_once(per_component: &[ComponentState], plan: &[BandPlan]) -> bool {
+    let bands: usize = per_component.iter().flat_map(|c| &c.resolutions).map(|r| r.bands.len()).sum();
+    let mut named: Vec<(usize, usize, usize)> = plan.iter().map(|p| (p.c_idx, p.r, p.b)).collect();
+    named.sort_unstable();
+    named.dedup();
+    plan.len() == bands && named.len() == bands
+}
+
+/// A component's 5-3 levels over bands decoded a row of code-blocks at a
+/// time; `None` when a level's shape is not one [`dwt::LevelRows53`] takes.
+fn lazy_levels<'b>(
+    comp: ComponentState,
+    c_idx: usize,
+    plan: &[BandPlan],
+    body: &'b [u8],
+) -> Option<dwt::LevelRows53<'b>> {
+    let ComponentState { ctb, resolutions, nl, .. } = comp;
+    // Each resolution's bands, by orientation, as lazy bands.
+    let mut by_res: Vec<Vec<(Orientation, dwt::Band<'b>)>> = Vec::with_capacity(resolutions.len());
+    for (r, res) in resolutions.into_iter().enumerate() {
+        let ResolutionState { bands, cblk_x_exp, cblk_y_exp, cblksty, .. } = res;
+        let mut lazy = Vec::with_capacity(bands.len());
+        for (b, state) in bands.into_iter().enumerate() {
+            let p = plan.iter().find(|p| (p.c_idx, p.r, p.b) == (c_idx, r, b))?;
+            let orientation = state.orientation;
+            let band = LazyBand {
+                narrow: p.sb_mb <= 15,
+                subband: ebcot_subband(orientation),
+                state,
+                cbw_exp: cblk_x_exp,
+                cbh_exp: cblk_y_exp,
+                sb_mb: p.sb_mb,
+                roishift: p.roishift,
+                reversible: p.reversible,
+                cblksty,
+                body,
+            };
+            lazy.push((orientation, dwt::Band::Lazy(band)));
+        }
+        by_res.push(lazy);
+    }
+    let mut take = |r: usize, o: Orientation| -> Option<dwt::Band<'b>> {
+        let at = by_res.get(r)?.iter().position(|(bo, _)| *bo == o)?;
+        Some(by_res[r].swap_remove(at).1)
+    };
+    let mut ll0 = Some(take(0, Orientation::Ll)?);
+    let mut level: Option<dwt::LevelRows53<'b>> = None;
+    for r in 1..=nl {
+        let (w, h, px, py) = level_shape(ctb, nl, r)?;
+        let ru = r as usize;
+        let [hl, lh, hh] = [take(ru, Orientation::Hl)?, take(ru, Orientation::Lh)?, take(ru, Orientation::Hh)?];
+        // The coarsest levels of a thin tile can be empty, and every level
+        // below an empty one is: the first level with samples starts from an
+        // empty LL.
+        if w == 0 || h == 0 {
+            if level.is_some() {
+                return None;
+            }
+            continue;
+        }
+        level = Some(match level {
+            None => dwt::LevelRows53::new([ll0.take()?, hl, lh, hh], w, h, px, py).ok()?,
+            Some(below) => dwt::LevelRows53::above(below, [hl, lh, hh], w, h, px, py).ok()?,
+        });
+    }
+    level
+}
+
+/// A band decoded a row of code-blocks at a time, as a level's cursor reaches
+/// its rows: the blocks of each row decoded as the single-thread path of
+/// [`decode_tile_blocks`] decodes them into a whole band.
+pub(crate) struct LazyBand<'b> {
+    /// Whether every coefficient of a valid stream fits 16 bits: the band's
+    /// magnitude bit-planes number at most 15.
+    narrow: bool,
+    state: BandState,
+    cbw_exp: u32,
+    cbh_exp: u32,
+    sb_mb: u32,
+    roishift: u32,
+    reversible: bool,
+    subband: Subband,
+    cblksty: u32,
+    body: &'b [u8],
+}
+
+impl LazyBand<'_> {
+    /// Whether the band's stripes are 16-bit.
+    pub(crate) fn is_narrow(&self) -> bool {
+        self.narrow
+    }
+
+    /// The stripe a reader of this band keeps.
+    pub(crate) fn stripe(&self) -> Stripe {
+        if self.narrow { Stripe::Narrow(Vec::new()) } else { Stripe::Wide(Vec::new()) }
+    }
+
+    /// Decode the row of code-blocks that holds band row `y` into `stripe`,
+    /// the band's width a row: returns the first band row it holds and how
+    /// many. A 16-bit stripe takes each block through a 32-bit block of its
+    /// own; a coefficient that does not fit is an error, which only a broken
+    /// stream can make.
+    pub(crate) fn rows_at(&self, y: usize, stripe: &mut Stripe) -> Result<(usize, usize)> {
+        let Some(row) = self.block_row(y, stripe) else { return Ok((0, usize::MAX)) };
+        let mut merge = Vec::new();
+        let mut scratch = ebcot::TileScratch::take_pooled();
+        let decoded = self.decode_jobs(&row.jobs, row.by, row.top, row.band_w, stripe, &mut merge, &mut scratch);
+        scratch.return_pooled();
+        decoded.map(|()| (row.top, row.h))
+    }
+
+    /// [`Self::rows_at`] for two bands of one level whose rows of code-blocks
+    /// come together, as LH and HH do: their blocks are decoded in pairs
+    /// across the two bands, so that a band of one block a row still has its
+    /// quad scan run beside another's.
+    pub(crate) fn rows_at_two(
+        a: &LazyBand,
+        stripe_a: &mut Stripe,
+        b: &LazyBand,
+        stripe_b: &mut Stripe,
+        y: usize,
+    ) -> Result<[(usize, usize); 2]> {
+        let (Some(ra), Some(rb)) = (a.block_row(y, stripe_a), b.block_row(y, stripe_b)) else {
+            return Ok([a.rows_at(y, stripe_a)?, b.rows_at(y, stripe_b)?]);
+        };
+        let mut merge = Vec::new();
+        let mut scratch = ebcot::TileScratch::take_pooled();
+        let mut decode = || -> Result<()> {
+            for k in 0..ra.jobs.len().max(rb.jobs.len()) {
+                let (ja, jb) = (ra.jobs.get(k).copied(), rb.jobs.get(k).copied());
+                let pa = ja.and_then(|j| a.pair_of(j, ra.by, ra.top));
+                let pb = jb.and_then(|j| b.pair_of(j, rb.by, rb.top));
+                if let (Some(pa), Some(pb)) = (&pa, &pb) {
+                    crate::ht::decode_ht_pair_two(pa, &mut stripe_a.out(), ra.band_w, pb, &mut stripe_b.out(), rb.band_w)?;
+                    continue;
+                }
+                if let Some(j) = ja {
+                    a.decode_jobs(&[j], ra.by, ra.top, ra.band_w, stripe_a, &mut merge, &mut scratch)?;
+                }
+                if let Some(j) = jb {
+                    b.decode_jobs(&[j], rb.by, rb.top, rb.band_w, stripe_b, &mut merge, &mut scratch)?;
+                }
+            }
+            Ok(())
+        };
+        let decoded = decode();
+        scratch.return_pooled();
+        decoded.map(|()| [(ra.top, ra.h), (rb.top, rb.h)])
+    }
+
+    /// The row of code-blocks holding band row `y`, `stripe` sized for it and
+    /// its blocks no layer included zeroed: the blocks left to decode. `None`
+    /// for a band with no samples, as a thin tile's coarse levels have, whose
+    /// rows are all empty: it has no code-blocks to place them in.
+    fn block_row(&self, y: usize, stripe: &mut Stripe) -> Option<BlockRow> {
+        let (sb, cbw_exp, cbh_exp) = (self.state.sb_box, self.cbw_exp, self.cbh_exp);
+        if sb.width() == 0 || sb.height() == 0 {
+            stripe.size(0, false);
+            return None;
+        }
+        // The row of code-blocks holding band row `y`: the partition starts
+        // on a multiple of the code-block height, at or above the band.
+        let by = ((sb.try0 as usize % (1 << cbh_exp) + y) >> cbh_exp) as u32;
+        let (_, top) = precinct::codeblock_origin_in_band(sb, cbw_exp, cbh_exp, 0, by);
+        let (_, h) = precinct::codeblock_size_in_band(sb, cbw_exp, cbh_exp, 0, by);
+        let (top, h, band_w) = (top as usize, h as usize, sb.width() as usize);
+        // An HT band's blocks write every sample, and a block no layer
+        // included is zeroed below; other bands start from zeros.
+        let written = written_by_blocks(self.cblksty);
+        stripe.size(h * band_w, !written);
+        let nbx = self.state.nbx_total;
+        let mut jobs: smallvec::SmallVec<[(usize, u32); 16]> = smallvec::SmallVec::new();
+        for bx in 0..nbx {
+            let bidx = (by * nbx + bx) as usize;
+            let included = self.state.blocks[bidx].state.first_layer_included.is_some();
+            let (bw, bh) = precinct::codeblock_size_in_band(sb, cbw_exp, cbh_exp, bx, by);
+            if !included && written {
+                stripe.zero_block(band_w, top, sb, cbw_exp, cbh_exp, bx, by);
+            }
+            if included && bw > 0 && bh > 0 {
+                jobs.push((bidx, bx));
+            }
+        }
+        Some(BlockRow { by, top, h, band_w, jobs })
+    }
+
+    /// Block `(bidx, bx)` of row `by`, whose stripe starts at band row `top`,
+    /// as [`ht_pair_block`] takes it.
+    fn pair_of(&self, (bidx, bx): (usize, u32), by: u32, top: usize) -> Option<crate::ht_cleanup::PairBlock<'_>> {
+        let s = self;
+        ht_pair_block(&s.state, bidx, bx, by, s.cbw_exp, s.cbh_exp, s.sb_mb, s.roishift, s.cblksty, s.body, top)
+    }
+
+    /// The blocks `jobs` of row `by` into `stripe`, which starts at band row
+    /// `top`, two cleanup-only HT blocks of one size at a time where they come
+    /// together, as [`decode_tile_blocks`] takes them.
+    #[allow(clippy::too_many_arguments)]
+    fn decode_jobs(
+        &self,
+        jobs: &[(usize, u32)],
+        by: u32,
+        top: usize,
+        band_w: usize,
+        stripe: &mut Stripe,
+        merge: &mut Vec<u8>,
+        scratch: &mut ebcot::TileScratch,
+    ) -> Result<()> {
+        let s = self;
+        let pair_block =
+            |i, x| ht_pair_block(&s.state, i, x, by, s.cbw_exp, s.cbh_exp, s.sb_mb, s.roishift, s.cblksty, s.body, top);
+        let written = written_by_blocks(s.cblksty);
+        let mut next = 0;
+        while next < jobs.len() {
+            let (bidx, bx) = jobs[next];
+            if let Some(pa) = pair_block(bidx, bx) {
+                match jobs.get(next + 1).and_then(|&(bidx2, bx2)| pair_block(bidx2, bx2)) {
+                    Some(pb) => {
+                        crate::ht::decode_ht_pair_into_band(&pa, &pb, &mut stripe.out(), band_w)?;
+                        next += 2;
+                    }
+                    None => {
+                        crate::ht::decode_ht_one_into_band(&pa, &mut stripe.out(), band_w)?;
+                        next += 1;
+                    }
+                }
+                continue;
+            }
+            next += 1;
+            let one = |out: &mut [i32], out_w, at, merge: &mut Vec<u8>, scratch: &mut ebcot::TileScratch| {
+                decode_one_block_into_band(
+                    &s.state, bidx, bx, by, s.cbw_exp, s.cbh_exp, s.sb_mb, s.roishift, s.reversible, s.subband,
+                    s.cblksty, s.body, merge, scratch, out, out_w, at,
+                )
+            };
+            match stripe {
+                Stripe::Wide(rows) => one(rows, band_w, (0, top), merge, scratch)?,
+                Stripe::Narrow(rows) => {
+                    let (x0, y0) = precinct::codeblock_origin_in_band(s.state.sb_box, s.cbw_exp, s.cbh_exp, bx, by);
+                    let (bw, bh) = precinct::codeblock_size_in_band(s.state.sb_box, s.cbw_exp, s.cbh_exp, bx, by);
+                    let (x0, y0, bw, bh) = (x0 as usize, y0 as usize, bw as usize, bh as usize);
+                    let mut block =
+                        if written { crate::recycle::overwritten(bw * bh) } else { crate::recycle::zeroed(bw * bh) };
+                    let decoded = one(&mut block, bw, (x0, y0), merge, scratch);
+                    let fits = decoded.is_ok()
+                        && crate::ht_cleanup::narrow_into(rows, band_w, (x0, y0 - top), &block, bw, (bw, bh));
+                    crate::recycle::give(block);
+                    decoded?;
+                    if !fits {
+                        return Err(DecodeError::OutOfRange(
+                            "a coefficient wider than its band's magnitude bit-planes".into(),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A lazy band's row of code-blocks as [`LazyBand::rows_at`] sets it up: its
+/// index, the first band row it holds and how many, the band's width, and the
+/// blocks to decode as `(block index, bx)`.
+struct BlockRow {
+    by: u32,
+    top: usize,
+    h: usize,
+    band_w: usize,
+    jobs: smallvec::SmallVec<[(usize, u32); 16]>,
+}
+
+/// A lazy band's current row of code-blocks, the band's width a row: 32-bit
+/// coefficients, or 16-bit ones, each block decoded through a 32-bit block of
+/// [`crate::recycle`]'s.
+pub(crate) enum Stripe {
+    Wide(Vec<i32>),
+    Narrow(Vec<i16>),
+}
+
+impl Stripe {
+    /// Where HT blocks write into this stripe.
+    fn out(&mut self) -> crate::ht_cleanup::Out<'_> {
+        match self {
+            Stripe::Wide(rows) => crate::ht_cleanup::Out::Wide(rows),
+            Stripe::Narrow(rows) => crate::ht_cleanup::Out::Narrow(rows),
+        }
+    }
+
+    /// Make room for at least `n` coefficients, the first `n` zeroed with
+    /// `zero`, else as they were: the stripe only grows, so a stripe whose
+    /// blocks write every sample is not filled again for each row of blocks.
+    fn size(&mut self, n: usize, zero: bool) {
+        fn sized<T: Copy + Default>(rows: &mut Vec<T>, n: usize, zero: bool, _mark: T) {
+            if rows.len() < n {
+                rows.resize(n, T::default());
+            }
+            if zero {
+                rows[..n].fill(T::default());
+            } else {
+                // With debug assertions or `--cfg petunia_poison_reuse` a kept
+                // stripe is filled with a mark first, as kept buffers are, so a
+                // sample its blocks fail to write shows as one.
+                #[cfg(any(debug_assertions, petunia_poison_reuse))]
+                rows[..n].fill(_mark);
+            }
+        }
+        match self {
+            Stripe::Wide(rows) => sized(rows, n, zero, 0x5A5A_5A5A),
+            Stripe::Narrow(rows) => sized(rows, n, zero, 0x5A5A),
+        }
+    }
+
+    /// Zero the rectangle of block `(bx, by)` in a stripe starting at band row
+    /// `top`.
+    #[allow(clippy::too_many_arguments)]
+    fn zero_block(
+        &mut self,
+        band_w: usize,
+        top: usize,
+        sb: ResolutionBox,
+        cbw_exp: u32,
+        cbh_exp: u32,
+        bx: u32,
+        by: u32,
+    ) {
+        match self {
+            Stripe::Wide(rows) => zero_block(rows, band_w, (0, top), sb, cbw_exp, cbh_exp, bx, by),
+            Stripe::Narrow(rows) => {
+                let (bw, bh) = precinct::codeblock_size_in_band(sb, cbw_exp, cbh_exp, bx, by);
+                let (x0, y0) = precinct::codeblock_origin_in_band(sb, cbw_exp, cbh_exp, bx, by);
+                for y in 0..bh as usize {
+                    let at = (y0 as usize - top + y) * band_w + x0 as usize;
+                    rows[at..at + bw as usize].fill(0);
+                }
+            }
+        }
+    }
+
+    /// Row `k` of a 16-bit stripe whose rows are `w` samples.
+    pub(crate) fn row16(&self, k: usize, w: usize) -> &[i16] {
+        match self {
+            Stripe::Narrow(rows) => &rows[k * w..(k + 1) * w],
+            Stripe::Wide(_) => unreachable!("a 16-bit cursor reads 16-bit stripes"),
+        }
+    }
+
+    /// Row `k` of the stripe into `out`, which holds the band's width.
+    pub(crate) fn read(&self, k: usize, out: &mut [i32]) {
+        let w = out.len();
+        match self {
+            Stripe::Wide(rows) => out.copy_from_slice(&rows[k * w..(k + 1) * w]),
+            Stripe::Narrow(rows) => {
+                for (o, &v) in out.iter_mut().zip(&rows[k * w..(k + 1) * w]) {
+                    *o = i32::from(v);
+                }
+            }
+        }
+    }
+}
+
 /// The transmitted code-blocks of `band`, as `(block index, bx, by)`.
 fn band_blocks(band: &BandState, cbw_exp: u32, cbh_exp: u32) -> Vec<(usize, u32, u32)> {
     let mut blocks = Vec::new();
     for by in 0..band.nby_total {
         for bx in 0..band.nbx_total {
             let bidx = (by * band.nbx_total + bx) as usize;
-            if band.block_states[bidx].first_layer_included.is_none() {
+            if band.blocks[bidx].state.first_layer_included.is_none() {
                 continue;
             }
             let (bw, bh) = precinct::codeblock_size_in_band(band.sb_box, cbw_exp, cbh_exp, bx, by);
@@ -1851,13 +3099,18 @@ fn decode_tile_blocks(
             }
         })
         .collect();
-    // `outs` holds each band's coefficients as the tile's state made them,
-    // zeros of the band's size; a band planned twice or not at all gets zeros.
+    // `outs` holds each band's coefficients as the tile's state made them, a
+    // buffer of the band's size from [`band_buffer`]; a band planned twice or
+    // not at all gets zeros. An HT band's buffer is left as it was, since its
+    // blocks write every sample: `unwritten[k]` says which bands those are.
     outs.resize_with(bands.len(), Vec::new);
-    for (out, b) in outs.iter_mut().zip(&bands) {
+    let mut unwritten = vec![false; bands.len()];
+    for ((out, b), unwritten) in outs.iter_mut().zip(&bands).zip(unwritten.iter_mut()) {
         let n = (b.state.sb_box.width() * b.state.sb_box.height()) as usize;
         if out.len() != n {
             *out = crate::recycle::zeroed(n);
+        } else {
+            *unwritten = written_by_blocks(b.cblksty);
         }
     }
     // Every block, as `(band, block index, bx, by)`, in band order.
@@ -1880,9 +3133,38 @@ fn decode_tile_blocks(
 
     let threads = t1_threads().min(jobs.len());
     if threads <= 1 {
-        for &(k, bidx, bx, by) in &jobs {
+        // A block no layer included writes nothing, so in a band its blocks
+        // fill, its rectangle is zeroed here.
+        for (k, b) in bands.iter().enumerate().filter(|(k, _)| unwritten[*k]) {
+            let band_w = b.state.sb_box.width() as usize;
+            for by in 0..b.state.nby_total {
+                for bx in 0..b.state.nbx_total {
+                    let bidx = (by * b.state.nbx_total + bx) as usize;
+                    if b.state.blocks[bidx].state.first_layer_included.is_none() {
+                        zero_block(&mut outs[k], band_w, (0, 0), b.state.sb_box, b.cbw_exp, b.cbh_exp, bx, by);
+                    }
+                }
+            }
+        }
+        let mut next = 0;
+        while next < jobs.len() {
+            let (k, bidx, bx, by) = jobs[next];
             let b = &bands[k];
             let band_w = b.state.sb_box.width() as usize;
+            // Two cleanup-only HT blocks next to each other in a band go
+            // together: their quad scans run side by side.
+            if let Some(&(_, bidx2, bx2, by2)) = jobs.get(next + 1).filter(|j| j.0 == k) {
+                let pair = [(bidx, bx, by), (bidx2, bx2, by2)].map(|(i, x, y)| {
+                    ht_pair_block(b.state, i, x, y, b.cbw_exp, b.cbh_exp, b.sb_mb, b.roishift, b.cblksty, body, 0)
+                });
+                if let [Some(pa), Some(pb)] = pair {
+                    let out = &mut crate::ht_cleanup::Out::Wide(&mut outs[k]);
+                    crate::ht::decode_ht_pair_into_band(&pa, &pb, out, band_w)?;
+                    next += 2;
+                    continue;
+                }
+            }
+            next += 1;
             decode_one_block_into_band(
                 b.state,
                 bidx,
@@ -1900,6 +3182,7 @@ fn decode_tile_blocks(
                 scratch,
                 &mut outs[k],
                 band_w,
+                (0, 0),
             )?;
         }
         return Ok(outs);
@@ -1914,17 +3197,68 @@ fn decode_tile_blocks(
     let first_err: std::sync::Mutex<Option<(usize, DecodeError)>> = std::sync::Mutex::new(None);
     type Own = (ebcot::TileScratch, Vec<u8>, Vec<(usize, DecodedBlock)>);
     let own = || -> Own { (ebcot::TileScratch::new(), Vec::new(), Vec::new()) };
-    let results = petunia_kernels::pool::for_units_with(jobs.len(), threads, own, |(scratch, merge, out), i| {
+    // A unit is two jobs: two cleanup-only HT blocks of one size in one band
+    // are decoded together, their quad scans side by side, into one buffer
+    // that holds the first above the second.
+    let pair = |i: usize| -> Option<[crate::ht_cleanup::PairBlock; 2]> {
+        let (&(k, ia, xa, ya), &(kb, ib, xb, yb)) = (jobs.get(i)?, jobs.get(i + 1)?);
+        // Two blocks of one band: the second job's index is into its own band.
+        if k != kb {
+            return None;
+        }
+        let b = &bands[k];
+        let at = |i, x, y| {
+            ht_pair_block(b.state, i, x, y, b.cbw_exp, b.cbh_exp, b.sb_mb, b.roishift, b.cblksty, body, 0)
+        };
+        match (at(ia, xa, ya)?, at(ib, xb, yb)?) {
+            (pa, pb) if (pa.w, pa.h) == (pb.w, pb.h) => Some([pa, pb]),
+            _ => None,
+        }
+    };
+    let fail = |i: usize, e: DecodeError| {
+        failed.store(true, Ordering::Relaxed);
+        let mut slot = first_err.lock().unwrap();
+        if slot.as_ref().is_none_or(|(j, _)| i < *j) {
+            *slot = Some((i, e));
+        }
+    };
+    let units = jobs.len().div_ceil(2);
+    let results = petunia_kernels::pool::for_units_with(units, threads, own, |(scratch, merge, out), u| {
         if failed.load(Ordering::Relaxed) {
             return;
         }
-        match decode(&jobs[i], merge, scratch) {
-            Ok(d) => out.push((jobs[i].0, d)),
-            Err(e) => {
-                failed.store(true, Ordering::Relaxed);
-                let mut slot = first_err.lock().unwrap();
-                if slot.as_ref().is_none_or(|(j, _)| i < *j) {
-                    *slot = Some((i, e));
+        let i = 2 * u;
+        if let Some([pa, pb]) = pair(i) {
+            let (w, h) = (pa.w, pa.h);
+            let mut both = vec![0i32; 2 * w * h];
+            let first = crate::ht_cleanup::PairBlock { bx0: 0, by0: 0, ..pa };
+            let second = crate::ht_cleanup::PairBlock { bx0: 0, by0: h, ..pb };
+            let into = &mut crate::ht_cleanup::Out::Wide(&mut both);
+            match crate::ht::decode_ht_pair_into_band(&first, &second, into, w) {
+                Ok(()) => {
+                    let second = both.split_off(w * h);
+                    for (p, coeffs) in [(pa, both), (pb, second)] {
+                        out.push((jobs[i].0, DecodedBlock { bx0: p.bx0, by0: p.by0, block_w: w, block_h: h, coeffs }));
+                    }
+                }
+                // Each block alone, which reports the first of them that fails.
+                Err(_) => {
+                    for j in [i, i + 1] {
+                        if let Err(e) = decode(&jobs[j], merge, scratch) {
+                            fail(j, e);
+                            return;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        for j in (i..i + 2).filter(|&j| j < jobs.len()) {
+            match decode(&jobs[j], merge, scratch) {
+                Ok(d) => out.push((jobs[j].0, d)),
+                Err(e) => {
+                    fail(j, e);
+                    return;
                 }
             }
         }
@@ -1932,10 +3266,46 @@ fn decode_tile_blocks(
     if let Some((_, e)) = first_err.into_inner().unwrap() {
         return Err(e);
     }
+    for (out, _) in outs.iter_mut().zip(&unwritten).filter(|(_, u)| **u) {
+        out.fill(0);
+    }
     for (k, decoded) in results.into_iter().flat_map(|(_, _, out)| out) {
         scatter_block(&mut outs[k], bands[k].state.sb_box.width() as usize, &decoded);
     }
     Ok(outs)
+}
+
+/// Whether a band of code-block style `cblksty` gets every sample from its
+/// blocks: an HT-only band, whose decoder writes each block's whole rectangle.
+fn written_by_blocks(cblksty: u32) -> bool {
+    cblksty & 0xC0 == 0x40
+}
+
+/// A band's coefficient buffer of `n` samples: zeroed, unless its blocks
+/// write every sample ([`written_by_blocks`]).
+fn band_buffer(cblksty: u32, n: usize) -> Vec<i32> {
+    if written_by_blocks(cblksty) { crate::recycle::overwritten(n) } else { crate::recycle::zeroed(n) }
+}
+
+/// Zero the rectangle of code-block `(bx, by)` in a band of row stride
+/// `band_w`.
+#[allow(clippy::too_many_arguments)]
+fn zero_block(
+    out: &mut [i32],
+    band_w: usize,
+    (left, top): (usize, usize),
+    sb_box: ResolutionBox,
+    cbw_exp: u32,
+    cbh_exp: u32,
+    bx: u32,
+    by: u32,
+) {
+    let (bw, bh) = precinct::codeblock_size_in_band(sb_box, cbw_exp, cbh_exp, bx, by);
+    let (x0, y0) = precinct::codeblock_origin_in_band(sb_box, cbw_exp, cbh_exp, bx, by);
+    for y in 0..bh as usize {
+        let at = (y0 as usize - top + y) * band_w + x0 as usize - left;
+        out[at..at + bw as usize].fill(0);
+    }
 }
 
 /// A decoded code-block plus where it belongs in the band's sample grid.
@@ -1977,6 +3347,7 @@ fn decode_one_block_into_band(
     scratch: &mut ebcot::TileScratch,
     band_out: &mut [i32],
     band_w: usize,
+    (left, top): (usize, usize),
 ) -> Result<()> {
     if (cblksty & 0xC0) == 0xC0 {
         return Err(DecodeError::Unsupported(
@@ -1984,11 +3355,11 @@ fn decode_one_block_into_band(
         ));
     }
 
-    let state = &band.block_states[bidx];
+    let state = &band.blocks[bidx].state;
     let (block_w, block_h) =
         precinct::codeblock_size_in_band(band.sb_box, cbw_exp, cbh_exp, bx, by);
     let block_mb = subband_mb.saturating_sub(state.zero_bit_planes);
-    let seg_list = &band.block_seg_info[bidx];
+    let seg_list = &band.blocks[bidx].segs;
 
     merge_scratch.clear();
     let mut merge_ranges: smallvec::SmallVec<[(usize, usize); 4]> = smallvec::SmallVec::new();
@@ -2022,10 +3393,13 @@ fn decode_one_block_into_band(
     }
     let (bx0, by0) =
         precinct::codeblock_origin_in_band(band.sb_box, cbw_exp, cbh_exp, bx, by);
+    // `band_out` starts at band column `left` of band row `top`.
+    let (bx0, by0) = (bx0 - left as u32, by0 - top as u32);
     if (cblksty & 0xC0) == 0x40 {
         let z_blk: u32 = segs.iter().map(|s| s.passes).sum();
         let cleanup: &[u8] = segs.first().map(|s| s.bytes).unwrap_or(&[]);
         if cleanup.len() < 2 {
+            zero_block(band_out, band_w, (left, top), band.sb_box, cbw_exp, cbh_exp, bx, by);
             return Ok(());
         }
         let refine: Option<&[u8]> = segs.get(1).map(|s| s.bytes);
@@ -2063,6 +3437,41 @@ fn decode_one_block_into_band(
     )
 }
 
+/// A block that [`crate::ht::decode_ht_pair_into_band`] can take: an HT block
+/// of the cleanup pass alone, without an ROI shift, whose segments lie whole
+/// in `body`. Its cleanup segment, `p_shift` and place in the band, and its
+/// size.
+#[allow(clippy::too_many_arguments)]
+fn ht_pair_block<'a>(
+    band: &BandState,
+    bidx: usize,
+    bx: u32,
+    by: u32,
+    cbw_exp: u32,
+    cbh_exp: u32,
+    subband_mb: u32,
+    roishift: u32,
+    cblksty: u32,
+    body: &'a [u8],
+    top: usize,
+) -> Option<crate::ht_cleanup::PairBlock<'a>> {
+    let segs = &band.blocks[bidx].segs;
+    let passes: u32 = segs.iter().map(|s| s.passes).sum();
+    if cblksty & 0xC0 != 0x40 || roishift != 0 || passes >= 2 || segs.iter().any(|s| s.parts.len() > 1) {
+        return None;
+    }
+    let &[(s, e)] = segs.first()?.parts.as_slice() else { return None };
+    let dcup = body.get(s as usize..e as usize)?;
+    if dcup.len() < 2 || !crate::recycle::two_scan_cleanup() {
+        return None;
+    }
+    let (w, h) = precinct::codeblock_size_in_band(band.sb_box, cbw_exp, cbh_exp, bx, by);
+    let (bx0, by0) = precinct::codeblock_origin_in_band(band.sb_box, cbw_exp, cbh_exp, bx, by);
+    let p_shift = subband_mb.saturating_sub(band.blocks[bidx].state.zero_bit_planes).saturating_sub(1);
+    let (bx0, by0, w, h) = (bx0 as usize, by0 as usize - top, w as usize, h as usize);
+    Some(crate::ht_cleanup::PairBlock { dcup, p_shift, bx0, by0, w, h })
+}
+
 /// Decode a single code-block `(bx, by)` of `band` to its sample rectangle.
 ///
 /// Pure with respect to `band` and `body` (immutable reads); the two scratch
@@ -2084,11 +3493,11 @@ fn decode_one_block(
     merge_scratch: &mut Vec<u8>,
     scratch: &mut ebcot::TileScratch,
 ) -> Result<DecodedBlock> {
-    let state = &band.block_states[bidx];
+    let state = &band.blocks[bidx].state;
     let (block_w, block_h) =
         precinct::codeblock_size_in_band(band.sb_box, cbw_exp, cbh_exp, bx, by);
     let block_mb = subband_mb.saturating_sub(state.zero_bit_planes);
-    let seg_list = &band.block_seg_info[bidx];
+    let seg_list = &band.blocks[bidx].segs;
 
     // Build segment slices over `body`. Single-part segments (the common case)
     // reference the body bytes directly with zero copy. Multi-part segments -
@@ -2250,73 +3659,179 @@ fn step_packed(qcd: &QcdSegment, sb_num: usize) -> u16 {
 // -------- DWT synthesis --------------------------------------------
 
 fn reconstruct_reversible(res: &mut [ResolutionState], nl: u32, ctb: ComponentTileBox) -> Vec<i32> {
+    reversible_levels(res, nl, ctb, nl).0
+}
+
+/// [`reconstruct_reversible`] as a chain of [`dwt::LevelRows53`], each level
+/// on the one below, for the caller to run a row at a time; or, when a
+/// level's subbands do not fit one, the whole component.
+fn reversible_to_last(
+    res: &mut [ResolutionState],
+    nl: u32,
+    ctb: ComponentTileBox,
+) -> std::result::Result<dwt::LevelRows53<'static>, Vec<i32>> {
+    use dwt::Band::Whole;
+    let whole = |b: dwt::Band| match b {
+        Whole(v) => v,
+        dwt::Band::Lazy(_) => unreachable!("only whole bands are made here"),
+    };
+    let ll0 = std::mem::take(&mut res[0].bands[0].coeffs);
+    let mut low: std::result::Result<dwt::LevelRows53, Vec<i32>> = Err(ll0);
+    for r in 1..=nl as usize {
+        // An empty level below every level with samples is passed over, as
+        // the levels decoded a row at a time pass it.
+        if low.is_err() && level_shape(ctb, nl, r as u32).is_some_and(|(w, h, ..)| w == 0 || h == 0) {
+            continue;
+        }
+        let bands = [Orientation::Hl, Orientation::Lh, Orientation::Hh].map(|o| take_coeffs(&mut res[r], o));
+        let built = match (level_shape(ctb, nl, r as u32), low) {
+            (Some((w, h, px, py)), Err(ll)) => {
+                let [hl, lh, hh] = bands;
+                dwt::LevelRows53::new([ll, hl, lh, hh].map(Whole), w, h, px, py)
+                    .map_err(|[ll, hl, lh, hh]| (Err(whole(ll)), [hl, lh, hh].map(whole)))
+            }
+            (Some((w, h, px, py)), Ok(below)) => dwt::LevelRows53::above(below, bands.map(Whole), w, h, px, py)
+                .map_err(|(below, bands)| (Ok(below), bands.map(whole))),
+            (None, below) => Err((below, bands)),
+        };
+        match built {
+            Ok(level) => low = Ok(level),
+            Err((below, bands)) => {
+                // This level and those above it run whole, the subbands back
+                // where the plain path takes them.
+                for (o, coeffs) in [Orientation::Hl, Orientation::Lh, Orientation::Hh].into_iter().zip(bands) {
+                    if let Some(band) = res[r].bands.iter_mut().find(|b| b.orientation == o) {
+                        band.coeffs = coeffs;
+                    }
+                }
+                let (mut ll, mut dims) = match below {
+                    Ok(level) => {
+                        let dims = (level.w, level.h);
+                        // Whole bands make every row.
+                        (level.into_level().unwrap_or_default(), dims)
+                    }
+                    Err(ll) => {
+                        let b = geometry::subband_box(ctb, nl, 0, Orientation::Ll);
+                        (ll, (b.width() as usize, b.height() as usize))
+                    }
+                };
+                for r in r..=nl as usize {
+                    (ll, dims) = reversible_level(res, nl, ctb, r, ll, dims);
+                }
+                return Err(ll);
+            }
+        }
+    }
+    low
+}
+
+/// The size and origin parities of level `r` (1 to `nl`) of a component's
+/// 5-3 transform, when its LL and subbands tile it as [`dwt::Subbands`] lays
+/// them out.
+fn level_shape(ctb: ComponentTileBox, nl: u32, r: u32) -> Option<(usize, usize, usize, usize)> {
+    let prev = if r == 1 {
+        geometry::subband_box(ctb, nl, 0, Orientation::Ll)
+    } else {
+        geometry::resolution_box(ctb, nl, r - 1)
+    };
+    let next = geometry::resolution_box(ctb, nl, r);
+    let dims = |o| {
+        let b = geometry::subband_box(ctb, nl, r, o);
+        (b.width() as usize, b.height() as usize)
+    };
+    let (w, h) = (next.width() as usize, next.height() as usize);
+    let (px, py) = ((next.trx0 & 1) as usize, (next.try0 & 1) as usize);
+    let ll = (prev.width() as usize, prev.height() as usize);
+    level_is_tiled(ll, [Orientation::Hl, Orientation::Lh, Orientation::Hh].map(dims), (w, h), (px, py))
+        .then_some((w, h, px, py))
+}
+
+/// Levels `1..=levels` of the inverse 5-3 transform of a component: its
+/// samples at resolution `levels`, and their width and height.
+fn reversible_levels(
+    res: &mut [ResolutionState],
+    nl: u32,
+    ctb: ComponentTileBox,
+    levels: u32,
+) -> (Vec<i32>, (usize, usize)) {
     let mut ll = std::mem::take(&mut res[0].bands[0].coeffs);
-    let (mut ll_w, mut ll_h) = {
+    let mut dims = {
         let r0 = geometry::subband_box(ctb, nl, 0, Orientation::Ll);
         (r0.width() as usize, r0.height() as usize)
     };
-    for r in 1..=nl as usize {
-        let hl = take_coeffs(&mut res[r], Orientation::Hl);
-        let lh = take_coeffs(&mut res[r], Orientation::Lh);
-        let hh = take_coeffs(&mut res[r], Orientation::Hh);
-        let hl_box = geometry::subband_box(ctb, nl, r as u32, Orientation::Hl);
-        let lh_box = geometry::subband_box(ctb, nl, r as u32, Orientation::Lh);
-        let hh_box = geometry::subband_box(ctb, nl, r as u32, Orientation::Hh);
-        let next = geometry::resolution_box(ctb, nl, r as u32);
-        let next_w = next.width() as usize;
-        let next_h = next.height() as usize;
-        // Per Annex B.5: the interleaved signal's parity at position
-        // p depends on `(p + tbx0) mod 2` for the reconstructed
-        // signal X. Concretely, LL goes at even X positions globally;
-        // expressed in LOCAL positions within the next-resolution
-        // box this maps to a parity offset of `next.trx0 mod 2` for
-        // LL, and `1 - that` for HL. Tile origins at odd
-        // reference-grid positions (common in multi-tile images)
-        // swap the parity of LL / HL assignment.
-        let px = (next.trx0 & 1) as usize;
-        let py = (next.try0 & 1) as usize;
-        let tiles_level = level_is_tiled(
-            (ll_w, ll_h),
-            [hl_box, lh_box, hh_box].map(|b| (b.width() as usize, b.height() as usize)),
-            (next_w, next_h),
-            (px, py),
-        );
-        let bands = dwt::Subbands { ll: &ll, hl: &hl, lh: &lh, hh: &hh };
-        let fused = if tiles_level { dwt::inverse_level_53(&bands, next_w, next_h, px, py) } else { None };
-        if let Some(buf) = fused {
-            for done in [std::mem::replace(&mut ll, buf), hl, lh, hh] {
-                crate::recycle::give(done);
-            }
-            ll_w = next_w;
-            ll_h = next_h;
-            continue;
-        }
-        let mut buf = interleave_subbands_i32(
-            &ll,
-            ll_w,
-            ll_h,
-            &hl,
-            hl_box.width() as usize,
-            hl_box.height() as usize,
-            &lh,
-            lh_box.width() as usize,
-            lh_box.height() as usize,
-            &hh,
-            hh_box.width() as usize,
-            hh_box.height() as usize,
-            next_w,
-            next_h,
-            px,
-            py,
-        );
-        dwt::inverse_2d_53(&mut buf, next_w, next_h, px as u32, py as u32);
-        for done in [std::mem::replace(&mut ll, buf), hl, lh, hh] {
-            crate::recycle::give(done);
-        }
-        ll_w = next_w;
-        ll_h = next_h;
+    for r in 1..=levels as usize {
+        (ll, dims) = reversible_level(res, nl, ctb, r, ll, dims);
     }
-    ll
+    (ll, dims)
+}
+
+/// Level `r` of the inverse 5-3 transform of a component, from the samples
+/// `ll` of resolution `r - 1` (`ll_w x ll_h`) and level `r`'s three subbands,
+/// taken from `res`: the samples of resolution `r`, and their size.
+fn reversible_level(
+    res: &mut [ResolutionState],
+    nl: u32,
+    ctb: ComponentTileBox,
+    r: usize,
+    ll: Vec<i32>,
+    (ll_w, ll_h): (usize, usize),
+) -> (Vec<i32>, (usize, usize)) {
+    let hl = take_coeffs(&mut res[r], Orientation::Hl);
+    let lh = take_coeffs(&mut res[r], Orientation::Lh);
+    let hh = take_coeffs(&mut res[r], Orientation::Hh);
+    let hl_box = geometry::subband_box(ctb, nl, r as u32, Orientation::Hl);
+    let lh_box = geometry::subband_box(ctb, nl, r as u32, Orientation::Lh);
+    let hh_box = geometry::subband_box(ctb, nl, r as u32, Orientation::Hh);
+    let next = geometry::resolution_box(ctb, nl, r as u32);
+    let next_w = next.width() as usize;
+    let next_h = next.height() as usize;
+    // Per Annex B.5: the interleaved signal's parity at position
+    // p depends on `(p + tbx0) mod 2` for the reconstructed
+    // signal X. Concretely, LL goes at even X positions globally;
+    // expressed in LOCAL positions within the next-resolution
+    // box this maps to a parity offset of `next.trx0 mod 2` for
+    // LL, and `1 - that` for HL. Tile origins at odd
+    // reference-grid positions (common in multi-tile images)
+    // swap the parity of LL / HL assignment.
+    let px = (next.trx0 & 1) as usize;
+    let py = (next.try0 & 1) as usize;
+    let tiles_level = level_is_tiled(
+        (ll_w, ll_h),
+        [hl_box, lh_box, hh_box].map(|b| (b.width() as usize, b.height() as usize)),
+        (next_w, next_h),
+        (px, py),
+    );
+    let bands = dwt::Subbands { ll: &ll, hl: &hl, lh: &lh, hh: &hh };
+    let fused = if tiles_level { dwt::inverse_level_53(&bands, next_w, next_h, px, py) } else { None };
+    let buf = match fused {
+        Some(buf) => buf,
+        None => {
+            let mut buf = interleave_subbands_i32(
+                &ll,
+                ll_w,
+                ll_h,
+                &hl,
+                hl_box.width() as usize,
+                hl_box.height() as usize,
+                &lh,
+                lh_box.width() as usize,
+                lh_box.height() as usize,
+                &hh,
+                hh_box.width() as usize,
+                hh_box.height() as usize,
+                next_w,
+                next_h,
+                px,
+                py,
+            );
+            dwt::inverse_2d_53(&mut buf, next_w, next_h, px as u32, py as u32);
+            buf
+        }
+    };
+    for done in [ll, hl, lh, hh] {
+        crate::recycle::give(done);
+    }
+    (buf, (next_w, next_h))
 }
 
 fn reconstruct_irreversible(

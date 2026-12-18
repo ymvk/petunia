@@ -92,6 +92,7 @@ pub mod ebcot;
 pub mod error;
 pub mod geometry;
 pub mod ht;
+mod ht_cleanup;
 pub mod ht_tables;
 pub mod markers;
 pub mod mq;
@@ -114,7 +115,8 @@ pub type RowHalves<'a> = dyn FnMut(usize, &mut [i32], &mut [i32]) + 'a;
 
 petunia_macros::x86_v3_copy! {
     mod v3 = [
-        bit_reader, color, decode, dwt, ebcot, geometry, ht, ht_tables, mq, packet, precinct, quant, tag_tree,
+        bit_reader, color, decode, dwt, ebcot, geometry, ht, ht_cleanup, ht_tables, mq, packet, precinct, quant,
+        tag_tree,
     ];
     /// Decode a JPEG 2000 codestream (raw or JP2) and materialise an 8-bit
     /// interleaved tile.

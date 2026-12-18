@@ -27,6 +27,7 @@
 pub mod adler32;
 pub mod crc;
 pub mod filter;
+pub mod htj2k;
 pub mod io;
 pub mod lz4;
 pub mod mem;

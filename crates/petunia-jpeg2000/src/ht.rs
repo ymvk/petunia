@@ -49,6 +49,10 @@
 //! logic §7.3.7, the Annex C CxtVLC tables), then SigProp and MagRef
 //! (§7.4-7.5).
 //!
+//! A block that carries the cleanup pass alone, without an ROI shift, is
+//! decoded by `ht_cleanup` instead, in two scans over unstuffed streams; the
+//! cleanup scan here is the reference it falls back to and is tested against.
+//!
 //! # A map of the byte-streams
 //!
 //! An HT cleanup segment (`Dcup`, `Lcup` bytes) is unpacked into three
@@ -85,7 +89,7 @@ const MAX_SCUP: usize = 4079;
 
 /// Whether any byte of `word` is `b`.
 #[inline(always)]
-fn has_byte(word: u64, b: u8) -> bool {
+pub(crate) fn has_byte(word: u64, b: u8) -> bool {
     let x = word ^ (u64::from(b) * 0x0101_0101_0101_0101);
     (x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080) != 0
 }
@@ -305,6 +309,7 @@ impl MagSgnReader {
 /// (most-significant bit first), synthesizing `0xFF` past the segment end.
 ///
 /// Stuffing skips the MSB of any byte following a `0xFF`.
+#[derive(Clone, Copy)]
 pub(crate) struct MelBitReader {
     pos: usize,
     bits: u32,
@@ -328,6 +333,63 @@ impl MelBitReader {
         }
         self.bits -= 1;
         (self.tmp >> self.bits) & 1
+    }
+}
+
+/// The MEL bits of [`MelBitReader`], whole bytes at a time into an
+/// accumulator, so that a codeword is a shift and a mask: its first bit
+/// highest, `n` of them held.
+#[derive(Clone, Copy)]
+pub(crate) struct MelBits {
+    acc: u64,
+    n: u32,
+    pos: usize,
+    last: u32,
+}
+
+impl MelBits {
+    pub(crate) fn new(seg: &CleanupSegment) -> Self {
+        Self { acc: 0, n: 0, pos: seg.pcup, last: 0 }
+    }
+
+    /// Hold at least 57 bits: a byte after `0xFF` gives its low seven, past
+    /// the segment the bytes are `0xFF`, as [`MelBitReader::import_bit`]
+    /// reads them.
+    #[inline]
+    pub(crate) fn fill(&mut self, seg: &CleanupSegment) {
+        while self.n <= 56 {
+            let bits = if self.last == 0xFF { 7 } else { 8 };
+            let byte = if self.pos < seg.lcup {
+                self.pos += 1;
+                seg.mod_dcup(self.pos - 1)
+            } else {
+                0xFF
+            };
+            self.last = byte;
+            self.acc |= u64::from(byte & ((1 << bits) - 1)) << (64 - self.n - bits);
+            self.n += bits;
+        }
+    }
+
+    /// How many bits are held.
+    #[inline]
+    pub(crate) fn held(&self) -> u32 {
+        self.n
+    }
+
+    /// Whether the next bit is a 1; one must be held.
+    #[inline]
+    pub(crate) fn next_is_one(&self) -> bool {
+        self.acc >> 63 == 1
+    }
+
+    /// The next `k` bits (1 to 32), first highest; `k` of them must be held.
+    #[inline]
+    pub(crate) fn take(&mut self, k: u32) -> u32 {
+        let v = (self.acc >> (64 - k)) as u32;
+        self.acc <<= k;
+        self.n -= k;
+        v
     }
 }
 
@@ -528,7 +590,7 @@ impl MagRefReader {
 
 /// MEL exponent table `MEL_E[k]` (T.814 Table 2), indexed by the MEL adaptive
 /// state `k` in `0..=12`.
-const MEL_E: [u32; 13] = [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 4, 5];
+pub(crate) const MEL_E: [u32; 13] = [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 4, 5];
 
 /// Adaptive run-length ("MEL") symbol decoder (§7.3.3).
 ///
@@ -1003,9 +1065,91 @@ pub(crate) fn decode_cleanup(dcup: &[u8], w: usize, h: usize, p_shift: u32) -> R
     decode_ht(dcup, None, w, h, p_shift, 1, false)
 }
 
-/// Decode an HT code-block directly into the zeroed subband buffer `band_out`
-/// at `(bx0, by0)` with row stride `band_w`, applying optional `roishift`
-/// MAXSHIFT inline without allocating a per-block `Vec<i32>`.
+/// [`decode_ht_into_band`] for two cleanup-only blocks of one band, without
+/// an ROI shift, their quad scans run side by side. Each block comes out as
+/// that function would make it, and the first block's error comes before
+/// anything more is done to the second.
+pub(crate) fn decode_ht_pair_into_band(
+    a: &crate::ht_cleanup::PairBlock,
+    b: &crate::ht_cleanup::PairBlock,
+    out: &mut crate::ht_cleanup::Out,
+    band_w: usize,
+) -> Result<()> {
+    let (mut sa, mut sb) = crate::recycle::take_ht_cleanup_pair();
+    let [ra, rb] = crate::ht_cleanup::decode_cleanup_pair(a, b, out, band_w, &mut sa, &mut sb);
+    crate::recycle::give_ht_cleanup_pair(sa, sb);
+    for (block, done) in [(a, ra), (b, rb)] {
+        if !done? {
+            alone(block, out, band_w)?;
+        }
+    }
+    Ok(())
+}
+
+/// [`decode_ht_pair_into_band`] for two blocks each with a band of its own.
+pub(crate) fn decode_ht_pair_two(
+    a: &crate::ht_cleanup::PairBlock,
+    out_a: &mut crate::ht_cleanup::Out,
+    band_w_a: usize,
+    b: &crate::ht_cleanup::PairBlock,
+    out_b: &mut crate::ht_cleanup::Out,
+    band_w_b: usize,
+) -> Result<()> {
+    let (mut sa, mut sb) = crate::recycle::take_ht_cleanup_pair();
+    let [ra, rb] = crate::ht_cleanup::decode_cleanup_pair_two(a, out_a, band_w_a, b, out_b, band_w_b, &mut sa, &mut sb);
+    crate::recycle::give_ht_cleanup_pair(sa, sb);
+    if !ra? {
+        alone(a, out_a, band_w_a)?;
+    }
+    if !rb? {
+        alone(b, out_b, band_w_b)?;
+    }
+    Ok(())
+}
+
+/// [`decode_ht_pair_into_band`] for one block.
+pub(crate) fn decode_ht_one_into_band(
+    a: &crate::ht_cleanup::PairBlock,
+    out: &mut crate::ht_cleanup::Out,
+    band_w: usize,
+) -> Result<()> {
+    let mut s = crate::recycle::take_ht_cleanup();
+    let done = crate::ht_cleanup::decode_cleanup_one(a, out, band_w, &mut s);
+    crate::recycle::give_ht_cleanup(s);
+    if !done? {
+        alone(a, out, band_w)?;
+    }
+    Ok(())
+}
+
+/// A block the two-scan decoder leaves, the way it would go alone; for a
+/// 16-bit band, through 32-bit rows of its own, which must fit.
+fn alone(block: &crate::ht_cleanup::PairBlock, out: &mut crate::ht_cleanup::Out, band_w: usize) -> Result<()> {
+    let (x, y, w, h) = (block.bx0, block.by0, block.w, block.h);
+    match out {
+        crate::ht_cleanup::Out::Wide(band_out) => {
+            decode_ht_into_band(block.dcup, None, w, h, block.p_shift, 1, false, 0, band_out, band_w, x, y)
+        }
+        crate::ht_cleanup::Out::Narrow(band) => {
+            let mut rows = crate::recycle::overwritten(w * h);
+            let decoded = decode_ht_into_band(block.dcup, None, w, h, block.p_shift, 1, false, 0, &mut rows, w, 0, 0);
+            let fits = decoded.is_ok() && crate::ht_cleanup::narrow_into(band, band_w, (x, y), &rows, w, (w, h));
+            crate::recycle::give(rows);
+            decoded?;
+            if !fits {
+                return Err(crate::error::DecodeError::OutOfRange(
+                    "a coefficient wider than its band's magnitude bit-planes".into(),
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Decode an HT code-block directly into the subband buffer `band_out` at
+/// `(bx0, by0)` with row stride `band_w`, writing every sample of its
+/// rectangle and applying optional `roishift` MAXSHIFT inline without
+/// allocating a per-block `Vec<i32>`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_ht_into_band(
     dcup: &[u8],
@@ -1032,11 +1176,27 @@ pub(crate) fn decode_ht_into_band(
         v
     };
 
+    if z_blk < 2 && roishift == 0 && crate::recycle::two_scan_cleanup() {
+        let mut scratch = crate::recycle::take_ht_cleanup();
+        let done = crate::ht_cleanup::decode_cleanup_block(
+            dcup, w, h, p_shift, band_out, band_w, bx0, by0, &mut scratch,
+        );
+        crate::recycle::give_ht_cleanup(scratch);
+        if done? {
+            return Ok(());
+        }
+    }
+    // The paths below write only the significant samples, so the block starts
+    // from zeros: the band's buffer is not zeroed for HT blocks.
+    for y in 0..h {
+        let at = (by0 + y) * band_w + bx0;
+        band_out[at..at + w].fill(0);
+    }
     if z_blk < 2 {
         let half_lsb = if p_shift >= 1 { 1u64 << (p_shift - 1) } else { 0 };
         return run_cleanup_scan(dcup, w, h, |x, y, mu, sgn| {
-            let v = ((mu << p_shift) + half_lsb) as i32;
-            let signed = if sgn != 0 { -v } else { v };
+            let v = (mu << p_shift).wrapping_add(half_lsb) as i32;
+            let signed = if sgn != 0 { v.wrapping_neg() } else { v };
             band_out[(by0 + y) * band_w + bx0 + x] = apply_roi(signed);
         });
     }
@@ -1086,7 +1246,7 @@ pub(crate) fn decode_ht_into_band(
                     mag += 1u64 << (lsb - 1);
                 }
                 let v = mag as i32;
-                let signed = if sc.sgn[i] != 0 { -v } else { v };
+                let signed = if sc.sgn[i] != 0 { v.wrapping_neg() } else { v };
                 band_out[row_dst + x] = apply_roi(signed);
             }
         }
