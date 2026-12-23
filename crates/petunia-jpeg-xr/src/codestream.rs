@@ -23,7 +23,8 @@ use crate::{decode, reconstruct, tile};
 pub fn decode_codestream(
     codestream: &[u8],
     rect: Option<crate::output::Rect>,
-) -> crate::error::Result<(crate::output::Samples, usize)> {
+    le16: bool,
+) -> crate::error::Result<(crate::output::Formatted, usize)> {
     let ci = CodedImage::parse(codestream)?;
     if !ci.image.frequency_mode {
         return Err(DecodeError::Unsupported("spatial-mode codestream (TILE_SPATIAL)".into()));
@@ -38,9 +39,16 @@ pub fn decode_codestream(
     // each by itself, on whichever thread takes it.
     let mut packets = tile::parse_band_packets(&ci, codestream)?;
     packets.retain(|p| window.needs_tile(&ci, p.tile));
+    // On one thread a soft-tiled image is read and reconstructed a few
+    // macroblock rows at a time, and holds coefficients for those rows alone.
+    if crate::output::threads() == 1 && !ci.image.hard_tiling {
+        let parser = decode::RowParser::new(&ci, &packets, codestream, true);
+        let samples = reconstruct::stream_window(&ci, parser, &window, le16)?;
+        return Ok((samples, ci.primary.num_components));
+    }
     let coeffs = decode_tiles(&ci, &packets, codestream)?;
 
-    let samples = reconstruct::reconstruct_and_format_window(&ci, &coeffs, &window)?;
+    let samples = reconstruct::reconstruct_and_format_window(&ci, &coeffs, &window, le16)?;
     drop(coeffs);
     Ok((samples, ci.primary.num_components))
 }
@@ -49,9 +57,11 @@ pub fn decode_codestream(
 /// tiles' grid.
 ///
 /// On a budget of several threads each tile is parsed into a plane of its
-/// own, on whichever thread takes it. On one thread the tiles are parsed
-/// into one plane, band by band. A plane a tile there took a fifth longer on
-/// a server processor, for the same coefficients.
+/// own, on whichever thread takes it. On one thread, or for a single tile,
+/// the tiles are parsed into one plane a few macroblock rows at a time
+/// ([`decode::parse_by_rows`]), which is what a hard-tiled image, reconstructed
+/// whole, takes on one thread. A plane a tile there took a fifth longer on a
+/// server processor, for the same coefficients.
 ///
 /// # Errors
 ///
@@ -71,7 +81,7 @@ fn decode_tiles(ci: &CodedImage, packets: &[tile::BandPacket], codestream: &[u8]
         Ok(band.plane)
     };
     if crate::output::threads() == 1 || tiles.len() <= 1 {
-        return Ok(vec![parse(packets)?]);
+        return Ok(vec![decode::parse_by_rows(ci, packets, codestream)?]);
     }
     let one = |tile: usize| {
         let own: Vec<tile::BandPacket> = packets.iter().filter(|p| p.tile == tile).cloned().collect();

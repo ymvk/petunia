@@ -33,13 +33,17 @@ use crate::transform::{
     Lanes, ipct_4x4, ipct_4x4_lanes, overlap_filter_4, overlap_filter_4x4, overlap_filter_4x4_lanes,
 };
 
-/// Overlap windows filtered side by side ([`overlap_filter_4x4_lanes`]). Eight
-/// 32-bit lanes fill one 256-bit AVX2 register or two 128-bit NEON registers
-/// for better instruction-level parallelism.
-const LANES: usize = 8;
+/// Overlap windows filtered side by side ([`overlap_filter_4x4_lanes`]).
+///
+/// Sixteen on aarch64. With eight, a build there in several codegen units,
+/// the default release profile, left the filter as scalar code, and it took
+/// half again as long as in one unit, where eight are vectorised; sixteen are
+/// vectorised in both. On x86-64 eight are vectorised in both builds, and run
+/// faster than sixteen.
+const LANES: usize = if cfg!(target_arch = "aarch64") { 16 } else { 8 };
 
 pub use crate::output::{Rect, Samples, with_threads};
-use crate::output::threads;
+use crate::output::{Formatted, threads};
 
 /// A reconstructed image plane, on the extended (macroblock-aligned) grid or a
 /// window of its macroblocks ([`Window`]).
@@ -858,12 +862,14 @@ pub fn format_window(ci: &CodedImage, plane: &SamplePlane, window: &Window) -> R
 /// formats one macroblock-row strip at a time in L2-resident scratch memory,
 /// avoiding allocating the full multi-megabyte `SamplePlane` and cutting peak
 /// heap usage nearly in half. Hard-tiled images fall back to the full-plane
-/// path.
+/// path. With `le16`, a 16-bit output is formatted straight into
+/// little-endian bytes.
 pub(crate) fn reconstruct_and_format_window(
     ci: &CodedImage,
     coeffs: &[CoeffPlane],
     window: &Window,
-) -> Result<Samples> {
+    le16: bool,
+) -> Result<Formatted> {
     let ih = &ci.image;
     let hdr = &ci.primary;
     let clr_fmt = hdr.internal_clr_fmt;
@@ -883,7 +889,7 @@ pub(crate) fn reconstruct_and_format_window(
 
     if ih.hard_tiling {
         let plane = reconstruct_window(ci, coeffs, window)?;
-        return format_window(ci, &plane, window);
+        return format_window(ci, &plane, window).map(Formatted::Samples);
     }
 
     let (mbw, mbh) = (window.mbx.1 - window.mbx.0, window.mby.1 - window.mby.0);
@@ -891,152 +897,235 @@ pub(crate) fn reconstruct_and_format_window(
     let out_rect = window.out;
     let (w, h) = (out_rect.width as usize, out_rect.height as usize);
     if w == 0 || h == 0 || nc == 0 || plane_w == 0 || plane_h == 0 {
-        return Ok(match params.bitdepth {
+        return Ok(Formatted::Samples(match params.bitdepth {
             OutputBitDepth::Bd16 | OutputBitDepth::Bd10 => Samples::U16(Vec::new()),
             _ => Samples::U8(Vec::new()),
-        });
+        }));
     }
 
     let cover = Cover::new(coeffs, window)?;
     let x0 = (out_rect.x + ih.left_margin) as usize - window.mbx.0 * 16;
     let y0 = (out_rect.y + ih.top_margin) as usize - window.mby.0 * 16;
     let overlap = ih.overlap_mode != OverlapMode::None;
-
-    let run = |out_u8: Option<&mut [u8]>, out_u16: Option<&mut [u16]>| {
-        let budget = threads();
-        let num_bands = budget.min(mbh).max(1);
-        let row_elems = w * nc;
-
-        let band_bounds = |k: usize| {
-            let b0 = k * mbh / num_bands;
-            let b1 = (k + 1) * mbh / num_bands;
-            let py0 = if overlap && b0 > 0 { b0 * 16 - 2 } else { b0 * 16 };
-            let py1 = if overlap && b1 < mbh { b1 * 16 - 2 } else { b1 * 16 };
-            let oy0 = py0.saturating_sub(y0).min(h);
-            let oy1 = py1.saturating_sub(y0).min(h);
-            (b0, b1, oy0, oy1)
-        };
-
-        if let Some(buf) = out_u8 {
-            if num_bands == 1 {
-                stream_band_u8(ci, &cover, window, plane_w, plane_h, x0, y0, w, h, overlap, params, 0..mbh, 0, buf);
-            } else {
-                let mut rest = buf;
-                let mut slices: Vec<(usize, usize, usize, Mutex<&mut [u8]>)> = Vec::with_capacity(num_bands);
-                let mut cursor = 0usize;
-                for k in 0..num_bands {
-                    let (b0, b1, oy0, oy1) = band_bounds(k);
-                    debug_assert_eq!(oy0, cursor);
-                    let take = (oy1 - oy0) * row_elems;
-                    let (head, tail) = rest.split_at_mut(take);
-                    rest = tail;
-                    cursor = oy1;
-                    slices.push((b0, b1, oy0, Mutex::new(head)));
-                }
-                pool::for_units(slices.len(), budget, |k| {
-                    let (b0, b1, oy0, ref m) = slices[k];
-                    let mut dst = m.lock().unwrap_or_else(PoisonError::into_inner);
-                    stream_band_u8(ci, &cover, window, plane_w, plane_h, x0, y0, w, h, overlap, params, b0..b1, oy0, &mut dst);
-                });
-            }
-        } else if let Some(buf) = out_u16 {
-            if num_bands == 1 {
-                stream_band_u16(ci, &cover, window, plane_w, plane_h, x0, y0, w, h, overlap, params, 0..mbh, 0, buf);
-            } else {
-                let mut rest = buf;
-                let mut slices: Vec<(usize, usize, usize, Mutex<&mut [u16]>)> = Vec::with_capacity(num_bands);
-                let mut cursor = 0usize;
-                for k in 0..num_bands {
-                    let (b0, b1, oy0, oy1) = band_bounds(k);
-                    debug_assert_eq!(oy0, cursor);
-                    let take = (oy1 - oy0) * row_elems;
-                    let (head, tail) = rest.split_at_mut(take);
-                    rest = tail;
-                    cursor = oy1;
-                    slices.push((b0, b1, oy0, Mutex::new(head)));
-                }
-                pool::for_units(slices.len(), budget, |k| {
-                    let (b0, b1, oy0, ref m) = slices[k];
-                    let mut dst = m.lock().unwrap_or_else(PoisonError::into_inner);
-                    stream_band_u16(ci, &cover, window, plane_w, plane_h, x0, y0, w, h, overlap, params, b0..b1, oy0, &mut dst);
-                });
-            }
-        }
-    };
+    let geometry = Geometry { plane_w, plane_h, x0, y0, w, h, overlap };
+    let rows = BandSplit { mbh, row_elems: w * nc, y0, h, overlap };
 
     match params.bitdepth {
+        OutputBitDepth::Bd16 | OutputBitDepth::Bd10 if le16 => {
+            let mut out = vec![[0u8; 2]; w * h * nc];
+            rows.stream(&mut out, |band, oy0, dst| {
+                stream_band_u16(ci, &mut Coeffs::Planes(&cover), window, geometry, params, band, oy0, dst, u16::to_le_bytes)
+            })?;
+            Ok(Formatted::U16Le(out.into_flattened()))
+        }
         OutputBitDepth::Bd16 | OutputBitDepth::Bd10 => {
             let mut out = vec![0u16; w * h * nc];
-            run(None, Some(&mut out));
-            Ok(Samples::U16(out))
+            rows.stream(&mut out, |band, oy0, dst| {
+                stream_band_u16(ci, &mut Coeffs::Planes(&cover), window, geometry, params, band, oy0, dst, |v| v)
+            })?;
+            Ok(Formatted::Samples(Samples::U16(out)))
         }
         _ => {
             let mut out = petunia_kernels::mem::zeroed(w * h * nc);
-            run(Some(&mut out), None);
-            Ok(Samples::U8(out))
+            rows.stream(&mut out, |band, oy0, dst| {
+                stream_band_u8(ci, &mut Coeffs::Planes(&cover), window, geometry, params, band, oy0, dst)
+            })?;
+            Ok(Formatted::Samples(Samples::U8(out)))
         }
+    }
+}
+
+/// [`reconstruct_and_format_window`] on one thread for a soft-tiled image,
+/// reading each macroblock row's coefficients from `parser` just before the
+/// row is reconstructed, so that coefficients are held for a few macroblock
+/// rows rather than for the whole image.
+pub(crate) fn stream_window(
+    ci: &CodedImage,
+    mut parser: crate::decode::RowParser<'_>,
+    window: &Window,
+    le16: bool,
+) -> Result<Formatted> {
+    let ih = &ci.image;
+    let hdr = &ci.primary;
+    let nc = hdr.num_components;
+    if matches!(hdr.internal_clr_fmt, InternalClrFmt::Yuv420 | InternalClrFmt::Yuv422) {
+        return Err(DecodeError::Unsupported(
+            "sample reconstruction for subsampled chroma (YUV420 / YUV422)".into(),
+        ));
+    }
+    if ih.overlap_mode == OverlapMode::Both {
+        return Err(DecodeError::Unsupported(
+            "first-level overlap filtering (OVERLAP_MODE 2)".into(),
+        ));
+    }
+    let params = FormatParams::from_image(ci)?;
+    let (mbw, mbh) = (window.mbx.1 - window.mbx.0, window.mby.1 - window.mby.0);
+    let (plane_w, plane_h) = (mbw * 16, mbh * 16);
+    let out_rect = window.out;
+    let (w, h) = (out_rect.width as usize, out_rect.height as usize);
+    if w == 0 || h == 0 || nc == 0 || plane_w == 0 || plane_h == 0 {
+        parser.finish()?;
+        return Ok(Formatted::Samples(match params.bitdepth {
+            OutputBitDepth::Bd16 | OutputBitDepth::Bd10 => Samples::U16(Vec::new()),
+            _ => Samples::U8(Vec::new()),
+        }));
+    }
+    let x0 = (out_rect.x + ih.left_margin) as usize - window.mbx.0 * 16;
+    let y0 = (out_rect.y + ih.top_margin) as usize - window.mby.0 * 16;
+    let overlap = ih.overlap_mode != OverlapMode::None;
+    let g = Geometry { plane_w, plane_h, x0, y0, w, h, overlap };
+    let coeffs = &mut Coeffs::Parser(&mut parser);
+    let out = match params.bitdepth {
+        OutputBitDepth::Bd16 | OutputBitDepth::Bd10 if le16 => {
+            let mut out = vec![[0u8; 2]; w * h * nc];
+            stream_band_u16(ci, coeffs, window, g, params, 0..mbh, 0, &mut out, u16::to_le_bytes)?;
+            Formatted::U16Le(out.into_flattened())
+        }
+        OutputBitDepth::Bd16 | OutputBitDepth::Bd10 => {
+            let mut out = vec![0u16; w * h * nc];
+            stream_band_u16(ci, coeffs, window, g, params, 0..mbh, 0, &mut out, |v| v)?;
+            Formatted::Samples(Samples::U16(out))
+        }
+        _ => {
+            let mut out = petunia_kernels::mem::zeroed(w * h * nc);
+            stream_band_u8(ci, coeffs, window, g, params, 0..mbh, 0, &mut out)?;
+            Formatted::Samples(Samples::U8(out))
+        }
+    };
+    parser.finish()?;
+    Ok(out)
+}
+
+/// Macroblock rows a band transforms, filters and writes out at a time.
+pub(crate) const CHUNK_MBS: usize = 2;
+
+/// Where a band's coefficients come from: planes read before it, or a parser
+/// that reads each macroblock row just before the band reconstructs it.
+enum Coeffs<'c, 'r, 'a> {
+    Planes(&'c Cover<'c>),
+    Parser(&'r mut crate::decode::RowParser<'a>),
+}
+
+/// Where a window's samples lie in its plane and in its output.
+#[derive(Clone, Copy)]
+struct Geometry {
+    plane_w: usize,
+    plane_h: usize,
+    x0: usize,
+    y0: usize,
+    w: usize,
+    h: usize,
+    overlap: bool,
+}
+
+/// How a window's macroblock rows are cut into bands, one per thread of the
+/// budget, and which output rows each band writes.
+struct BandSplit {
+    mbh: usize,
+    row_elems: usize,
+    y0: usize,
+    h: usize,
+    overlap: bool,
+}
+
+impl BandSplit {
+    /// Band `k` of `n`: its macroblock rows and its first and end output rows.
+    fn bounds(&self, k: usize, n: usize) -> (usize, usize, usize, usize) {
+        let b0 = k * self.mbh / n;
+        let b1 = (k + 1) * self.mbh / n;
+        let py0 = if self.overlap && b0 > 0 { b0 * 16 - 2 } else { b0 * 16 };
+        let py1 = if self.overlap && b1 < self.mbh { b1 * 16 - 2 } else { b1 * 16 };
+        (b0, b1, py0.saturating_sub(self.y0).min(self.h), py1.saturating_sub(self.y0).min(self.h))
+    }
+
+    /// Run `band` over every band, on as many threads as the budget allows,
+    /// each with the output rows it writes.
+    fn stream<T: Send>(
+        &self,
+        out: &mut [T],
+        band: impl Fn(std::ops::Range<usize>, usize, &mut [T]) -> Result<()> + Sync,
+    ) -> Result<()> {
+        let budget = threads();
+        let n = budget.min(self.mbh).max(1);
+        if n == 1 {
+            return band(0..self.mbh, 0, out);
+        }
+        let mut rest = out;
+        let mut slices: Vec<(usize, usize, usize, Mutex<&mut [T]>)> = Vec::with_capacity(n);
+        let mut cursor = 0usize;
+        for k in 0..n {
+            let (b0, b1, oy0, oy1) = self.bounds(k, n);
+            debug_assert_eq!(oy0, cursor);
+            let (head, tail) = rest.split_at_mut((oy1 - oy0) * self.row_elems);
+            rest = tail;
+            cursor = oy1;
+            slices.push((b0, b1, oy0, Mutex::new(head)));
+        }
+        let failed = Mutex::new(None);
+        pool::for_units(slices.len(), budget, |k| {
+            let (b0, b1, oy0, ref m) = slices[k];
+            let mut dst = m.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Err(e) = band(b0..b1, oy0, &mut dst) {
+                failed.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert(e);
+            }
+        });
+        failed.into_inner().unwrap_or_else(PoisonError::into_inner).map_or(Ok(()), Err)
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn stream_band_u8(
     ci: &CodedImage,
-    cover: &Cover<'_>,
+    coeffs: &mut Coeffs<'_, '_, '_>,
     window: &Window,
-    plane_w: usize,
-    plane_h: usize,
-    x0: usize,
-    y0: usize,
-    w: usize,
-    h: usize,
-    overlap: bool,
+    g: Geometry,
     params: FormatParams,
     band: std::ops::Range<usize>,
     out_oy0: usize,
     out: &mut [u8],
-) {
+) -> Result<()> {
+    let Geometry { plane_w, plane_h, x0, y0, w, h, overlap } = g;
     let add = params.add;
     let low = params.clip_low;
     let high = params.clip_high;
     let scale = params.scale;
     let shift = params.shift_bits;
+    // The closures take the values, not references to them: where the band
+    // loop is not inlined into this frame, the bytes it stores could alias
+    // such a reference, and the loop that formats a row would stay scalar.
     match (params.bitdepth, scale, shift) {
         (OutputBitDepth::Bd8, 0, 0) => stream_band(
-            ci, cover, window, plane_w, plane_h, x0, y0, w, h, overlap, params.colour, band, out_oy0, out,
-            |s| s.wrapping_add(add).clamp(low, high) as u8,
+            ci, coeffs, window, plane_w, plane_h, x0, y0, w, h, overlap, params.colour, band, out_oy0, out,
+            move |s| s.wrapping_add(add).clamp(low, high) as u8,
         ),
         (OutputBitDepth::Bd8, 3, 0) => stream_band(
-            ci, cover, window, plane_w, plane_h, x0, y0, w, h, overlap, params.colour, band, out_oy0, out,
-            |s| (s.wrapping_add(add) >> 3).clamp(low, high) as u8,
+            ci, coeffs, window, plane_w, plane_h, x0, y0, w, h, overlap, params.colour, band, out_oy0, out,
+            move |s| (s.wrapping_add(add) >> 3).clamp(low, high) as u8,
         ),
         (OutputBitDepth::Bd5, _, _) => stream_band(
-            ci, cover, window, plane_w, plane_h, x0, y0, w, h, overlap, params.colour, band, out_oy0, out,
-            |s| widen5(((s.wrapping_add(add) >> scale) << shift).clamp(low, high) as u8),
+            ci, coeffs, window, plane_w, plane_h, x0, y0, w, h, overlap, params.colour, band, out_oy0, out,
+            move |s| widen5(((s.wrapping_add(add) >> scale) << shift).clamp(low, high) as u8),
         ),
         _ => stream_band(
-            ci, cover, window, plane_w, plane_h, x0, y0, w, h, overlap, params.colour, band, out_oy0, out,
-            |s| ((s.wrapping_add(add) >> scale) << shift).clamp(low, high) as u8,
+            ci, coeffs, window, plane_w, plane_h, x0, y0, w, h, overlap, params.colour, band, out_oy0, out,
+            move |s| ((s.wrapping_add(add) >> scale) << shift).clamp(low, high) as u8,
         ),
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn stream_band_u16(
+fn stream_band_u16<T: Copy>(
     ci: &CodedImage,
-    cover: &Cover<'_>,
+    coeffs: &mut Coeffs<'_, '_, '_>,
     window: &Window,
-    plane_w: usize,
-    plane_h: usize,
-    x0: usize,
-    y0: usize,
-    w: usize,
-    h: usize,
-    overlap: bool,
+    g: Geometry,
     params: FormatParams,
     band: std::ops::Range<usize>,
     out_oy0: usize,
-    out: &mut [u16],
-) {
+    out: &mut [T],
+    wrap: impl Fn(u16) -> T + Copy,
+) -> Result<()> {
+    let Geometry { plane_w, plane_h, x0, y0, w, h, overlap } = g;
     let add = params.add;
     let low = params.clip_low;
     let high = params.clip_high;
@@ -1044,20 +1133,20 @@ fn stream_band_u16(
     let shift = params.shift_bits;
     match (params.bitdepth, scale, shift) {
         (OutputBitDepth::Bd16, 0, 0) => stream_band(
-            ci, cover, window, plane_w, plane_h, x0, y0, w, h, overlap, params.colour, band, out_oy0, out,
-            |s| s.wrapping_add(add).clamp(low, high) as u16,
+            ci, coeffs, window, plane_w, plane_h, x0, y0, w, h, overlap, params.colour, band, out_oy0, out,
+            move |s| wrap(s.wrapping_add(add).clamp(low, high) as u16),
         ),
         (OutputBitDepth::Bd16, 3, 0) => stream_band(
-            ci, cover, window, plane_w, plane_h, x0, y0, w, h, overlap, params.colour, band, out_oy0, out,
-            |s| (s.wrapping_add(add) >> 3).clamp(low, high) as u16,
+            ci, coeffs, window, plane_w, plane_h, x0, y0, w, h, overlap, params.colour, band, out_oy0, out,
+            move |s| wrap((s.wrapping_add(add) >> 3).clamp(low, high) as u16),
         ),
         (OutputBitDepth::Bd10, _, _) => stream_band(
-            ci, cover, window, plane_w, plane_h, x0, y0, w, h, overlap, params.colour, band, out_oy0, out,
-            |s| widen10(((s.wrapping_add(add) >> scale) << shift).clamp(low, high) as u16),
+            ci, coeffs, window, plane_w, plane_h, x0, y0, w, h, overlap, params.colour, band, out_oy0, out,
+            move |s| wrap(widen10(((s.wrapping_add(add) >> scale) << shift).clamp(low, high) as u16)),
         ),
         _ => stream_band(
-            ci, cover, window, plane_w, plane_h, x0, y0, w, h, overlap, params.colour, band, out_oy0, out,
-            |s| ((s.wrapping_add(add) >> scale) << shift).clamp(low, high) as u16,
+            ci, coeffs, window, plane_w, plane_h, x0, y0, w, h, overlap, params.colour, band, out_oy0, out,
+            move |s| wrap(((s.wrapping_add(add) >> scale) << shift).clamp(low, high) as u16),
         ),
     }
 }
@@ -1065,7 +1154,7 @@ fn stream_band_u16(
 #[allow(clippy::too_many_arguments)]
 fn stream_band<T: Copy, F: Fn(i32) -> T>(
     ci: &CodedImage,
-    cover: &Cover<'_>,
+    coeffs: &mut Coeffs<'_, '_, '_>,
     window: &Window,
     plane_w: usize,
     plane_h: usize,
@@ -1079,10 +1168,9 @@ fn stream_band<T: Copy, F: Fn(i32) -> T>(
     out_oy0: usize,
     out: &mut [T],
     finish: F,
-) {
+) -> Result<()> {
     let nc = ci.primary.num_components;
     let mbh = window.mby.1 - window.mby.0;
-    const CHUNK_MBS: usize = 2;
     let max_mbs = (band.end - band.start).clamp(1, CHUNK_MBS);
     let strip_rows = max_mbs * 16 + if overlap { 2 } else { 0 };
     let comp_stride = strip_rows * plane_w;
@@ -1108,6 +1196,16 @@ fn stream_band<T: Copy, F: Fn(i32) -> T>(
         let mut c0 = band.start;
         while c0 < band.end {
             let c1 = (c0 + max_mbs).min(band.end);
+            // The chunk's coefficients, read now when they come from a parser.
+            let built;
+            let cover: &Cover<'_> = match &mut *coeffs {
+                Coeffs::Planes(c) => c,
+                Coeffs::Parser(r) => {
+                    r.read_to(window.mby.0 + c1)?;
+                    built = Cover::new(std::slice::from_ref(r.plane()), window)?;
+                    &built
+                }
+            };
             let n = c1 - c0;
             for i in 0..nc {
                 let comp = &mut strip[i * comp_stride..(i + 1) * comp_stride];
@@ -1118,6 +1216,9 @@ fn stream_band<T: Copy, F: Fn(i32) -> T>(
         }
     } else {
         if band.start > 0 {
+            let Coeffs::Planes(cover) = &*coeffs else {
+                return Err(DecodeError::OutOfRange("a band read row by row starts at the top".into()));
+            };
             for i in 0..nc {
                 let comp = &mut strip[i * comp_stride..i * comp_stride + 2 * plane_w];
                 transform_mb_row_bottom2(ci, cover, window, i, band.start - 1, comp, plane_w);
@@ -1126,6 +1227,16 @@ fn stream_band<T: Copy, F: Fn(i32) -> T>(
         let mut c0 = band.start;
         while c0 < band.end {
             let c1 = (c0 + max_mbs).min(band.end);
+            // The chunk's coefficients, read now when they come from a parser.
+            let built;
+            let cover: &Cover<'_> = match &mut *coeffs {
+                Coeffs::Planes(c) => c,
+                Coeffs::Parser(r) => {
+                    r.read_to(window.mby.0 + c1)?;
+                    built = Cover::new(std::slice::from_ref(r.plane()), window)?;
+                    &built
+                }
+            };
             let n = c1 - c0;
             if c0 == 0 {
                 let ready = n * 16 - 2;
@@ -1176,6 +1287,7 @@ fn stream_band<T: Copy, F: Fn(i32) -> T>(
     }
 
     crate::recycle::give(strip);
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1245,35 +1357,35 @@ fn format_from_components(
     match (params.bitdepth, scale, shift) {
         (OutputBitDepth::Bd16, 0, 0) => Samples::U16(write_pixels_comps(
             comps, plane_w, w, h, x0, y0, params.colour,
-            |s| s.wrapping_add(add).clamp(low, high) as u16,
+            move |s| s.wrapping_add(add).clamp(low, high) as u16,
         )),
         (OutputBitDepth::Bd16, 3, 0) => Samples::U16(write_pixels_comps(
             comps, plane_w, w, h, x0, y0, params.colour,
-            |s| (s.wrapping_add(add) >> 3).clamp(low, high) as u16,
+            move |s| (s.wrapping_add(add) >> 3).clamp(low, high) as u16,
         )),
         (OutputBitDepth::Bd16, _, _) => Samples::U16(write_pixels_comps(
             comps, plane_w, w, h, x0, y0, params.colour,
-            |s| ((s.wrapping_add(add) >> scale) << shift).clamp(low, high) as u16,
+            move |s| ((s.wrapping_add(add) >> scale) << shift).clamp(low, high) as u16,
         )),
         (OutputBitDepth::Bd10, _, _) => Samples::U16(write_pixels_comps(
             comps, plane_w, w, h, x0, y0, params.colour,
-            |s| widen10(((s.wrapping_add(add) >> scale) << shift).clamp(low, high) as u16),
+            move |s| widen10(((s.wrapping_add(add) >> scale) << shift).clamp(low, high) as u16),
         )),
         (OutputBitDepth::Bd5, _, _) => Samples::U8(write_pixels_comps(
             comps, plane_w, w, h, x0, y0, params.colour,
-            |s| widen5(((s.wrapping_add(add) >> scale) << shift).clamp(low, high) as u8),
+            move |s| widen5(((s.wrapping_add(add) >> scale) << shift).clamp(low, high) as u8),
         )),
         (_, 0, 0) => Samples::U8(write_pixels_comps(
             comps, plane_w, w, h, x0, y0, params.colour,
-            |s| s.wrapping_add(add).clamp(low, high) as u8,
+            move |s| s.wrapping_add(add).clamp(low, high) as u8,
         )),
         (_, 3, 0) => Samples::U8(write_pixels_comps(
             comps, plane_w, w, h, x0, y0, params.colour,
-            |s| (s.wrapping_add(add) >> 3).clamp(low, high) as u8,
+            move |s| (s.wrapping_add(add) >> 3).clamp(low, high) as u8,
         )),
         _ => Samples::U8(write_pixels_comps(
             comps, plane_w, w, h, x0, y0, params.colour,
-            |s| ((s.wrapping_add(add) >> scale) << shift).clamp(low, high) as u8,
+            move |s| ((s.wrapping_add(add) >> scale) << shift).clamp(low, high) as u8,
         )),
     }
 }

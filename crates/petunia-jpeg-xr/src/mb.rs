@@ -23,7 +23,7 @@
 //! the macroblock layer does not carry.
 
 x86_v3_items! {
-use crate::bits::BitReader;
+use crate::bits::BandReader;
 use crate::error::{DecodeError, Result};
 use crate::header::InternalClrFmt;
 use crate::model::{CountCbplp, Model, ScanOrder, ScanState};
@@ -81,8 +81,8 @@ impl DcVlc {
 ///
 /// `iBand`, `bChroma` and `iContext` only select which [`AdaptiveVlc`]
 /// instance is in play; the caller resolves that and passes it in directly.
-#[inline]
-pub fn decode_abs_level(r: &mut BitReader, vlc: &mut AdaptiveVlc) -> Result<i32> {
+#[inline(always)]
+pub fn decode_abs_level(r: &mut BandReader, vlc: &mut AdaptiveVlc) -> Result<i32> {
     let index = ABS_LEVEL_INDEX[vlc.table_index].decode(r, "ABS_LEVEL_INDEX")? as usize;
     vlc.discrim_val1 += ABSLEVEL_INDEX_DELTA[0][index];
 
@@ -111,7 +111,7 @@ pub fn decode_abs_level(r: &mut BitReader, vlc: &mut AdaptiveVlc) -> Result<i32>
 /// `DECODE_DC()` (Table 49).
 #[inline]
 fn decode_dc(
-    r: &mut BitReader,
+    r: &mut BandReader,
     model_bits: i32,
     vlc: &mut AdaptiveVlc,
     abs_level: bool,
@@ -138,7 +138,7 @@ fn decode_dc(
 /// macroblock of a tile and the `AdaptDC()` call at the reset positions.
 /// Those depend on tile geometry the macroblock layer does not carry.
 pub fn mb_dc(
-    r: &mut BitReader,
+    r: &mut BandReader,
     vlc: &mut DcVlc,
     model: &mut Model,
     clr_fmt: InternalClrFmt,
@@ -241,7 +241,8 @@ impl BandVlc {
         self.abs_level1.adapt1();
     }
 
-    fn abs_level(&mut self, r: &mut BitReader, context: u32) -> Result<i32> {
+    #[inline(always)]
+    fn abs_level(&mut self, r: &mut BandReader, context: u32) -> Result<i32> {
         let v = if context != 0 {
             &mut self.abs_level1
         } else {
@@ -264,12 +265,18 @@ const RUN_FIXED_LENGTH: [u32; 15] = [0, 0, 1, 1, 3, 0, 0, 1, 1, 2, 0, 0, 0, 0, 1
 
 /// `DECODE_RUN()` (Table 73).
 ///
+/// Always inlined, like the index, level and code-table reads beside it. The
+/// lowpass and highpass bands would otherwise share one copy of each, and
+/// with two callers the compiler kept them as calls in the highpass loop,
+/// whose band then took about an eighth longer on a 16-bit image (Arm
+/// laptop).
+///
 /// 8.7.18.9.1 restricts `RUN_VALUE` to `2 <= iMaxRun < 5`; outside that range
 /// the run is 1 with nothing parsed. `max_run` is signed because the caller's
 /// `15 - iLocation` can go negative once the location passes the end of a
 /// block, and such a run is likewise unparsed.
-#[inline]
-pub fn decode_run(r: &mut BitReader, max_run: i32) -> Result<i32> {
+#[inline(always)]
+pub fn decode_run(r: &mut BandReader, max_run: i32) -> Result<i32> {
     // `iMaxRun` of 1 codes a run of 1 with no bits; 0 (or less, once the
     // location has passed the end of the block) leaves the run at 0.
     if max_run <= 0 {
@@ -292,8 +299,8 @@ pub fn decode_run(r: &mut BitReader, max_run: i32) -> Result<i32> {
 }
 
 /// `DECODE_FIRST_INDEX()` (Table 75).
-#[inline]
-fn decode_first_index(r: &mut BitReader, vlc: &mut BandVlc, chroma: bool) -> Result<u32> {
+#[inline(always)]
+fn decode_first_index(r: &mut BandReader, vlc: &mut BandVlc, chroma: bool) -> Result<u32> {
     let v = if chroma {
         &mut vlc.first_ind_chr
     } else {
@@ -309,9 +316,9 @@ fn decode_first_index(r: &mut BitReader, vlc: &mut BandVlc, chroma: bool) -> Res
 ///
 /// Only the `INDEX_A` path adapts; `INDEX_B` and `INDEX_C_FLAG` are fixed
 /// codes used once the location reaches the end of the block.
-#[inline]
+#[inline(always)]
 fn decode_index(
-    r: &mut BitReader,
+    r: &mut BandReader,
     vlc: &mut BandVlc,
     location: i32,
     chroma: bool,
@@ -341,7 +348,7 @@ fn decode_index(
 /// `coeff` receives interleaved `(run, level)` pairs and must hold at least 32
 /// entries. Returns the number of non-zero coefficients decoded.
 pub fn decode_block(
-    r: &mut BitReader,
+    r: &mut BandReader,
     vlc: &mut BandVlc,
     chroma: bool,
     coeff: &mut [i32],
@@ -413,7 +420,7 @@ pub fn decode_block(
 /// Counts 0 and 4 are unambiguous (none / all) and cost no bits; 1 and 3 need
 /// two bits to name the single set or single clear block; 2 uses a short
 /// prefix code over the six two-of-four patterns.
-pub fn refine_cbphp(r: &mut BitReader, num: u32) -> Result<u32> {
+pub fn refine_cbphp(r: &mut BandReader, num: u32) -> Result<u32> {
     Ok(match num {
         1 => 1 << r.u32(2, "REFINE_CBPHP")?,
         2 => {
@@ -477,7 +484,7 @@ impl HpVlc {
 /// `NUM_CBPHP` code tables and its five-symbol deltaDisc row; the others use
 /// the nine-symbol tables, whose extra values carry the chroma blocks.
 fn decode_num_blkcbphp(
-    r: &mut BitReader,
+    r: &mut BandReader,
     v: &mut AdaptiveVlc,
     clr_fmt: InternalClrFmt,
 ) -> Result<usize> {
@@ -521,7 +528,7 @@ fn block_position(nblocks: usize, bit: usize) -> usize {
 /// The differences still have to go through `PredCBPHP()` before they name the
 /// blocks the highpass band codes.
 pub fn mb_cbphp(
-    r: &mut BitReader,
+    r: &mut BandReader,
     vlc: &mut HpVlc,
     clr_fmt: InternalClrFmt,
     num_components: usize,
@@ -619,7 +626,7 @@ pub fn mb_cbphp(
 /// scaled by `model_bits` the way `DECODE_FLEX()` expects to find them.
 #[inline]
 pub fn decode_block_adaptive(
-    r: &mut BitReader,
+    r: &mut BandReader,
     vlc: &mut BandVlc,
     scan: &mut ScanOrder,
     chroma: bool,
@@ -720,7 +727,7 @@ pub fn blocks_per_component(clr_fmt: InternalClrFmt, chroma: bool) -> usize {
 /// and which `UpdateModelMB()` is about to change.
 #[allow(clippy::too_many_arguments)]
 pub fn mb_hp(
-    r: &mut BitReader,
+    r: &mut BandReader,
     vlc: &mut HpVlc,
     model: &mut Model,
     scan: &mut ScanState,
@@ -774,7 +781,7 @@ pub fn mb_hp(
 /// The `model_bits` scaling was already applied when the coefficient was
 /// parsed, so the refinement only has to be shifted past the trimmed bits.
 #[inline]
-fn decode_flex(r: &mut BitReader, coeff: &mut i32, flexbits: u32, trim: u32) -> Result<()> {
+fn decode_flex(r: &mut BandReader, coeff: &mut i32, flexbits: u32, trim: u32) -> Result<()> {
     let flex_ref = r.u32_nz(flexbits, "FLEX_REF")?;
     let refinement = (flex_ref << trim) as i32;
     let c = *coeff;
@@ -800,7 +807,7 @@ fn decode_flex(r: &mut BitReader, coeff: &mut i32, flexbits: u32, trim: u32) -> 
 /// refinement; if it swallows the whole width the block codes nothing.
 #[inline]
 pub fn block_flexbits(
-    r: &mut BitReader,
+    r: &mut BandReader,
     model_bits: i32,
     trim: u32,
     block: &mut [i32],
@@ -818,7 +825,7 @@ pub fn block_flexbits(
 /// The flexbits band packet's per-macroblock body, `MB_FLEXBITS()` in
 /// Table 62.
 pub fn mb_flexbits(
-    r: &mut BitReader,
+    r: &mut BandReader,
     clr_fmt: InternalClrFmt,
     num_components: usize,
     model_bits: [i32; 2],
@@ -847,26 +854,42 @@ pub fn mb_flexbits(
             // can occur within this component.
             let shift_ref = 64 - flexbits;
             let shift_sign = 63 - flexbits;
-            let fb = flexbits as usize;
+            let fb = flexbits;
+            // The next bits sit at the top of `win`, `left` of them valid; a
+            // coefficient takes at most `fb + 1`, and the window is reloaded
+            // only when fewer remain, so most coefficients wait on shifts
+            // alone rather than on a load.
+            let load = |pos: usize| u64::from_be_bytes(bytes[pos >> 3..(pos >> 3) + 8].try_into().unwrap()) << (pos & 7);
+            let mut win = load(bit_pos);
+            let mut left = 64 - (bit_pos & 7) as u32;
             for block in 0..nblocks {
                 let base = (comp_base + block_position(nblocks, block)) * 15;
                 let blk = &mut hp[base..base + 15];
                 for &t in &TRANSPOSE444[1..16] {
-                    let byte = bit_pos >> 3;
-                    let word = u64::from_be_bytes(bytes[byte..byte + 8].try_into().unwrap());
-                    let raw = word << (bit_pos & 7);
-                    let flex_ref = (raw >> shift_ref) as u32;
+                    if left <= fb {
+                        win = load(bit_pos);
+                        left = 64 - (bit_pos & 7) as u32;
+                    }
+                    let flex_ref = (win >> shift_ref) as u32;
                     let refinement = (flex_ref << trim) as i32;
                     let slot = &mut blk[t - 1];
                     let c = *slot;
-                    let sign_bit = ((raw >> shift_sign) & 1) as i32;
-                    let consume_sign = usize::from(c == 0) & usize::from(flex_ref != 0);
-                    let mask = if c == 0 { -sign_bit } else { c >> 31 };
+                    let sign_bit = ((win >> shift_sign) & 1) as i32;
+                    // 1 when the coefficient is zero, else 0, in arithmetic:
+                    // a branch on it mispredicts about every other time.
+                    let zero = ((c | c.wrapping_neg()) >> 31) + 1;
+                    let consume_sign = zero as u32 & u32::from(flex_ref != 0);
+                    // The sign to apply: the coded one for a zero coefficient,
+                    // the coefficient's own otherwise (`c >> 31` is 0 there).
+                    let mask = (c >> 31) | -(sign_bit & zero);
                     *slot = c.wrapping_add((refinement ^ mask).wrapping_sub(mask));
-                    bit_pos += fb + consume_sign;
+                    let used = fb + consume_sign;
+                    win <<= used;
+                    left -= used;
+                    bit_pos += used as usize;
                 }
             }
-            r.set_bit_pos(bit_pos);
+            r.seek_bit(bit_pos);
         } else {
             for block in 0..nblocks {
                 let base = (comp_base + block_position(nblocks, block)) * 15;
@@ -882,7 +905,7 @@ pub fn mb_flexbits(
 
 /// `REFINE_LP()` (Table 54).
 #[inline]
-fn refine_lp(r: &mut BitReader, coeff: i32, model_bits: i32) -> Result<i32> {
+fn refine_lp(r: &mut BandReader, coeff: i32, model_bits: i32) -> Result<i32> {
     let coeff_ref = r.u32_nz(model_bits as u32, "COEFF_REF")? as i32;
     Ok(if coeff > 0 {
         (coeff << model_bits).wrapping_add(coeff_ref)
@@ -909,7 +932,7 @@ const TRANSPOSE420: [usize; 4] = [0, 2, 1, 3];
 /// `AdaptLP()` reset, which depend on tile geometry.
 #[allow(clippy::too_many_arguments)]
 pub fn mb_lp(
-    r: &mut BitReader,
+    r: &mut BandReader,
     vlc: &mut BandVlc,
     model: &mut Model,
     scan: &mut ScanState,
@@ -1077,7 +1100,7 @@ mod tests {
         ] {
             for b in codes {
                 let data = bits(b);
-                let mut r = BitReader::new(&data);
+                let mut r = BandReader::at(&data, 0);
                 let v = refine_cbphp(&mut r, num).unwrap();
                 assert!(v < 16, "num {num} bits {b}: {v:#x} is not 4 bits");
                 assert_eq!(
@@ -1102,7 +1125,7 @@ mod tests {
             ("111", 12),
         ] {
             let data = bits(code);
-            let mut r = BitReader::new(&data);
+            let mut r = BandReader::at(&data, 0);
             assert_eq!(refine_cbphp(&mut r, 2).unwrap(), want, "code {code}");
         }
     }
@@ -1112,7 +1135,7 @@ mod tests {
         // Table index 0, code "01" -> ABS_LEVEL_INDEX 0 -> level 2, no
         // refinement bits.
         let data = bits("01");
-        let mut r = BitReader::new(&data);
+        let mut r = BandReader::at(&data, 0);
         let mut v = AdaptiveVlc::init1();
         assert_eq!(decode_abs_level(&mut r, &mut v).unwrap(), 2);
         // deltaDisc for index 0 is +1.
@@ -1124,7 +1147,7 @@ mod tests {
         // Code "11" -> index 2 -> remap 4, iFixedLen 1, then refinement bit 1
         // gives level 5.
         let data = bits("111");
-        let mut r = BitReader::new(&data);
+        let mut r = BandReader::at(&data, 0);
         let mut v = AdaptiveVlc::init1();
         assert_eq!(decode_abs_level(&mut r, &mut v).unwrap(), 5);
     }
@@ -1136,7 +1159,7 @@ mod tests {
         //   0000   LEVEL_REF = 0
         // level = 2 + (1 << 4) + 0 = 18
         let data = bits("0000100000000");
-        let mut r = BitReader::new(&data);
+        let mut r = BandReader::at(&data, 0);
         let mut v = AdaptiveVlc::init1();
         assert_eq!(decode_abs_level(&mut r, &mut v).unwrap(), 18);
     }
@@ -1149,7 +1172,7 @@ mod tests {
         //   000    FIXED_NUM_EXT2 = 0 -> iFixed stays 22
         //   22 zero bits of LEVEL_REF
         let data = bits(&("00001111111000".to_owned() + &"0".repeat(22)));
-        let mut r = BitReader::new(&data);
+        let mut r = BandReader::at(&data, 0);
         let mut v = AdaptiveVlc::init1();
         assert_eq!(
             decode_abs_level(&mut r, &mut v).unwrap(),
@@ -1157,12 +1180,60 @@ mod tests {
         );
     }
 
+    /// The flexbits loop that refines a whole component in place against
+    /// `DECODE_FLEX()` one coefficient at a time ([`block_flexbits`]), for
+    /// every width the fast loop takes, several trims, and coefficients at
+    /// zero, at one either side, at the ends of the range and in between.
+    #[test]
+    fn flexbits_loop_matches_one_coefficient_at_a_time() {
+        let mut seed = 0x2545_f491_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let picks = [0, 0, 0, 1, -1, 2, -7, i32::MAX, i32::MIN, i32::MAX - 3, i32::MIN + 5, 1 << 20, -(1 << 20)];
+        for flexbits in 1..=31u32 {
+            for trim in [0u32, 1, 2, 5] {
+                for round in 0..4 {
+                    // Room for all three components at the widest code, so
+                    // every one of them takes the fast loop.
+                    let data: Vec<u8> = (0..3 * (16 * 15 * 32 / 8 + 8) + 64).map(|_| next() as u8).collect();
+                    let mut hp = vec![0i32; 3 * crate::decode::HP_PER_COMPONENT];
+                    for c in hp.iter_mut() {
+                        let r = next();
+                        *c = if r % 3 == 0 { picks[(r >> 8) as usize % picks.len()] } else { (r >> 16) as i32 >> (r % 31) };
+                    }
+                    let model = [(flexbits + trim) as i32, (flexbits + trim) as i32 - (round & 1)];
+                    let start = round as usize * 3;
+
+                    let mut whole = hp.clone();
+                    let mut r = BandReader::at(&data, start);
+                    mb_flexbits(&mut r, InternalClrFmt::Yuv444, 3, model, trim, &mut whole).unwrap();
+
+                    let mut one = hp.clone();
+                    let mut s = BandReader::at(&data, start);
+                    for i in 0..3 {
+                        let m = model[usize::from(i != 0)];
+                        for block in 0..16 {
+                            let base = (i * 16 + block_position(16, block)) * 15;
+                            block_flexbits(&mut s, m, trim, &mut one[base..base + 15]).unwrap();
+                        }
+                    }
+                    assert_eq!(whole, one, "flexbits {flexbits} trim {trim} round {round}");
+                    assert_eq!(r.bit_pos(), s.bit_pos(), "flexbits {flexbits} trim {trim} round {round}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn dc_sign_flag_only_read_for_nonzero() {
         // model_bits = 0, abs_level = false -> iDC stays 0 and no SIGN_FLAG
         // is consumed.
         let data = bits("1");
-        let mut r = BitReader::new(&data);
+        let mut r = BandReader::at(&data, 0);
         let mut v = AdaptiveVlc::init1();
         assert_eq!(decode_dc(&mut r, 0, &mut v, false).unwrap(), 0);
         assert_eq!(r.bit_pos(), 0, "no bits consumed for a zero DC");
@@ -1173,7 +1244,7 @@ mod tests {
         // abs_level = false, model_bits = 3, DC_REF = 0b101 = 5, then
         // SIGN_FLAG = 1 negates.
         let data = bits("1011");
-        let mut r = BitReader::new(&data);
+        let mut r = BandReader::at(&data, 0);
         let mut v = AdaptiveVlc::init1();
         assert_eq!(decode_dc(&mut r, 3, &mut v, false).unwrap(), -5);
     }

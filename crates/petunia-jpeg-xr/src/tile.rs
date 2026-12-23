@@ -94,7 +94,7 @@ impl TileQuant {
 /// constrains to the single value 0.
 const I_BITS_QP_INDEX: [u32; 16] = [0, 0, 1, 1, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4];
 
-pub fn decode_qp_index(r: &mut BitReader, num_qp: usize) -> Result<u32> {
+pub fn decode_qp_index(r: &mut crate::bits::BandReader, num_qp: usize) -> Result<u32> {
     let i_bits = *I_BITS_QP_INDEX
         .get(num_qp)
         .ok_or_else(|| DecodeError::OutOfRange(format!("DECODE_QP_INDEX iNumQP {num_qp}")))?;

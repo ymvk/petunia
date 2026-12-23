@@ -148,27 +148,6 @@ impl<'a> BitReader<'a> {
         self.window() >> (64 - n)
     }
 
-    /// Peek 8 bits for an 8-bit VLC table lookup, returning `(index, fast)`
-    /// where `fast` guarantees at least 57 bits remain so a valid `<= 8`-bit
-    /// match cannot be truncated.
-    #[inline]
-    pub(crate) fn peek8_fast(&self) -> (usize, bool) {
-        let byte = self.bit_pos >> 3;
-        if let Some(b) = self.bytes.get(byte..byte + 8) {
-            let word = u64::from_be_bytes(b.try_into().unwrap());
-            (((word << (self.bit_pos & 7)) >> 56) as usize, true)
-        } else {
-            ((self.window_tail() >> 56) as usize, false)
-        }
-    }
-
-    /// Advance `bit_pos` by `n` without a bounds check, used only after
-    /// [`Self::peek8_fast`] returned `fast == true` and `n <= 57`.
-    #[inline(always)]
-    pub(crate) fn advance_unchecked_len(&mut self, n: usize) {
-        self.bit_pos += n;
-    }
-
     /// Consume `n` bits already examined with [`Self::peek`].
     ///
     /// # Errors
@@ -207,19 +186,6 @@ impl<'a> BitReader<'a> {
             return Ok(0);
         }
         self.u32_nz(n, at)
-    }
-
-    /// Raw underlying byte slice.
-    #[inline(always)]
-    pub(crate) fn bytes(&self) -> &'a [u8] {
-        self.bytes
-    }
-
-    /// Set the bit position directly (used by fast-path bulk readers that
-    /// keep `bit_pos` in a local register).
-    #[inline(always)]
-    pub(crate) fn set_bit_pos(&mut self, bit: usize) {
-        self.bit_pos = bit;
     }
 
     /// `u(1)` as a bool.
@@ -285,6 +251,143 @@ impl<'a> BitReader<'a> {
             0xFC => self.u(64, "VLW_ESC.EIGHT_BYTES")?,
             _ => return Ok(None),
         }))
+    }
+}
+
+/// Eight bytes from `byte` on, zeros past the end of `bytes`.
+#[inline(always)]
+fn word_at(bytes: &[u8], byte: usize) -> u64 {
+    if let Some(b) = bytes.get(byte..byte + 8) {
+        return u64::from_be_bytes(b.try_into().unwrap());
+    }
+    crate::output::tail_word(bytes, byte)
+}
+
+/// The reader of a band packet's macroblock data, which keeps the next bits
+/// in a register: `left` of them, from the top of `win`.
+///
+/// A [`BitReader`] loads from its bit position for every read, so each code
+/// waits for that load as well as for the length of the code before it. Here
+/// a read shifts the register and reloads it only when fewer bits remain than
+/// the read takes, and the next code waits for the shift alone.
+///
+/// Past the end of the data the reads give zeros and succeed. The band loops
+/// call [`BandReader::check`] after every macroblock, so a truncated packet
+/// fails at the macroblock that ran past its end, and nothing a read returns
+/// from beyond it outlives that macroblock.
+#[derive(Clone, Copy)]
+pub struct BandReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    win: u64,
+    left: u32,
+}
+
+impl<'a> BandReader<'a> {
+    /// The bits of `bytes` from bit `bit` on.
+    #[inline(always)]
+    pub fn at(bytes: &'a [u8], bit: usize) -> Self {
+        let mut r = BandReader { bytes, pos: bit, win: 0, left: 0 };
+        r.reload();
+        r
+    }
+
+    /// The data the reads come from.
+    #[inline(always)]
+    pub fn bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    /// The position of the next bit.
+    #[inline(always)]
+    pub fn bit_pos(&self) -> usize {
+        self.pos
+    }
+
+    /// Continue from bit `bit`.
+    #[inline(always)]
+    pub fn seek_bit(&mut self, bit: usize) {
+        self.pos = bit;
+        self.reload();
+    }
+
+    /// Whether the reads so far stayed within the data.
+    ///
+    /// # Errors
+    ///
+    /// [`DecodeError::Truncated`] when they ran past its end.
+    #[inline(always)]
+    pub fn check(&self, at: &'static str) -> Result<()> {
+        if self.pos > self.bytes.len() * 8 {
+            return Err(DecodeError::Truncated { at, pos: self.bytes.len() });
+        }
+        Ok(())
+    }
+
+    /// The byte after the last one read, which is where a packet's
+    /// byte-alignment padding ends.
+    ///
+    /// # Errors
+    ///
+    /// As [`BandReader::check`].
+    #[inline(always)]
+    pub fn end_byte(&self, at: &'static str) -> Result<usize> {
+        self.check(at)?;
+        Ok(self.pos.div_ceil(8))
+    }
+
+    #[inline(always)]
+    fn reload(&mut self) {
+        self.win = word_at(self.bytes, self.pos >> 3) << (self.pos & 7);
+        self.left = 64 - (self.pos & 7) as u32;
+    }
+
+    /// At least `n <= 57` bits in the register.
+    #[inline(always)]
+    fn ensure(&mut self, n: u32) {
+        if self.left < n {
+            self.reload();
+        }
+    }
+
+    /// The next eight bits, for a code-table lookup.
+    #[inline(always)]
+    pub fn peek8(&mut self) -> usize {
+        self.ensure(8);
+        (self.win >> 56) as usize
+    }
+
+    /// Move past `n <= 8` bits that [`BandReader::peek8`] showed.
+    #[inline(always)]
+    pub fn take(&mut self, n: u32) {
+        self.win <<= n;
+        self.left -= n;
+        self.pos += n as usize;
+    }
+
+    /// `u(n)` with `1 <= n <= 32`. Never fails: see the type's note on the
+    /// end of the data.
+    #[inline(always)]
+    pub fn u32_nz(&mut self, n: u32, _at: &'static str) -> Result<u32> {
+        self.ensure(n);
+        let v = (self.win >> (64 - n)) as u32;
+        self.take(n);
+        Ok(v)
+    }
+
+    /// `u(n)` with `n <= 32`.
+    #[inline(always)]
+    pub fn u32(&mut self, n: u32, at: &'static str) -> Result<u32> {
+        if n == 0 { Ok(0) } else { self.u32_nz(n, at) }
+    }
+
+    /// `u(1)` as a bool.
+    #[inline(always)]
+    pub fn flag(&mut self, _at: &'static str) -> Result<bool> {
+        self.ensure(1);
+        let v = self.win >> 63 != 0;
+        self.take(1);
+        Ok(v)
     }
 }
 
@@ -356,6 +459,44 @@ mod tests {
             BitReader::new(&[0x00, 0x00]).vlw_esc_escapable().unwrap(),
             Some(0)
         );
+    }
+
+    #[test]
+    fn band_reads_match_the_bit_reader() {
+        let bytes: Vec<u8> = (0..64u32).map(|i| (i * 151 + 7) as u8).collect();
+        for start in 0..40 {
+            // A run of reads of every width, so the register is reloaded at
+            // every offset within a byte.
+            let mut plain = BitReader::new(&bytes);
+            plain.seek_bit(start);
+            let mut band = BandReader::at(&bytes, start);
+            for n in (1..=32u32).chain(1..=32).chain([5, 2, 8, 6, 1]) {
+                if plain.bit_pos() + n as usize + 1 > bytes.len() * 8 {
+                    break;
+                }
+                assert_eq!(band.u32_nz(n, "t").unwrap(), plain.u32_nz(n, "t").unwrap(), "start {start} n {n}");
+                assert_eq!(band.bit_pos(), plain.bit_pos());
+                let peeked = band.peek8();
+                assert_eq!(peeked as u64, plain.peek(8), "peek at {}", plain.bit_pos());
+                assert_eq!(band.flag("t").unwrap(), plain.flag("t").unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn band_reads_past_the_end_give_zeros_and_fail_the_check() {
+        let mut r = BandReader::at(&[0xFF, 0xA5], 4);
+        assert_eq!(r.u32_nz(12, "t").unwrap(), 0xFA5);
+        assert!(r.check("t").is_ok());
+        assert_eq!(r.end_byte("t").unwrap(), 2);
+        // Ten bits beyond the data read as zeros, and then the check fails.
+        assert_eq!(r.u32_nz(10, "t").unwrap(), 0);
+        assert!(r.check("t").is_err());
+        assert!(r.end_byte("t").is_err());
+        // Mid-byte, the end is the next byte boundary.
+        let mut r = BandReader::at(&[0xFF, 0xA5], 0);
+        r.take(9);
+        assert_eq!(r.end_byte("t").unwrap(), 2);
     }
 
     #[test]

@@ -126,7 +126,8 @@ pub struct TileU16 {
 /// order, which for colour is red, green, blue whatever pixel format the
 /// container names (see [`container::FileDirectory::pixel_format`]).
 pub fn decode(data: &[u8]) -> Result<(header::ImageHeader, usize, reconstruct::Samples)> {
-    decode_window(data, None)
+    let (ih, components, f) = decode_window(data, None, false)?;
+    Ok((ih, components, f.into_samples()))
 }
 
 /// [`decode()`] of only `rect` of the image, whose samples come out as
@@ -145,14 +146,17 @@ pub fn decode_region(
     data: &[u8],
     rect: Rect,
 ) -> Result<(header::ImageHeader, usize, reconstruct::Samples)> {
-    decode_window(data, Some(rect))
+    let (ih, components, f) = decode_window(data, Some(rect), false)?;
+    Ok((ih, components, f.into_samples()))
 }
 
-/// [`decode`], or [`decode_region`] when `rect` is given.
+/// [`decode()`], or [`decode_region`] when `rect` is given; with `le16`, 16-bit
+/// samples may come back as little-endian bytes.
 fn decode_window(
     data: &[u8],
     rect: Option<Rect>,
-) -> Result<(header::ImageHeader, usize, reconstruct::Samples)> {
+    le16: bool,
+) -> Result<(header::ImageHeader, usize, output::Formatted)> {
     let (codestream, alpha_slice) = if container::is_container(data) {
         let ifd = container::parse(data)?;
         (
@@ -163,17 +167,22 @@ fn decode_window(
         (data, None)
     };
     let ci = CodedImage::parse(codestream)?;
-    let (samples, components) = decode_codestream(codestream, rect)?;
+    if alpha_slice.is_none() {
+        let (f, components) = decode_codestream(codestream, rect, le16)?;
+        return Ok((ci.image, components, f));
+    }
+    let (samples, components) = decode_codestream(codestream, rect, false)?;
+    let samples = samples.into_samples();
 
     // A separately-stored alpha codestream is a whole second image; decode it
     // the same way and append it as a trailing channel, which is where every
     // interleaved RGBA layout expects it.
     let alpha = alpha_slice
-        .map(|alpha| decode_codestream(alpha, rect))
+        .map(|alpha| decode_codestream(alpha, rect, false).map(|(f, c)| (f.into_samples(), c)))
         .transpose()?;
 
     match alpha {
-        None => Ok((ci.image, components, samples)),
+        None => Ok((ci.image, components, output::Formatted::Samples(samples))),
         Some((alpha_samples, alpha_components)) => {
             if alpha_components != 1 {
                 return Err(DecodeError::Unsupported(format!(
@@ -181,7 +190,7 @@ fn decode_window(
                 )));
             }
             let merged = append_channel(samples, alpha_samples, components)?;
-            Ok((ci.image, components + 1, merged))
+            Ok((ci.image, components + 1, output::Formatted::Samples(merged)))
         }
     }
 }
@@ -265,8 +274,8 @@ fn tile_u8(width: u32, height: u32, components: usize, samples: reconstruct::Sam
 /// An 8-bit codestream is widened by replicating each byte into both halves, so
 /// that full-scale stays full-scale.
 pub fn decode_tile_u16(data: &[u8]) -> Result<TileU16> {
-    let (ih, components, samples) = decode(data)?;
-    Ok(tile_u16(ih.width, ih.height, components, samples))
+    let (ih, components, f) = decode_window(data, None, true)?;
+    Ok(tile_u16(ih.width, ih.height, components, f))
 }
 
 /// [`decode_tile_u16`] of only `rect` of the image, as [`decode_region`]
@@ -276,11 +285,17 @@ pub fn decode_tile_u16(data: &[u8]) -> Result<TileU16> {
 ///
 /// As [`decode_region`].
 pub fn decode_region_u16(data: &[u8], rect: Rect) -> Result<TileU16> {
-    let (_, components, samples) = decode_region(data, rect)?;
-    Ok(tile_u16(rect.width, rect.height, components, samples))
+    let (_, components, f) = decode_window(data, Some(rect), true)?;
+    Ok(tile_u16(rect.width, rect.height, components, f))
 }
 
-fn tile_u16(width: u32, height: u32, components: usize, samples: reconstruct::Samples) -> TileU16 {
+fn tile_u16(width: u32, height: u32, components: usize, f: output::Formatted) -> TileU16 {
+    let samples = match f {
+        output::Formatted::U16Le(data) => {
+            return TileU16 { width, height, components: components as u8, data };
+        }
+        output::Formatted::Samples(s) => s,
+    };
     let data = match samples {
         reconstruct::Samples::U16(v) => {
             let mut out = Vec::with_capacity(v.len() * 2);

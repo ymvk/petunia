@@ -254,6 +254,7 @@ fn inv_permute(v: &mut [i32]) {
 
 /// The inverse 4x4 photo core transform `ICT4x4()` (9.9.4), in place over the
 /// first sixteen entries of `v`.
+#[inline]
 pub fn ipct_4x4(v: &mut [i32]) {
     inv_permute(v);
 
@@ -286,6 +287,7 @@ pub fn ipct_4x4_lanes<const L: usize>(x: &mut Lanes<L>) {
 
 /// The inverse 2x2 transform `T2x2h()` (9.9.5), used for subsampled chroma's
 /// first level.
+#[inline]
 pub fn ipct_2x2(v: &mut [i32]) {
     t2x2h(v, [0, 1, 2, 3], 0);
 }
@@ -294,6 +296,7 @@ pub fn ipct_2x2(v: &mut [i32]) {
 /// 4x4 window of samples straddling a block boundary.
 ///
 /// `idx` lists the sixteen sample positions in raster order within the window.
+#[inline]
 pub fn overlap_filter_4x4(v: &mut [i32], idx: [usize; 16]) {
     let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = idx;
 
@@ -349,6 +352,7 @@ pub fn overlap_filter_4x4_lanes<const L: usize>(x: &mut Lanes<L>) {
 
 /// The edge overlap filter `OverlapFilter4()` (9.9.7), applied across four
 /// samples along an image boundary where the 4x4 window would fall outside.
+#[inline]
 pub fn overlap_filter_4(v: &mut [i32], [ia, ib, ic, id]: [usize; 4]) {
     let (mut a, mut b, mut c, mut d) = (W(v[ia]), W(v[ib]), W(v[ic]), W(v[id]));
     a += d;
@@ -378,6 +382,7 @@ pub fn overlap_filter_4(v: &mut [i32], [ia, ib, ic, id]: [usize; 4]) {
 }
 
 /// The corner overlap filter, `OverlapFilter2x2()` (9.9.7).
+#[inline]
 pub fn overlap_filter_2x2(v: &mut [i32], [ia, ib, ic, id]: [usize; 4]) {
     let (mut a, mut b, mut c, mut d) = (W(v[ia]), W(v[ib]), W(v[ic]), W(v[id]));
     a += d;
@@ -402,6 +407,7 @@ pub fn overlap_filter_2x2(v: &mut [i32], [ia, ib, ic, id]: [usize; 4]) {
 }
 
 /// The two-sample edge filter, `OverlapFilter2()` (9.9.7).
+#[inline]
 pub fn overlap_filter_2(v: &mut [i32], [ia, ib]: [usize; 2]) {
     let (mut a, mut b) = (W(v[ia]), W(v[ib]));
     b += (a + W(2)) >> 2;

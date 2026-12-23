@@ -17,8 +17,8 @@
 //! Every table here is transcribed from the normative tables of T.832.
 
 x86_v3_items! {
-use crate::bits::BitReader;
-use crate::error::{DecodeError, Result};
+use crate::bits::BandReader;
+use crate::error::Result;
 
 /// One entry of a prefix code table, being `(bit length, code, value)`.
 pub type CodeEntry = (u8, u16, u8);
@@ -65,25 +65,19 @@ impl CodeTable {
         self.entries
     }
 
-    #[cold]
-    #[inline(never)]
-    fn no_match(at: &'static str) -> DecodeError {
-        DecodeError::OutOfRange(format!("no {at} code matched"))
-    }
-
-    #[inline]
-    pub fn decode(&self, r: &mut BitReader, at: &'static str) -> Result<u8> {
-        let (idx, fast) = r.peek8_fast();
-        let hit = self.lut[idx];
+    /// The value of the code at the reader's position, which it moves past.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::error::DecodeError::OutOfRange`] when no code of the table prefixes the
+    /// next bits.
+    #[inline(always)]
+    pub fn decode(&self, r: &mut BandReader, at: &'static str) -> Result<u8> {
+        let hit = self.lut[r.peek8()];
         if hit == 0 {
-            return Err(Self::no_match(at));
+            return Err(crate::output::no_code(at));
         }
-        let len = (hit >> 8) as usize;
-        if fast {
-            r.advance_unchecked_len(len);
-        } else {
-            r.skip(len as u32, at)?;
-        }
+        r.take(u32::from(hit >> 8));
         Ok(hit as u8)
     }
 }
@@ -470,7 +464,7 @@ mod tests {
     #[test]
     fn val_dc_yuv_round_trip() {
         // 0b10 -> 0, 0b11 -> 4, 0b00001 -> 2
-        let mut r = BitReader::new(&[0b1011_0000, 0b1000_0000]);
+        let mut r = BandReader::at(&[0b1011_0000, 0b1000_0000], 0);
         assert_eq!(VAL_DC_YUV.decode(&mut r, "t").unwrap(), 0);
         assert_eq!(VAL_DC_YUV.decode(&mut r, "t").unwrap(), 4);
         assert_eq!(VAL_DC_YUV.decode(&mut r, "t").unwrap(), 2);
