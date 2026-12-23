@@ -35,3 +35,5 @@ pub mod planar;
 pub mod pool;
 pub mod shuffle;
 pub mod swap;
+pub mod vp8;
+pub mod vp8l;

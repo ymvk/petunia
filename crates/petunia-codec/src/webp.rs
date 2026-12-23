@@ -11,15 +11,8 @@
 //! For TIFF WebP tiles (compression `50001`) in tiled-TIFF exports. Such tiles
 //! are small, so a whole-buffer decode is enough and there is no cropped path.
 
-use std::io::Cursor;
-
 use petunia_core::{Array, ChannelStorage, Error, Result, SampleType};
-
-type Decoder<'a> = image_webp::WebPDecoder<Cursor<&'a [u8]>>;
-
-/// The alpha flag's bit, in the flags byte of an extended header and in the
-/// top byte of a lossless header word.
-const ALPHA_FLAG: u8 = 0x10;
+use petunia_webp::{Channels, Info};
 
 /// Decode a complete WebP image, lossy VP8 or lossless VP8L, into an 8-bit
 /// RGB or RGBA [`Array`].
@@ -29,10 +22,10 @@ const ALPHA_FLAG: u8 = 0x10;
 ///
 /// # Errors
 ///
-/// [`Error::Decode`] when the bitstream is malformed, and
-/// [`Error::InvalidFormat`] when its dimensions and buffer size disagree.
+/// [`Error::Decode`] when the file is malformed or animated.
 pub fn decode(bytes: &[u8]) -> Result<Array> {
-    read(open(bytes)?)
+    let info = petunia_webp::info(bytes).map_err(decode_error)?;
+    read(bytes, info, if info.alpha { Channels::Rgba } else { Channels::Rgb })
 }
 
 /// Decode a complete WebP image into an 8-bit RGBA [`Array`] of four channels,
@@ -48,70 +41,21 @@ pub fn decode(bytes: &[u8]) -> Result<Array> {
 ///
 /// As [`decode`].
 pub fn decode_rgba(bytes: &[u8]) -> Result<Array> {
-    let mut decoder = open(bytes)?;
-    if decoder.has_alpha() || decoder.is_animated() {
-        return read(decoder);
-    }
-    if !decoder.is_lossy()
-        && let Some(at) = alpha_flag_offset(bytes)
-    {
-        let mut flagged = bytes.to_vec();
-        flagged[at] |= ALPHA_FLAG;
-        return read(open(&flagged)?);
-    }
-    let (w, h) = decoder.dimensions();
-    let px = w as usize * h as usize;
-    let mut data = vec![u8::MAX; px * 4];
-    decoder.read_image(&mut data[..px * 3]).map_err(decode_error)?;
-    // Spread the RGB pixels to four bytes each, from the last pixel back, so a
-    // pixel's bytes move before a later pixel's write reaches them.
-    for i in (0..px).rev() {
-        data.copy_within(i * 3..i * 3 + 3, i * 4);
-        data[i * 4 + 3] = u8::MAX;
-    }
-    Array::from_raw(data, [1, 1, h, w, 4], ChannelStorage::Interleaved, SampleType::U8)
+    let info = petunia_webp::info(bytes).map_err(decode_error)?;
+    read(bytes, info, Channels::Rgba)
 }
 
-/// Where a lossless image's alpha flag sits. After the 12-byte file header come
-/// the first chunk's code and 4-byte size. The flag is then bit 4 of the flags
-/// byte of an extended (`VP8X`) header, or of the top byte of the word after a
-/// simple lossless (`VP8L`) chunk's signature byte.
-fn alpha_flag_offset(bytes: &[u8]) -> Option<usize> {
-    let at = match bytes.get(12..16)? {
-        b"VP8X" => 20,
-        b"VP8L" => 24,
-        _ => return None,
-    };
-    (at < bytes.len()).then_some(at)
-}
-
-fn decode_error(e: image_webp::DecodingError) -> Error {
+fn decode_error(e: petunia_webp::Error) -> Error {
     Error::Decode(format!("webp: {e}").into())
 }
 
-fn open(bytes: &[u8]) -> Result<Decoder<'_>> {
-    image_webp::WebPDecoder::new(Cursor::new(bytes)).map_err(decode_error)
-}
-
-/// Decode into a buffer of the size and channel count the image declares.
-fn read(mut decoder: Decoder<'_>) -> Result<Array> {
-    let (w, h) = decoder.dimensions();
-    // Size the buffer from the decoder and derive the channel count from it, so
-    // the `Array::from_raw` length check can never disagree with `has_alpha`'s
-    // RGB-vs-RGBA choice.
-    let size = decoder
-        .output_buffer_size()
-        .ok_or_else(|| Error::InvalidFormat("webp: output buffer size overflow".into()))?;
-    let px = w as usize * h as usize;
-    if px == 0 || size % px != 0 {
-        return Err(Error::InvalidFormat(format!(
-            "webp: {size}-byte output not a whole number of channels for {w}x{h}"
-        )));
-    }
-    let n_channels = (size / px) as u32;
-    let mut data = petunia_kernels::mem::zeroed(size);
-    decoder.read_image(&mut data).map_err(decode_error)?;
-    Array::from_raw(data, [1, 1, h, w, n_channels], ChannelStorage::Interleaved, SampleType::U8)
+/// Decode into a buffer of the image's size and `channels`.
+fn read(bytes: &[u8], info: Info, channels: Channels) -> Result<Array> {
+    let (w, h) = (info.width, info.height);
+    let n = channels.count();
+    let mut data = petunia_kernels::mem::zeroed(w as usize * h as usize * n);
+    petunia_webp::decode_into(bytes, channels, &mut data).map_err(decode_error)?;
+    Array::from_raw(data, [1, 1, h, w, n as u32], ChannelStorage::Interleaved, SampleType::U8)
 }
 
 #[cfg(test)]
@@ -119,6 +63,10 @@ mod tests {
     use super::*;
 
     use image_webp::{ColorType, WebPEncoder};
+
+    /// The alpha flag's bit, in the flags byte of an extended header and in
+    /// the top byte of a lossless header word.
+    const ALPHA_FLAG: u8 = 0x10;
 
     #[test]
     fn rejects_non_webp() {
@@ -207,14 +155,5 @@ mod tests {
         let rgba = rgba.into_vec();
         assert!(rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
         assert_eq!(rgb_of(&rgba), rgb.into_vec());
-    }
-
-    #[test]
-    fn alpha_flag_offsets() {
-        assert_eq!(alpha_flag_offset(b"RIFF\0\0\0\0WEBPVP8X\0\0\0\0\0"), Some(20));
-        assert_eq!(alpha_flag_offset(b"RIFF\0\0\0\0WEBPVP8L\0\0\0\0\x2f\0\0\0\0"), Some(24));
-        assert_eq!(alpha_flag_offset(b"RIFF\0\0\0\0WEBPVP8L\0\0\0\0\x2f"), None);
-        assert_eq!(alpha_flag_offset(&LOSSY_RGB), None);
-        assert_eq!(alpha_flag_offset(b"RIFF"), None);
     }
 }

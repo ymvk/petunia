@@ -3647,6 +3647,7 @@ dependencies = [
  "petunia-jpeg",
  "petunia-jpeg2000",
  "petunia-kernels",
+ "petunia-webp",
  "weezl",
 ]
 
@@ -3904,6 +3905,14 @@ dependencies = [
  "petunia-codec",
  "petunia-core",
  "petunia-jpeg2000",
+]
+
+[[package]]
+name = "petunia-webp"
+version = "0.1.2"
+dependencies = [
+ "petunia-kernels",
+ "petunia-macros",
 ]
 
 [[package]]

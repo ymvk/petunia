@@ -30,9 +30,9 @@ miniz_oxide = { version = "0.9.1", optional = true }
 # adapter the readers that store such tiles share.
 petunia-jpeg2000 = { path = "../petunia-jpeg2000", version = "0.1.2", optional = true }
 
-# WebP (feature `webp`): pure-Rust decoder, for TIFF compression 50001. Used by
-# the generic TIFF reader and, through it, the dialects that build on it.
-image-webp = { version = "0.2.4", optional = true }
+# WebP (feature `webp`): the in-house decoder, for TIFF compression 50001.
+# Used by the generic TIFF reader and, through it, the dialects that build on it.
+petunia-webp = { path = "../petunia-webp", version = "0.1.2", optional = true }
 
 [features]
 default = []
@@ -46,4 +46,8 @@ deflate = ["dep:miniz_oxide"]
 png = ["deflate"]
 jpeg = ["dep:petunia-jpeg"]
 jpeg2000 = ["dep:petunia-jpeg2000"]
-webp = ["dep:image-webp"]
+webp = ["dep:petunia-webp"]
+
+[dev-dependencies]
+# Encodes the lossless test files the WebP tests decode.
+image-webp = "0.2.4"

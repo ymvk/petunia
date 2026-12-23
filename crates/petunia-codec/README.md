@@ -59,4 +59,4 @@ let png = petunia_codec::png::encode(&tile, Some((0.25, 0.25)))?;
 
 ## Dependencies
 
-`petunia-core`, `petunia-kernels` and `multiversion`, plus `petunia-jpeg` (`jpeg`), `weezl` (`lzw`), `miniz_oxide` (`deflate`, for compression only), and `image-webp` (`webp`).
+`petunia-core`, `petunia-kernels` and `multiversion`, plus `petunia-jpeg` (`jpeg`), `weezl` (`lzw`), `miniz_oxide` (`deflate`, for compression only), and `petunia-webp` (`webp`).

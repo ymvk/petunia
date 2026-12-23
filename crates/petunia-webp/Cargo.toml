@@ -1,0 +1,14 @@
+[package]
+name = "petunia-webp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure-Rust WebP decoder for still images (lossless VP8L, lossy VP8 with alpha), as TIFF WebP tiles store them."
+
+[dependencies]
+# Compiles the decoding modules a second time for x86-64-v3.
+petunia-macros = { path = "../petunia-macros", version = "0.1.2" }
+# The inverse transform's vector kernel.
+petunia-kernels = { path = "../petunia-kernels", version = "0.1.2" }
