@@ -33,8 +33,11 @@
 //! A shuffle applies block by block, to the block's whole elements; the bytes
 //! after the last one stay in place. A bit shuffle needs whole groups of eight
 //! elements, and a block without them is stored unshuffled
-//! ([`petunia_kernels::shuffle`] has both). An LZ4 block's sequences decode
-//! in [`petunia_kernels::lz4`] up to the last few, which are decoded and
+//! ([`petunia_kernels::shuffle`] has both). The sequences of an LZ4 block,
+//! and the instructions of a BloscLZ block and elements of a Snappy one,
+//! decode in [`petunia_kernels::lz4`], [`petunia_kernels::blosclz`] and
+//! [`petunia_kernels::snappy`] while they lie well inside both buffers; the
+//! last few, and any of the others a kernel stops at, are decoded and
 //! checked here.
 //!
 //! [`decode_into`] decodes a frame into a slice and [`decode_to_vec`] into a
@@ -330,8 +333,8 @@ struct Scratch {
     block: Vec<u8>,
     /// A whole block of which a ranged decode wants part.
     whole: Vec<u8>,
-    /// zstd tables, reused from block to block.
-    zstd: petunia_zstd::Decoder,
+    /// zstd tables, reused from block to block, made at the first zstd block.
+    zstd: Option<petunia_zstd::Decoder>,
 }
 
 thread_local! {
@@ -401,7 +404,7 @@ fn read_u32(frame: &[u8], at: usize, what: &'static str) -> Result<usize, Error>
 }
 
 /// Decode one compressed stream into `dst`, which it must fill exactly.
-fn inner(codec: Codec, src: &[u8], dst: &mut [u8], zstd: &mut petunia_zstd::Decoder) -> Result<(), Error> {
+fn inner(codec: Codec, src: &[u8], dst: &mut [u8], zstd: &mut Option<petunia_zstd::Decoder>) -> Result<(), Error> {
     match codec {
         Codec::BloscLz => blosclz::decode(src, dst),
         Codec::Lz4 => lz4::decode(src, dst),
@@ -411,6 +414,7 @@ fn inner(codec: Codec, src: &[u8], dst: &mut [u8], zstd: &mut petunia_zstd::Deco
             _ => Err(Error::Corrupt("zlib")),
         },
         Codec::Zstd => {
+            let zstd = zstd.get_or_insert_with(petunia_zstd::Decoder::new);
             // A stream may hold several frames back to back.
             let (mut input, mut written) = (src, 0);
             while !input.is_empty() {

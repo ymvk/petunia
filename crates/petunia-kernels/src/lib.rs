@@ -13,9 +13,10 @@
 //! NEON on aarch64, SSE2 on x86_64, AVX2 or SSSE3 there when the CPU reports
 //! it at run time, and positioned reads into uninitialised memory on 64-bit Unix. Anywhere else
 //! the function falls back to plain Rust, and the tests check each kernel
-//! against that fallback. The LZ4 block decoder in [`lz4`] runs through raw
-//! pointers on every target, checking each sequence once rather than each
-//! access, and is tested against a plain decoder. [`pool`] keeps threads from
+//! against that fallback. The LZ4, BloscLZ and Snappy block decoders in
+//! [`lz4`], [`blosclz`] and [`snappy`] run through raw pointers on every
+//! target, checking each sequence once rather than each access, and are
+//! tested against plain decoders. [`pool`] keeps threads from
 //! one call to the next for work split across a call's threads. This crate is the one place
 //! outside the JPEG and zstd decoders where petunia uses `unsafe`; the crates
 //! that call it stay free of it.
@@ -25,15 +26,18 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod adler32;
+pub mod blosclz;
 pub mod crc;
 pub mod filter;
 pub mod htj2k;
 pub mod io;
 pub mod lz4;
+mod lzcopy;
 pub mod mem;
 pub mod planar;
 pub mod pool;
 pub mod shuffle;
+pub mod snappy;
 pub mod swap;
 pub mod vp8;
 pub mod vp8l;

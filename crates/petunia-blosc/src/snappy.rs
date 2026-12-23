@@ -26,7 +26,13 @@ pub(crate) fn decode(src: &[u8], dst: &mut [u8]) -> Result<(), Error> {
         return Err(BAD);
     }
     let mut o = 0usize;
-    while i < src.len() {
+    loop {
+        // Elements well inside both buffers decode in the kernel; the one it
+        // stops at, and the last few, decode here, which reports any fault.
+        (i, o) = petunia_kernels::snappy::decode_body(src, dst, i, o);
+        if i >= src.len() {
+            break;
+        }
         let tag = src[i];
         i += 1;
         let (len, dist) = match tag & 3 {

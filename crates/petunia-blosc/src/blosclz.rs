@@ -69,7 +69,6 @@ pub(crate) fn decode(src: &[u8], dst: &mut [u8]) -> Result<(), Error> {
             if i >= src.len() {
                 break;
             }
-            ctrl = next(&mut i)?;
             copy_match(dst, o, dist, len);
             o += len;
         } else {
@@ -81,8 +80,12 @@ pub(crate) fn decode(src: &[u8], dst: &mut [u8]) -> Result<(), Error> {
             if i >= src.len() {
                 break;
             }
-            ctrl = next(&mut i)?;
         }
+        // A control byte is at `i`. Instructions well inside both buffers
+        // decode in the kernel; the one it stops at, and the last few, decode
+        // here, which reports any fault.
+        (i, o) = petunia_kernels::blosclz::decode_body(src, dst, i, o);
+        ctrl = next(&mut i)?;
     }
     if o == dst.len() { Ok(()) } else { Err(BAD) }
 }
@@ -285,6 +288,17 @@ mod tests {
                 assert_eq!(back, data, "{n} bytes, min {min}");
             }
         }
+    }
+
+    #[test]
+    fn length_bytes_that_run_to_the_end_are_refused() {
+        // A literal run of 3, then a match whose length bytes end the input
+        // with no distance byte after them.
+        let mut src = vec![0x02, 1, 2, 3, 0xE0];
+        src.extend([0xFF; 40]);
+        src.push(0x00);
+        let mut dst = [0u8; 64];
+        assert!(matches!(decode(&src, &mut dst), Err(Error::Truncated(_))));
     }
 
     #[test]
