@@ -56,14 +56,16 @@ const PRE_BITS: u32 = 7;
 /// The longest Huffman code DEFLATE allows.
 const MAX_LEN: usize = 15;
 
-/// A table's primary part plus room for one subtable per symbol. A subtable
-/// holds at most `2^(MAX_LEN - bits)` entries, and only a code longer than
-/// the primary index starts one.
-const fn table_size(bits: u32, symbols: usize) -> usize {
-    (1 << bits) + symbols * (1 << (MAX_LEN - bits as usize))
-}
-const LIT_SIZE: usize = table_size(LIT_BITS, 288);
-const DIST_SIZE: usize = table_size(DIST_BITS, 32);
+/// The entries a table needs: its primary part, plus the subtables of the
+/// code that asks for the most. Only a code longer than the primary index
+/// takes a subtable. The shorter codes come first and each fills whole
+/// primary entries, so the long ones start on a fresh entry and their table
+/// depends only on how many there are of each length. Over every such count,
+/// complete codes and incomplete ones, the most is 4,392 entries for the at
+/// most 286 literal/length codes of a block and 532 for its at most 30
+/// distance codes (`the_table_sizes_are_the_most_any_code_needs`).
+const LIT_SIZE: usize = 4392;
+const DIST_SIZE: usize = 532;
 const PRE_SIZE: usize = 1 << PRE_BITS;
 
 // A table entry is a `u32`. Bits 0 to 7 are the bits to consume, the code
@@ -148,23 +150,16 @@ const FAST_ROOM: usize = 4 + 258 + 16;
 const FAST_INPUT: usize = 16;
 
 /// The decode tables of one block, pooled per thread so `inflate` neither
-/// allocates nor zeroes 42 KiB on every call.
+/// allocates nor zeroes 20 KiB on every call.
 struct Tables {
     lit: [u32; LIT_SIZE],
     dist: [u32; DIST_SIZE],
     pre: [u32; PRE_SIZE],
-    /// Scratch copy of the literal primary table used by `pair_literals`.
-    pair_tmp: [u32; 1 << LIT_BITS],
 }
 
 impl Tables {
     fn boxed() -> Box<Self> {
-        Box::new(Self {
-            lit: [0; LIT_SIZE],
-            dist: [0; DIST_SIZE],
-            pre: [0; PRE_SIZE],
-            pair_tmp: [0; 1 << LIT_BITS],
-        })
+        Box::new(Self { lit: [0; LIT_SIZE], dist: [0; DIST_SIZE], pre: [0; PRE_SIZE] })
     }
 }
 
@@ -296,18 +291,18 @@ fn build(table: &mut [u32], lens: &[u8], bits: u32, payload: impl Fn(usize) -> (
 /// part wherever the second code also fits in the index after the first.
 ///
 /// The entry after a code of `n` bits sits at the index shifted down by `n`,
-/// which leaves the second code's bits at the bottom. Every entry reads its
-/// second from a copy of the part as built, so the pass runs forward and picks
-/// each entry with no branch.
-fn pair_literals(lit: &mut [u32], single: &mut [u32; 1 << LIT_BITS]) {
-    const N: usize = 1 << LIT_BITS;
-    single.copy_from_slice(&lit[..N]);
-    for (i, slot) in lit[..N].iter_mut().enumerate() {
-        let e = single[i];
-        let next = single[i >> bit_count(e)];
+/// which leaves the second code's bits at the bottom. That index is below the
+/// entry's own whenever `n` is not 0, and an entry that consumes nothing reads
+/// itself, so a pass from the top down reads every second before it changes,
+/// and picks each entry with no branch.
+fn pair_literals(lit: &mut [u32]) {
+    let part = &mut lit[..1 << LIT_BITS];
+    for i in (0..part.len()).rev() {
+        let e = part[i];
+        let next = part[i >> bit_count(e)];
         let both = bit_count(e) + bit_count(next);
         let pair = (e >> 16 | (next >> 16) << 8) << 16 | LITERAL | 2 << 8 | both;
-        *slot = if e & next & LITERAL != 0 && both <= LIT_BITS { pair } else { e };
+        part[i] = if e & next & LITERAL != 0 && both <= LIT_BITS { pair } else { e };
     }
 }
 
@@ -351,7 +346,7 @@ fn fixed_tables(t: &mut Tables) -> Result<()> {
     lens[256..280].fill(7);
     lens[280..].fill(8);
     build(&mut t.lit, &lens, LIT_BITS, lit_payload)?;
-    pair_literals(&mut t.lit, &mut t.pair_tmp);
+    pair_literals(&mut t.lit);
     build(&mut t.dist, &[5; 32], DIST_BITS, dist_payload)
 }
 
@@ -554,15 +549,15 @@ pub fn inflate(src: &[u8], out: &mut [u8]) -> Result<(usize, usize)> {
             let header = bits.take(3)?;
             match header >> 1 {
                 0 => op = stored(&mut bits, out, op)?,
-                1 => op = huffman(&mut bits, fixed(), out, op, usize::MAX)?.0,
+                1 => op = huffman(&mut bits, fixed(), out, op, usize::MAX, true)?.0,
                 2 => {
                     let pair = dynamic_tables(&mut bits, t)?;
                     let limit = if pair { op + PAIR_AFTER } else { usize::MAX };
-                    let (end, ended) = huffman(&mut bits, t, out, op, limit)?;
+                    let (end, ended) = huffman(&mut bits, t, out, op, limit, false)?;
                     op = end;
                     if !ended {
-                        pair_literals(&mut t.lit, &mut t.pair_tmp);
-                        op = huffman(&mut bits, t, out, op, usize::MAX)?.0;
+                        pair_literals(&mut t.lit);
+                        op = huffman(&mut bits, t, out, op, usize::MAX, true)?.0;
                     }
                 }
                 _ => return Err(Fail::Malformed("a block has the reserved type 3")),
@@ -652,8 +647,13 @@ fn dynamic_tables(bits: &mut Bits<'_>, t: &mut Tables) -> Result<bool> {
 /// read 48 bits; two literals and a length through a subtable consume 44, and
 /// such a run refills before going on. A length straight after a refill
 /// consumes at most 20 bits, its distance 28, and the next lookup reads 12.
+///
+/// The distance entry is looked up from the bits after the length's first
+/// entry, before that refill. Two literal entries and a length's first entry
+/// with its extra bits consume at most 41 bits, which leaves the 8 the lookup
+/// reads. A length through a subtable looks its distance up again after it.
 #[inline(always)]
-fn fast(bits: &mut Bits<'_>, t: &Tables, out: &mut [u8], mut op: usize, limit: usize) -> Result<(usize, bool)> {
+fn fast<const PAIRED: bool>(bits: &mut Bits<'_>, t: &Tables, out: &mut [u8], mut op: usize, limit: usize) -> Result<(usize, bool)> {
     const LIT_MASK: u64 = (1 << LIT_BITS) - 1;
     const DIST_MASK: u64 = (1 << DIST_BITS) - 1;
     let src = bits.src;
@@ -681,14 +681,21 @@ fn fast(bits: &mut Bits<'_>, t: &Tables, out: &mut [u8], mut op: usize, limit: u
             left = left.wrapping_sub(e);
         }};
     }
-    // Write the one or two literals of entry `e` at `at` in the run's window
-    // `w`. Both bytes are stored, and the second is overwritten next when the
-    // entry holds one. Three entries end at most 3 + 3 + 2 bytes in.
+    // Write the literals of entry `e` at `at` in the run's window `w`. Where
+    // the table is paired an entry holds one or two: both bytes are stored,
+    // and the second is overwritten next when the entry holds one, so three
+    // entries end at most 3 + 3 + 2 bytes in. Elsewhere an entry holds one
+    // literal, and one byte is stored.
     macro_rules! literal {
         ($w:expr, $at:expr, $e:expr) => {{
             let e = $e;
-            $w[$at..$at + 2].copy_from_slice(&[(e >> 16) as u8, (e >> 24) as u8]);
-            $at += literals(e);
+            if PAIRED {
+                $w[$at..$at + 2].copy_from_slice(&((e >> 16) as u16).to_le_bytes());
+                $at += literals(e);
+            } else {
+                $w[$at] = (e >> 16) as u8;
+                $at += 1;
+            }
         }};
     }
     if src.len() < FAST_INPUT || out.len() < FAST_ROOM {
@@ -709,6 +716,10 @@ fn fast(bits: &mut Bits<'_>, t: &Tables, out: &mut [u8], mut op: usize, limit: u
     loop {
         let mut saved = buf;
         consume!(e);
+        // The distance entry under the bits after `e`, should `e` be a whole
+        // length. Looked up before a refill, which adds bits only above the
+        // ones the lookup reads, so the lookup waits on no refill.
+        let mut d;
         if e & LITERAL != 0 {
             let w: &mut [u8; 8] = (&mut out[op..op + 8]).try_into().expect("eight bytes");
             let mut at = 0;
@@ -733,7 +744,10 @@ fn fast(bits: &mut Bits<'_>, t: &Tables, out: &mut [u8], mut op: usize, limit: u
                 }
             }
             op += at;
+            d = t.dist[(buf & DIST_MASK) as usize];
             refill!();
+        } else {
+            d = t.dist[(buf & DIST_MASK) as usize];
         }
         if e & SPECIAL != 0 {
             if e & SUBTABLE != 0 {
@@ -750,6 +764,8 @@ fn fast(bits: &mut Bits<'_>, t: &Tables, out: &mut [u8], mut op: usize, limit: u
                     refill!();
                     continue;
                 }
+                // The length took more bits than its first entry.
+                d = t.dist[(buf & DIST_MASK) as usize];
             }
             if e & END != 0 {
                 ended = true;
@@ -760,7 +776,6 @@ fn fast(bits: &mut Bits<'_>, t: &Tables, out: &mut [u8], mut op: usize, limit: u
             }
         }
         let len = (e >> 16) as usize + extra(saved, e);
-        let mut d = t.dist[(buf & DIST_MASK) as usize];
         saved = buf;
         consume!(d);
         if d & SPECIAL != 0 {
@@ -793,13 +808,17 @@ fn fast(bits: &mut Bits<'_>, t: &Tables, out: &mut [u8], mut op: usize, limit: u
 /// and whether the block ended, which it has unless the main loop stopped
 /// past `limit` with room to go on.
 ///
+/// `paired` says whether `t`'s literal entries may hold two literals. Pass
+/// `false` only for a table not yet paired: the main loop then writes one
+/// byte a literal entry, and would drop the second literal of a pair.
+///
 /// On x86-64 a copy built for BMI2 runs where the processor has it. Its
 /// shifts by a register take one instruction and leave the flags alone.
 #[multiversion::multiversion(targets("x86_64+bmi1+bmi2"))]
-fn huffman<'a>(bits: &mut Bits<'a>, t: &Tables, out: &mut [u8], op: usize, limit: usize) -> Result<(usize, bool)> {
+fn huffman<'a>(bits: &mut Bits<'a>, t: &Tables, out: &mut [u8], op: usize, limit: usize, paired: bool) -> Result<(usize, bool)> {
     const LIT_MASK: u64 = (1 << LIT_BITS) - 1;
     const DIST_MASK: u64 = (1 << DIST_BITS) - 1;
-    let (mut op, ended) = fast(bits, t, out, op, limit)?;
+    let (mut op, ended) = if paired { fast::<true>(bits, t, out, op, limit)? } else { fast::<false>(bits, t, out, op, limit)? };
     if ended {
         return Ok((op, true));
     }
@@ -876,6 +895,132 @@ pub fn adler32(data: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A table's primary part plus room for one subtable per symbol, more
+    /// than any code needs, for building into before measuring.
+    const fn table_size(bits: u32, symbols: usize) -> usize {
+        (1 << bits) + symbols * (1 << (MAX_LEN - bits as usize))
+    }
+
+    /// Build the code `lens` over a primary part `bits` wide into a roomy
+    /// table and return the entries it used, or `None` when it fails.
+    fn entries_used(lens: &[u8], bits: u32) -> Option<usize> {
+        const UNTOUCHED: u32 = 0x7777_7777;
+        let mut table = vec![UNTOUCHED; table_size(bits, lens.len()).max(1 << bits)];
+        let payload = |sym: usize| match lens.len() {
+            288 | 286 => lit_payload(sym),
+            32 | 30 => dist_payload(sym),
+            _ => (sym as u32, 0, 0),
+        };
+        build(&mut table, lens, bits, payload).ok()?;
+        Some(table.iter().rposition(|&e| e != UNTOUCHED).map_or(0, |i| i + 1))
+    }
+
+    /// The lengths of a code with `long` codes of each length past a short
+    /// part, the short part one code each of lengths 1 up to `short`, the
+    /// rest unused, `symbols` in all.
+    fn code_with(symbols: usize, short: u8, long: &[(u8, usize)]) -> Vec<u8> {
+        let mut lens: Vec<u8> = (1..=short).collect();
+        for &(len, n) in long {
+            lens.extend(std::iter::repeat_n(len, n));
+        }
+        assert!(lens.len() <= symbols);
+        lens.resize(symbols, 0);
+        lens
+    }
+
+    /// Every count of each long code length, complete or not, for both
+    /// tables: the most entries any of them takes is the table's size. Slow,
+    /// so run by hand when the index widths change.
+    #[test]
+    #[ignore]
+    fn the_table_sizes_are_the_most_any_code_needs() {
+        let mut most = 0;
+        for n13 in 0..=286usize {
+            for n14 in 0..=286 - n13 {
+                for n15 in 0..=286 - n13 - n14 {
+                    let lens = code_with(286, 0, &[(13, n13), (14, n14), (15, n15)]);
+                    most = most.max(entries_used(&lens, LIT_BITS).unwrap_or(0));
+                }
+            }
+        }
+        assert_eq!(most, LIT_SIZE);
+        fn walk(len: u8, room: usize, long: &mut Vec<(u8, usize)>, most: &mut usize) {
+            if len > MAX_LEN as u8 {
+                *most = (*most).max(entries_used(&code_with(30, 0, long), DIST_BITS).unwrap_or(0));
+                return;
+            }
+            for n in 0..=room {
+                long.push((len, n));
+                walk(len + 1, room - n, long, most);
+                long.pop();
+            }
+        }
+        let mut most = 0;
+        walk(DIST_BITS as u8 + 1, 30, &mut Vec::new(), &mut most);
+        assert_eq!(most, DIST_SIZE);
+    }
+
+    #[test]
+    fn the_tables_hold_the_codes_that_need_the_most() {
+        // The codes that need the most, both incomplete: nothing but long
+        // codes, as many as a block may send.
+        let lit = code_with(286, 0, &[(14, 3), (15, 283)]);
+        assert_eq!(entries_used(&lit, LIT_BITS), Some(LIT_SIZE));
+        let dist = code_with(30, 0, &[(10, 7), (11, 1), (12, 17), (13, 1), (14, 1), (15, 3)]);
+        assert_eq!(entries_used(&dist, DIST_BITS), Some(DIST_SIZE));
+        // Two complete codes that need the most a complete code can: their
+        // long codes, under a short part that takes the rest of the space.
+        let lit = code_with(288, 6, &[(13, 3), (14, 221), (15, 58)]);
+        assert_eq!(entries_used(&lit, LIT_BITS), Some(4382));
+        let dist = code_with(32, 5, &[(9, 11), (10, 9), (11, 1), (12, 1), (14, 3), (15, 2)]);
+        assert_eq!(entries_used(&dist, DIST_BITS), Some(402));
+        // Random codes, complete and not, long codes many and few.
+        let mut state = 0x6a09_e667_f3bc_c909u64;
+        let mut next = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let (mut most_lit, mut most_dist) = (0, 0);
+        for round in 0..40_000 {
+            let (n_sym, bits) = if round % 2 == 0 { (288, LIT_BITS) } else { (32, DIST_BITS) };
+            let mut lens = vec![0u8; n_sym];
+            // A random tree, cut short at random so the code is incomplete
+            // about half the time.
+            let mut depth = vec![0u8];
+            let mut leaves = 0;
+            let deep = 1 + next(6);
+            while let Some(d) = depth.pop() {
+                if leaves + depth.len() + 1 >= n_sym || d >= 15 || (d > 0 && next(deep + u64::from(d) / 4) == 0) {
+                    lens[leaves] = d.max(1);
+                    leaves += 1;
+                } else {
+                    depth.push(d + 1);
+                    depth.push(d + 1);
+                }
+            }
+            if round % 4 < 2 {
+                let cut = next(leaves as u64 / 2 + 1) as usize;
+                for l in lens.iter_mut().take(cut) {
+                    *l = 0;
+                }
+            }
+            for i in (1..n_sym).rev() {
+                lens.swap(i, next(i as u64 + 1) as usize);
+            }
+            if let Some(used) = entries_used(&lens, bits) {
+                if bits == LIT_BITS {
+                    most_lit = most_lit.max(used);
+                } else {
+                    most_dist = most_dist.max(used);
+                }
+            }
+        }
+        assert!(most_lit <= LIT_SIZE && most_dist <= DIST_SIZE, "{most_lit} {most_dist}");
+        assert!(most_lit > 1 << LIT_BITS && most_dist > 1 << DIST_BITS, "{most_lit} {most_dist}");
+    }
 
     /// The builder before doubling, every code filling its entries with strided
     /// writes. It is the oracle [`build`] is checked against.
@@ -1038,9 +1183,9 @@ mod tests {
         assert!(compared > 9_000, "only {compared} length sets built a table");
     }
 
-    /// The pairing as it was before it read from a copy, a walk down from the
-    /// top of the part, in place, which reads every second entry before it
-    /// changes. It is the oracle [`pair_literals`] is checked against.
+    /// The pairing walk with a branch for every entry that is not a literal
+    /// and every pair that does not fit, which the branch-free walk of
+    /// [`pair_literals`] is checked against.
     fn pair_literals_in_place(lit: &mut [u32]) {
         for i in (0..1usize << LIT_BITS).rev() {
             let e = lit[i];
@@ -1091,8 +1236,7 @@ mod tests {
                 continue;
             }
             let mut b = a.clone();
-            let mut scratch = [0u32; 1 << LIT_BITS];
-            pair_literals(&mut a, &mut scratch);
+            pair_literals(&mut a);
             pair_literals_in_place(&mut b);
             assert_eq!(a, b, "round {round}: lengths {lens:?}");
             tables += 1;

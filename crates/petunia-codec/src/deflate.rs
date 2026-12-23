@@ -579,6 +579,116 @@ mod tests {
         }
     }
 
+    /// The canonical codes DEFLATE gives the code lengths `lens`.
+    fn canonical(lens: &[u32]) -> Vec<u32> {
+        let mut count = [0u32; 16];
+        for &len in lens.iter().filter(|&&len| len > 0) {
+            count[len as usize] += 1;
+        }
+        let mut next = [0u32; 16];
+        for len in 1..16 {
+            next[len] = (next[len - 1] + count[len - 1]) << 1;
+        }
+        lens.iter()
+            .map(|&len| {
+                let code = next[len as usize];
+                next[len as usize] += 1;
+                code
+            })
+            .collect()
+    }
+
+    /// Lengths and distances whose codes are longer than the tables' primary
+    /// indexes, so they resolve through subtables, sent after none, one, two
+    /// and more literals, in a block long enough to pair its literals.
+    #[test]
+    fn long_length_and_distance_codes() {
+        // Literal/length code: 'a', 'b' and the end in two bits, then length
+        // symbols 258 to 271 in 3 to 15 bits, 268 to 271 longer than 12 bits
+        // and with extra bits.
+        // Each length symbol's base and extra-bit count, from RFC 1951.
+        let lengths: [(usize, u32, u32); 14] = [
+            (258, 4, 0),
+            (259, 5, 0),
+            (260, 6, 0),
+            (261, 7, 0),
+            (262, 8, 0),
+            (263, 9, 0),
+            (264, 10, 0),
+            (265, 11, 1),
+            (266, 13, 1),
+            (267, 15, 1),
+            (268, 17, 1),
+            (269, 19, 2),
+            (270, 23, 2),
+            (271, 27, 2),
+        ];
+        let mut lit = vec![0u32; 286];
+        lit[usize::from(b'a')] = 2;
+        lit[usize::from(b'b')] = 2;
+        lit[256] = 2;
+        for (&(sym, ..), len) in lengths.iter().zip([3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 15]) {
+            lit[sym] = len;
+        }
+        // Distance code: ten symbols in 1 to 9 bits, 14 and 15 longer than 8
+        // bits, with six extra bits. Each with its base and extra-bit count.
+        let distances: [(usize, u32, u32); 10] =
+            [(0, 1, 0), (3, 4, 0), (4, 5, 1), (6, 9, 2), (8, 17, 3), (10, 33, 4), (12, 65, 5), (13, 97, 5), (14, 129, 6), (15, 193, 6)];
+        let mut dist = vec![0u32; 30];
+        for (&(sym, ..), len) in distances.iter().zip([1, 2, 3, 4, 5, 6, 7, 8, 9, 9]) {
+            dist[sym] = len;
+        }
+        let (lit_code, dist_code) = (canonical(&lit), canonical(&dist));
+        let mut w = BitWriter::default();
+        w.bits(1, 1).bits(2, 2).bits(286 - 257, 5).bits(30 - 1, 5).bits(19 - 4, 4);
+        // Code-length codes 0 to 15 in four bits each, so length `n` is sent
+        // as the code `n`; 16, 17 and 18 unused.
+        for sym in [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15] {
+            w.bits(if sym < 16 { 4 } else { 0 }, 3);
+        }
+        for &len in lit.iter().chain(&dist) {
+            w.code(len, 4);
+        }
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n) as u32
+        };
+        let mut data = Vec::new();
+        let literal = |w: &mut BitWriter, data: &mut Vec<u8>, byte: u8| {
+            w.code(lit_code[usize::from(byte)], lit[usize::from(byte)]);
+            data.push(byte);
+        };
+        for _ in 0..300 {
+            literal(&mut w, &mut data, if next(2) == 0 { b'a' } else { b'b' });
+        }
+        for _ in 0..4000 {
+            let literals = [0, 1, 2, 3, 5][next(5) as usize];
+            for _ in 0..literals {
+                literal(&mut w, &mut data, if next(2) == 0 { b'a' } else { b'b' });
+            }
+            let (sym, base, extra) = lengths[next(14) as usize];
+            let add = next(1 << extra);
+            w.code(lit_code[sym], lit[sym]).bits(add, extra);
+            let (d, d_base, d_extra) = distances[next(10) as usize];
+            let d_add = next(1 << d_extra);
+            w.code(dist_code[d], dist[d]).bits(d_add, d_extra);
+            let (len, back) = ((base + add) as usize, (d_base + d_add) as usize);
+            for _ in 0..len {
+                data.push(data[data.len() - back]);
+            }
+        }
+        w.code(lit_code[256], lit[256]);
+        assert_eq!(miniz_oxide::inflate::decompress_to_vec(&w.bytes).unwrap(), data);
+        assert_eq!(inflate_raw_sized(&w.bytes, data.len()).unwrap(), data);
+        let mut out = vec![0; data.len()];
+        assert_eq!(inflate_raw_into(&w.bytes, &mut out).unwrap(), data.len());
+        assert_eq!(out, data);
+        assert!(inflate_raw_into(&w.bytes, &mut vec![0; data.len() - 1]).is_err());
+    }
+
     /// The checksum against its definition, across chunk boundaries and with
     /// every byte at its largest.
     #[test]
