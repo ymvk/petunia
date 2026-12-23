@@ -46,10 +46,14 @@ pub(crate) struct Huffman {
     /// one equally likely [`PEEK`]-bit pattern, so the share of entries with
     /// two symbols is the share of lookups that decode two.
     pub pairs_pay: bool,
+    /// The entries of `pair` that hold two symbols, of [`TABLE`].
+    pub doubles: usize,
     /// Whether `pair` has been built for the current `table`.
     pub pairs_built: bool,
     /// Whether a tree has been read in this frame.
     pub valid: bool,
+    /// Each symbol's code length, for the two-lane streams.
+    pub code_len: [u8; 256],
     weights: [u8; 256],
     fse: Vec<Cell>,
 }
@@ -60,8 +64,10 @@ impl Huffman {
             table: Box::new([0; TABLE]),
             pair: Box::new([[0; 4]; TABLE]),
             pairs_pay: false,
+            doubles: 0,
             pairs_built: false,
             valid: false,
+            code_len: [0; 256],
             weights: [0; 256],
             fse: Vec::new(),
         }
@@ -74,7 +80,9 @@ impl Huffman {
         self.pairs_built = false;
         let (count, used) = read_weights(src, &mut self.weights, &mut self.fse)?;
         let lens = build_table(&self.weights[..count], &mut self.table)?;
-        self.pairs_pay = pair_share(&lens) >= PAIRS_PAY;
+        self.doubles = pair_share(&lens);
+        self.pairs_pay = self.doubles >= PAIRS_PAY;
+        code_lengths(&self.table, &mut self.code_len);
         self.valid = true;
         Ok(used)
     }
@@ -221,6 +229,18 @@ fn build_table(weights: &[u8], table: &mut [u16; TABLE]) -> Result<[u32; 13], Er
         start[w] += n;
     }
     Ok(lens)
+}
+
+/// Each symbol's code length, read off a built table, where a symbol's
+/// entries are one run of `1 << (PEEK - length)`.
+fn code_lengths(table: &[u16; TABLE], lens: &mut [u8; 256]) {
+    let mut at = 0;
+    while at < TABLE {
+        let e = table[at];
+        let len = e & 0xFF;
+        lens[usize::from(e >> 8)] = len as u8;
+        at += 1 << (PEEK - u32::from(len));
+    }
 }
 
 /// The entries of [`TABLE`] that must hold two symbols for the two-symbol
@@ -397,6 +417,11 @@ fn decode_4_body(huf: &Huffman, use_pairs: bool, data: &[u8], lens: [usize; 3], 
         Backward::new(&data[a + b..a + b + c], p2)?,
         Backward::new(&data[a + b + c..], p3)?,
     ];
+    // Long segments go to the eight-lane legs first, and what they leave to
+    // the four-lane rounds and the tails.
+    let led = if crate::relay::pays(o[3].len(), use_pairs) { crate::relay::run(huf, use_pairs, &mut s, &mut o) } else { [0; 4] };
+    let [o0, o1, o2, o3] = o;
+    let mut o = [&mut o0[led[0]..], &mut o1[led[1]..], &mut o2[led[2]..], &mut o3[led[3]..]];
     let done = if use_pairs {
         pairs_4(&huf.pair, data, starts, &mut s, &mut o)
     } else {
@@ -413,8 +438,9 @@ fn decode_4_body(huf: &Huffman, use_pairs: bool, data: &[u8], lens: [usize; 3], 
 
 /// Whole rounds of five symbols from each of the four streams, returning the
 /// symbols each stream wrote. Symbol-major, so the four lookups of a step are
-/// independent, while every stream has a round's input and the last segment,
-/// the shortest, a round's room; the input bound is retaken after each batch,
+/// independent, while every stream has a round's input and every segment a
+/// round's room (after the eight-lane legs the last segment need not be the
+/// shortest); the input bound is retaken after each batch,
 /// as in `decode_fast`. The rounds run on lanes that nothing else borrows, so
 /// they stay in registers.
 #[cfg(not(target_arch = "x86_64"))]
@@ -433,7 +459,7 @@ fn rounds_4(table: &[u16; TABLE], data: &[u8], starts: [usize; 4], s: &mut [Back
     assert!(r0.pos + 8 <= data.len() && r1.pos + 8 <= data.len() && r2.pos + 8 <= data.len() && r3.pos + 8 <= data.len());
     loop {
         let input = (r0.pos - starts[0]).min(r1.pos - starts[1]).min(r2.pos - starts[2]).min(r3.pos - starts[3]) / 7;
-        let rounds = input.min((o3.len() - n) / PER_RELOAD);
+        let rounds = input.min((o0.len().min(o1.len()).min(o2.len()).min(o3.len()) - n) / PER_RELOAD);
         if rounds == 0 {
             break;
         }
@@ -490,7 +516,7 @@ fn rounds_4(table: &[u16; TABLE], data: &[u8], starts: [usize; 4], s: &mut [Back
     let mut at = [0, 1, 2, 3].map(|k| starts[k] + s[k].pos);
     loop {
         let input = (0..4).map(|k| at[k] - starts[k]).min().unwrap_or(0) / 7;
-        let rounds = input.min((o3.len() - n) / PER_RELOAD);
+        let rounds = input.min((o0.len().min(o1.len()).min(o2.len()).min(o3.len()) - n) / PER_RELOAD);
         if rounds == 0 {
             break;
         }

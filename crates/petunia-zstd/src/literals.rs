@@ -82,18 +82,14 @@ pub(crate) fn decode<'a>(
         if body.len() >= regen + crate::copy::LITERAL_ROOM {
             return Ok((body, regen, head + regen));
         }
-        if lits.len() < regen + SLACK {
-            lits.resize(regen + SLACK, 0);
-        }
+        grow(lits, regen + SLACK);
         lits[..regen].copy_from_slice(raw);
         lits[regen..regen + SLACK].fill(0);
         return Ok((&lits[..], regen, head + regen));
     }
     // The buffer keeps its longest length from block to block, so only the
     // slack after this block's literals needs zeros.
-    if lits.len() < regen + SLACK {
-        lits.resize(regen + SLACK, 0);
-    }
+    grow(lits, regen + SLACK);
     lits[regen..regen + SLACK].fill(0);
     match kind {
         Kind::Raw => unreachable!(),
@@ -126,6 +122,16 @@ pub(crate) fn decode<'a>(
             }
             Ok((&lits[..], regen, head + comp))
         }
+    }
+}
+
+/// Lengthen the literal buffer to `n` bytes, with no spare capacity: grown by
+/// doubling, it could keep twice the longest block's literals for as long as
+/// the decoder lives.
+fn grow(lits: &mut Vec<u8>, n: usize) {
+    if lits.len() < n {
+        lits.reserve_exact(n - lits.len());
+        lits.resize(n, 0);
     }
 }
 

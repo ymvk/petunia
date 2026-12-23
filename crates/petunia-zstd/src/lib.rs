@@ -56,6 +56,7 @@ mod frame;
 mod fse;
 mod huffman;
 mod literals;
+mod relay;
 mod sequences;
 mod spare;
 
