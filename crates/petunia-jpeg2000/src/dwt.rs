@@ -698,20 +698,24 @@ pub(crate) fn inverse_level_97_dequant(
     }
     let [s_hl, s_lh, s_hh] = scales;
     let (mut lo, mut hi) = (vec![0.0f32; lw], vec![0.0f32; hw]);
+    // A row of two samples or more takes its high-pass gain as it is filled,
+    // the same product the row's own pass would make.
+    let lifts = w >= 2;
+    let hi_gain = if lifts { TWO_INV_K } else { 1.0 };
     for t in 0..h + 4 {
         if t < h {
             let i = t / 2;
             if t & 1 == py {
                 lo.copy_from_slice(&ll[i * lw..(i + 1) * lw]);
                 for (d, &c) in hi.iter_mut().zip(&hl[i * hw..(i + 1) * hw]) {
-                    *d = c as f32 * s_hl;
+                    *d = c as f32 * s_hl * hi_gain;
                 }
             } else {
                 for (d, &c) in lo.iter_mut().zip(&lh[i * lw..(i + 1) * lw]) {
                     *d = c as f32 * s_lh;
                 }
                 for (d, &c) in hi.iter_mut().zip(&hh[i * hw..(i + 1) * hw]) {
-                    *d = c as f32 * s_hh;
+                    *d = c as f32 * s_hh * hi_gain;
                 }
             }
             let v_gain = if h >= 2 {
@@ -719,7 +723,12 @@ pub(crate) fn inverse_level_97_dequant(
             } else {
                 None
             };
-            row_97(&mut lo, &mut hi, px, &mut out[t * w..(t + 1) * w], v_gain);
+            let row = &mut out[t * w..(t + 1) * w];
+            if lifts {
+                lift_row_97(&mut lo, &mut hi, px, row, v_gain);
+            } else {
+                row_97(&mut lo, &mut hi, px, row, v_gain);
+            }
         }
         if h >= 2 {
             vertical_steps_97(&mut out, w, h, t, py);
@@ -1333,11 +1342,11 @@ fn high_step(v: i16, p: i16, q: i16) -> i16 {
 }
 
 /// One row of the inverse 5-3 transform in 16-bit lanes from its halves `lo`
-/// and `hi`, written interleaved into `out` as [`row_53_16`] writes it, the
+/// and `hi`, written interleaved into `out` as the test twin `row_53_16` writes it, the
 /// halves left as they are: returns the largest magnitude in each half.
 ///
 /// Each half's neighbours past its ends are its end samples, as in
-/// [`pair_halves_16`]. The samples whose neighbours all lie within the halves
+/// the test twin `pair_halves_16`. The samples whose neighbours all lie within the halves
 /// go in chunks of `N` output pairs, each from the halves alone, so a chunk
 /// may overlap the one before it and no row ends in a remainder; the pairs at
 /// the ends go one at a time.
@@ -1766,6 +1775,88 @@ fn row_97(lo: &mut [f32], hi: &mut [f32], cas: usize, out: &mut [f32], v_gain: O
     }
 }
 
+/// [`row_97`] for a row of two samples or more whose high-pass half has its
+/// gain already: the low-pass gain is taken in the first lifting step and the
+/// last step writes the interleaved row, each sample through the same
+/// operations as [`row_97`] gives it.
+fn lift_row_97(lo: &mut [f32], hi: &mut [f32], cas: usize, out: &mut [f32], v_gain: Option<f32>) {
+    let low_back = cas == 0;
+    lift_half_scaled(lo, hi, DELTA, low_back, K_GAIN);
+    lift_half(hi, lo, GAMMA, !low_back);
+    lift_half(lo, hi, BETA, low_back);
+    lift_half_out(hi, lo, ALPHA, !low_back, cas == 1, out, v_gain.unwrap_or(1.0), v_gain.is_some());
+}
+
+/// [`lift_half`] on `x` scaled by `g` first: `x[i] = x[i] * g - c * (y[j] +
+/// y[j + 1])`.
+fn lift_half_scaled(x: &mut [f32], y: &[f32], c: f32, back: bool, g: f32) {
+    let (nx, ny) = (x.len(), y.len());
+    if nx == 0 || ny == 0 {
+        x.iter_mut().for_each(|v| *v *= g);
+        return;
+    }
+    let shift = back as usize;
+    let inner = (ny - 1 + shift).min(nx);
+    if back {
+        x[0] = x[0] * g - c * (y[0] + y[0]);
+    }
+    let span = inner.saturating_sub(shift);
+    for ((v, &p), &q) in x[shift..shift + span].iter_mut().zip(&y[..span]).zip(&y[1..span + 1]) {
+        *v = *v * g - c * (p + q);
+    }
+    for i in inner.max(shift)..nx {
+        let j = (i - shift).min(ny - 1);
+        let k = (i - shift + 1).min(ny - 1);
+        x[i] = x[i] * g - c * (y[j] + y[k]);
+    }
+}
+
+/// The last lifting step, [`lift_half`] on `x` from `y`, written with `y`
+/// interleaved into `out` instead of back into `x`: `x` at the even places when
+/// `x_even`, else the odd, every sample times `g` when `scale`.
+#[allow(clippy::too_many_arguments)]
+fn lift_half_out(x: &[f32], y: &[f32], c: f32, back: bool, x_even: bool, out: &mut [f32], g: f32, scale: bool) {
+    let (nx, ny) = (x.len(), y.len());
+    let sc = |v: f32| if scale { v * g } else { v };
+    // Place of `x[i]` and of `y[i]` in pair `i` of the row.
+    let (xo, yo) = if x_even { (0, 1) } else { (1, 0) };
+    let shift = back as usize;
+    // Samples `shift..inner` of `x` have both neighbours inside `y`.
+    let inner = if ny == 0 { 0 } else { (ny - 1 + shift).min(nx) };
+    let span = inner.saturating_sub(shift);
+    let (pairs, _) = out.as_chunks_mut::<2>();
+    let body = pairs[shift..shift + span]
+        .iter_mut()
+        .zip(x[shift..shift + span].iter().zip(&y[shift..shift + span]))
+        .zip(y[..span].iter().zip(&y[1..span + 1]));
+    // A loop for each fixed layout, so that each vectorises.
+    match (x_even, scale) {
+        (true, true) => body.for_each(|((pair, (&v, &own)), (&p, &q))| *pair = [(v - c * (p + q)) * g, own * g]),
+        (true, false) => body.for_each(|((pair, (&v, &own)), (&p, &q))| *pair = [v - c * (p + q), own]),
+        (false, true) => body.for_each(|((pair, (&v, &own)), (&p, &q))| *pair = [own * g, (v - c * (p + q)) * g]),
+        (false, false) => body.for_each(|((pair, (&v, &own)), (&p, &q))| *pair = [own, v - c * (p + q)]),
+    }
+    let lifted = |i: usize| {
+        if ny == 0 {
+            x[i]
+        } else if back && i == 0 {
+            x[0] - c * (y[0] + y[0])
+        } else {
+            let j = (i - shift).min(ny - 1);
+            let k = (i - shift + 1).min(ny - 1);
+            x[i] - c * (y[j] + y[k])
+        }
+    };
+    for i in (0..shift.min(nx.max(ny))).chain(shift + span..nx.max(ny)) {
+        if i < nx {
+            out[2 * i + xo] = sc(lifted(i));
+        }
+        if i < ny {
+            out[2 * i + yo] = sc(y[i]);
+        }
+    }
+}
+
 /// `x[i] -= c * (y[j] + y[j + 1])` for every `i`, with `j = i - 1` when `back`
 /// and `j = i` otherwise, and an index past either end of `y` taken as the
 /// end sample.
@@ -1834,6 +1925,41 @@ mod tests {
                         let mut got = vec![0x5A5A_5A5Ai32; n];
                         super::lift_row_32(&lo, &hi, cas, &mut got, &mut Vec::new());
                         assert_eq!(got, want, "32-bit n {n} cas {cas}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A 9-7 row lifted with its gains taken on the way in and its last step
+    /// writing the interleaved row is the row [`super::row_97`] makes, bit for
+    /// bit, for every length up to past four vectors, both origin parities and
+    /// each vertical gain.
+    #[test]
+    fn a_97_row_with_its_gains_folded_in_is_the_row_of_passes() {
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for n in 2..=70 {
+            for cas in 0..2 {
+                for gain in [None, Some(super::K_GAIN), Some(super::TWO_INV_K)] {
+                    for _ in 0..4 {
+                        let nl = super::low_count(n, cas);
+                        let mut sample = || (next() % 200_001) as f32 / 37.0 - 2_702.0;
+                        let lo: Vec<f32> = (0..nl).map(|_| sample()).collect();
+                        let hi: Vec<f32> = (0..n - nl).map(|_| sample()).collect();
+                        let mut want = vec![0.0f32; n];
+                        let (mut l, mut h) = (lo.clone(), hi.clone());
+                        super::row_97(&mut l, &mut h, cas, &mut want, gain);
+                        let mut got = vec![f32::NAN; n];
+                        let (mut l, mut h) = (lo.clone(), hi.iter().map(|&v| v * super::TWO_INV_K).collect::<Vec<_>>());
+                        super::lift_row_97(&mut l, &mut h, cas, &mut got, gain);
+                        let bits = |r: &[f32]| r.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                        assert_eq!(bits(&got), bits(&want), "n {n} cas {cas} gain {gain:?}");
                     }
                 }
             }

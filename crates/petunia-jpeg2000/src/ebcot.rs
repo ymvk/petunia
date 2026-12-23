@@ -493,7 +493,7 @@ impl Default for TileScratch {
 ///   the stripe, 1 to 4 the stripe's rows, 5 below) and column `c` (0 west, 1
 ///   this column, 2 east) is bit `3k + c`.
 /// - Bits 32..50 hold the signs of the same window (1 is negative), each
-///   [`SIGN`] bits above its significance.
+///   [`SIGN`](col::SIGN) bits above its significance.
 /// - Each row `r` of the stripe has three flags three bits apart, so that they
 ///   line up under the same shift as the window. Bit `20 + 3r` is set when
 ///   this bit-plane's significance propagation pass coded the sample,
@@ -775,7 +775,7 @@ impl<'a> StripeDecoder<'a> {
                         crate::mq::raw_read_bit_local(bytes, &mut bp, &mut c, &mut ct)
                     } else {
                         let cx = CX_ZC_BASE + zc[(v & col::NEIGHBOURHOOD) as usize] as usize;
-                        crate::mq::decode_local(bytes, &mut bp, &mut a, &mut c, &mut ct, contexts, cx)
+                        crate::mq::decode_flat_local(bytes, &mut bp, &mut a, &mut c, &mut ct, contexts, cx)
                     };
                     word |= col::CODED << at;
                     if bit != 0 {
@@ -784,7 +784,7 @@ impl<'a> StripeDecoder<'a> {
                         } else {
                             let sc = SC_WINDOW[col::sign_index(v)];
                             let cx = CX_SC_BASE + (sc >> 1) as usize;
-                            crate::mq::decode_local(bytes, &mut bp, &mut a, &mut c, &mut ct, contexts, cx)
+                            crate::mq::decode_flat_local(bytes, &mut bp, &mut a, &mut c, &mut ct, contexts, cx)
                                 ^ (sc & 1)
                                 != 0
                         };
@@ -835,10 +835,10 @@ impl<'a> StripeDecoder<'a> {
                     let bit = if RAW {
                         crate::mq::raw_read_bit_local(bytes, &mut bp, &mut c, &mut ct)
                     } else if v & col::REFINED != 0 {
-                        crate::mq::decode_in(bytes, &mut bp, &mut a, &mut c, &mut ct, &mut again)
+                        crate::mq::decode_flat(bytes, &mut bp, &mut a, &mut c, &mut ct, &mut again)
                     } else {
                         let cx = CX_MR_BASE + (v & col::NEIGHBOURS != 0) as usize;
-                        crate::mq::decode_local(bytes, &mut bp, &mut a, &mut c, &mut ct, contexts, cx)
+                        crate::mq::decode_flat_local(bytes, &mut bp, &mut a, &mut c, &mut ct, contexts, cx)
                     };
                     word |= col::REFINED << at;
                     // A refinement bit is close to a coin toss, so no branch.
@@ -879,6 +879,8 @@ impl<'a> StripeDecoder<'a> {
                 let mut word = unsafe { *cols.get_unchecked(i) };
                 let mut todo = col::uncoded(word);
                 if todo == col::ROWS && word & col::WINDOW == 0 {
+                    // A run is all but always empty: this one decode keeps its
+                    // branch, which the processor then predicts.
                     let run = crate::mq::decode_local(
                         bytes, &mut bp, &mut a, &mut c, &mut ct, contexts, CX_RL,
                     );
@@ -886,15 +888,15 @@ impl<'a> StripeDecoder<'a> {
                         continue;
                     }
                     // The first significant row, two bits MSB first.
-                    let hi = crate::mq::decode_local(
+                    let hi = crate::mq::decode_flat_local(
                         bytes, &mut bp, &mut a, &mut c, &mut ct, contexts, CX_UNI,
                     );
-                    let lo = crate::mq::decode_local(
+                    let lo = crate::mq::decode_flat_local(
                         bytes, &mut bp, &mut a, &mut c, &mut ct, contexts, CX_UNI,
                     );
                     let r = ((hi as usize) << 1) | lo as usize;
                     let sc = SC_WINDOW[col::sign_index(word >> (col::ROW * r))];
-                    let negative = crate::mq::decode_local(
+                    let negative = crate::mq::decode_flat_local(
                         bytes, &mut bp, &mut a, &mut c, &mut ct, contexts,
                         CX_SC_BASE + (sc >> 1) as usize,
                     ) ^ (sc & 1)
@@ -911,12 +913,12 @@ impl<'a> StripeDecoder<'a> {
                     todo &= todo - 1;
                     let v = word >> at;
                     let cx = CX_ZC_BASE + zc[(v & col::NEIGHBOURHOOD) as usize] as usize;
-                    let bit = crate::mq::decode_local(
+                    let bit = crate::mq::decode_flat_local(
                         bytes, &mut bp, &mut a, &mut c, &mut ct, contexts, cx,
                     );
                     if bit != 0 {
                         let sc = SC_WINDOW[col::sign_index(v)];
-                        let negative = crate::mq::decode_local(
+                        let negative = crate::mq::decode_flat_local(
                             bytes, &mut bp, &mut a, &mut c, &mut ct, contexts,
                             CX_SC_BASE + (sc >> 1) as usize,
                         ) ^ (sc & 1)
@@ -935,7 +937,7 @@ impl<'a> StripeDecoder<'a> {
         // stream. A mismatch is not treated as an error.
         if self.cblksty & CBLKSTY_SEGSYM != 0 {
             for _ in 0..4 {
-                crate::mq::decode_local(bytes, &mut bp, &mut a, &mut c, &mut ct, contexts, CX_UNI);
+                crate::mq::decode_flat_local(bytes, &mut bp, &mut a, &mut c, &mut ct, contexts, CX_UNI);
             }
         }
         self.mq.a = a;

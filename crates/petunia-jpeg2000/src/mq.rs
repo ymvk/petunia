@@ -448,6 +448,59 @@ pub fn decode_in(
     }
 }
 
+/// [`decode_local`] without a branch on the symbol, as [`decode_flat`].
+#[inline(always)]
+pub fn decode_flat_local(
+    bytes: &[u8],
+    bp: &mut isize,
+    a: &mut u32,
+    c: &mut u32,
+    ct: &mut u32,
+    contexts: &mut [ContextState; CONTEXT_SLOTS],
+    cx: usize,
+) -> u8 {
+    decode_flat(bytes, bp, a, c, ct, &mut contexts[cx & (CONTEXT_SLOTS - 1)])
+}
+
+/// [`decode_in`] without a branch on the symbol: the sub-interval, the
+/// exchange and the state move are selected rather than branched to. Most of
+/// the coding passes' contexts take their less probable symbol a third of the
+/// time or more, where a branch on it mispredicts that often; a context that
+/// almost always takes the more probable one keeps [`decode_in`].
+#[inline(always)]
+pub fn decode_flat(
+    bytes: &[u8],
+    bp: &mut isize,
+    a: &mut u32,
+    c: &mut u32,
+    ct: &mut u32,
+    cx: &mut ContextState,
+) -> u8 {
+    let packed = cx.packed;
+    let qe = packed >> 16;
+    let qe_hi = packed & 0xFFFF_0000;
+    let a1 = a.wrapping_sub(qe);
+    let lower = *c < qe_hi;
+    let a2 = if lower { qe } else { a1 };
+    let c2 = if lower { *c } else { c.wrapping_sub(qe_hi) };
+    let renorm = a2 < 0x8000;
+    let swap = lower ^ (a1 < qe);
+    // An index, not a select: a compiler may turn a select of the moved state
+    // back into a branch (it did on x86-64), and an index it cannot.
+    cx.packed = MOVES[(((packed & 0xFF) << 2) | (renorm as u32) << 1 | swap as u32) as usize & 1023];
+    let need = a2.leading_zeros() - 16;
+    *a = a2;
+    *c = c2;
+    if *ct >= need {
+        *a <<= need;
+        *c <<= need;
+        *ct -= need;
+    } else {
+        renormalize_local(bytes, bp, a, c, ct);
+    }
+    (((packed >> 8) & 1) ^ swap as u32) as u8
+}
+
 #[inline(always)]
 fn lps_exchange_local(cx: &mut ContextState, qeval: u32, a: &mut u32, mps: u8) -> u8 {
     let s = *cx;
@@ -653,6 +706,24 @@ const NEXT_LPS: [u32; 256] = {
     t
 };
 
+/// A state's moves after a decode, four entries a state: entries `4 * state`
+/// and `4 * state + 1` are the state itself (no renormalisation), `+ 2` the
+/// move after an MPS renormalisation and `+ 3` after an LPS one. Like
+/// [`NEXT_MPS`], padded so that a context's low byte indexes it.
+const MOVES: [u32; 1024] = {
+    let mut t = [0u32; 1024];
+    let mut i = 0;
+    while i < 256 {
+        let own = if i < 94 { PACKED[i] } else { 0 };
+        t[4 * i] = own;
+        t[4 * i + 1] = own;
+        t[4 * i + 2] = NEXT_MPS[i];
+        t[4 * i + 3] = NEXT_LPS[i];
+        i += 1;
+    }
+    t
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -675,6 +746,51 @@ mod tests {
         let mut d2 = MqDecoder::new(&bytes);
         for _ in 0..40 {
             assert_eq!(d1.decode(3), d2.decode(3));
+        }
+    }
+
+    /// The branch-free decode makes every symbol, interval, register and
+    /// context state the decode of Figure C.6 makes, symbol by symbol, over
+    /// streams thick with 0xFF bytes, bytes 0x80 to 0x8F after them (the byte
+    /// that carries) and reads past the end.
+    #[test]
+    fn a_flat_decode_is_the_annex_decode() {
+        let mut seed = 0x1234_5678_9ABC_DEF1u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for case in 0..20_000 {
+            let n = (next() % 48) as usize;
+            let ff = 1 + next() % 6;
+            let bytes: Vec<u8> = (0..n)
+                .map(|_| match next() % ff {
+                    0 => 0xFF,
+                    1 => 0x80 + (next() % 16) as u8,
+                    _ => next() as u8,
+                })
+                .collect();
+            let mut annex = MqDecoder::new(&bytes);
+            let mut flat = MqDecoder::new(&bytes);
+            for k in 0..300 {
+                let cx = (next() % NUM_CONTEXTS as u64) as usize;
+                let want = annex.decode(cx);
+                let MqDecoder { bp, a, c, ct, contexts, .. } = &mut flat;
+                let got = decode_flat(&bytes, bp, a, c, ct, &mut contexts[cx]);
+                assert_eq!(got, want, "case {case} symbol {k}");
+                assert_eq!((flat.a, flat.c, flat.ct, flat.bp), (annex.a, annex.c, annex.ct, annex.bp), "case {case} symbol {k}");
+                assert_eq!(flat.contexts, annex.contexts, "case {case} symbol {k}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_move_table_follows_the_state_table() {
+        for (i, e) in MQ_STATES.iter().enumerate() {
+            let own = ContextState::from_state(i as u16).packed;
+            assert_eq!(&MOVES[4 * i..4 * i + 4], &[own, own, PACKED[e.nmps as usize], PACKED[e.nlps as usize]]);
         }
     }
 

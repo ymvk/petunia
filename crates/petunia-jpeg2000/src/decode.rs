@@ -65,7 +65,7 @@ pub const MAX_IMAGE_SAMPLES: u64 = 1 << 28;
 
 /// Decode a full codestream byte slice (starts with `SOC`).
 pub fn decode(codestream_bytes: &[u8]) -> Result<Image> {
-    Ok(decode_with(codestream_bytes, false, false, None)?.0)
+    Ok(decode_with(codestream_bytes, false, false, false, None)?.0)
 }
 
 /// What [`decode_with`] left for the caller to do to the samples, in this
@@ -78,6 +78,10 @@ struct Deferred<'b> {
     rct: bool,
     level: bool,
     last: Vec<dwt::LevelRows53<'b>>,
+    /// Each component's samples before rounding, when [`decode_with`] left
+    /// the rounding too: a single tile of irreversible components, each the
+    /// whole of its component (then no component has samples yet).
+    planes: Vec<Vec<f32>>,
     /// A sink was given and the decode stopped without handing it every
     /// tile: the codestream is not one it takes, or a tile could not leave
     /// its last levels.
@@ -104,7 +108,8 @@ type Sink<'s, 'b> = &'s mut dyn FnMut(&[ImageComponent], Placed<'b>) -> Result<b
 
 /// [`decode`], which with `defer` leaves the inverse RCT and the DC level shift
 /// and clamp of a single-tile codestream to the caller, who can fold them into
-/// its own pass over the samples. Returns what it left.
+/// its own pass over the samples, and with `planes` too the rounding of a single
+/// tile of irreversible components ([`Deferred::planes`]). Returns what it left.
 ///
 /// With a `sink`, a codestream of several tiles, of one or three components
 /// on the image grid, hands the sink each tile's last levels as the tile is
@@ -115,6 +120,7 @@ fn decode_with<'b>(
     codestream_bytes: &'b [u8],
     defer: bool,
     lazy: bool,
+    planes: bool,
     mut sink: Option<Sink<'_, 'b>>,
 ) -> Result<(Image, Deferred<'b>)> {
     let header = codestream::parse_main_header(codestream_bytes)?;
@@ -231,7 +237,7 @@ fn decode_with<'b>(
     let tiles = num_tiles_x(siz) as u64 * siz_tiles_y(siz) as u64;
     let depths = comps.iter().all(|c| (1..=31).contains(&c.bit_depth));
     let defer = defer && tiles == 1 && depths;
-    let mut deferred = Deferred { rct: false, level: defer, last: Vec::new(), refused: false };
+    let mut deferred = Deferred { rct: false, level: defer, last: Vec::new(), planes: Vec::new(), refused: false };
     // Report image dims as the first component's dims, regardless of
     // subsampling: callers expect the reference grid of component 0.
     let image = |components: Vec<ImageComponent>| Image {
@@ -266,7 +272,7 @@ fn decode_with<'b>(
             std::borrow::Cow::Borrowed(b) if lazy => Some(*b),
             _ => None,
         };
-        let (rct, last) = decode_tile(
+        let (rct, last, planes) = decode_tile(
             &body,
             &header,
             eff_cod,
@@ -278,6 +284,7 @@ fn decode_with<'b>(
             ppm_hdr,
             &mut walker_scratch,
             defer || sink.is_some(),
+            defer && planes,
             lazy_body,
             sink.is_some(),
         )?;
@@ -289,7 +296,7 @@ fn decode_with<'b>(
                     return Ok((image(comps), deferred));
                 }
             }
-            None => (deferred.rct, deferred.last) = (rct, last),
+            None => (deferred.rct, deferred.last, deferred.planes) = (rct, last, planes),
         }
     }
 
@@ -313,7 +320,7 @@ fn decode_with<'b>(
 
     // A component no tile wrote to stays zero; one whose last level is
     // deferred has its samples made from it.
-    for c in comps.iter_mut().filter(|_| deferred.last.is_empty()) {
+    for c in comps.iter_mut().filter(|_| deferred.last.is_empty() && deferred.planes.is_empty()) {
         if c.samples.is_empty() {
             c.samples = vec![0i32; c.width as usize * c.height as usize];
         }
@@ -389,6 +396,12 @@ fn finish(img: &mut Image, deferred: Deferred) -> Result<()> {
     for (c, level) in img.components.iter_mut().zip(deferred.last) {
         c.samples = level.into_level()?;
     }
+    for (c, plane) in img.components.iter_mut().zip(deferred.planes) {
+        let mut out = crate::recycle::overwritten(plane.len());
+        round_all(&plane, &mut out);
+        c.samples = out;
+        crate::recycle::give(plane);
+    }
     if deferred.rct {
         let (a, rest) = img.components.split_first_mut().unwrap();
         let (b, rest) = rest.split_first_mut().unwrap();
@@ -442,9 +455,14 @@ impl Level {
 /// The codestream inside `bytes`, raw or JP2, decoded with what can be left
 /// to the caller left: only a codestream whose container does nothing after
 /// the decode defers, `plain` being what [`plain_codestream`] found.
-fn decode_any_deferring<'b>(bytes: &'b [u8], plain: Option<&'b [u8]>, lazy: bool) -> Result<(Image, Deferred<'b>)> {
+fn decode_any_deferring<'b>(
+    bytes: &'b [u8],
+    plain: Option<&'b [u8]>,
+    lazy: bool,
+    planes: bool,
+) -> Result<(Image, Deferred<'b>)> {
     match plain {
-        Some(cs) => decode_with(cs, true, lazy, None),
+        Some(cs) => decode_with(cs, true, lazy, planes, None),
         None => Ok((decode_any(bytes)?, Deferred::default())),
     }
 }
@@ -519,9 +537,9 @@ fn tile_u8_deferring(bytes: &[u8], lazy: bool) -> std::result::Result<TileU8, (D
     {
         return tile.map_err(|e| (e, true));
     }
-    let (mut img, mut deferred) = decode_any_deferring(bytes, plain, lazy).map_err(|e| (e, false))?;
+    let (mut img, mut deferred) = decode_any_deferring(bytes, plain, lazy, true).map_err(|e| (e, false))?;
     let lazy = deferred.last.iter().any(|l| l.is_lazy());
-    let tile = match fused_u8(&img, &mut deferred) {
+    let tile = match planes_u8(&img, &mut deferred).or_else(|| fused_u8(&img, &mut deferred)) {
         Some(tile) => tile,
         None => finish(&mut img, deferred).and_then(|()| tile_u8(&img)),
     };
@@ -715,6 +733,92 @@ fn fused_u8(img: &Image, deferred: &mut Deferred) -> Option<Result<TileU8>> {
     Some(made.map(|()| tile))
 }
 
+/// [`tile_u8`] from the unrounded samples [`decode_with`] left, rounding,
+/// level shifting, clamping, upsampling and interleaving a row at a time, for
+/// one or three components; `None` otherwise.
+fn planes_u8(img: &Image, deferred: &mut Deferred) -> Option<Result<TileU8>> {
+    let w = img.width as usize;
+    let h = img.height as usize;
+    let ncomp = img.components.len();
+    let fits = deferred.planes.len() == ncomp
+        && img.components.iter().zip(&deferred.planes).all(|(c, p)| {
+            c.width != 0 && c.height != 0 && p.len() == c.width as usize * c.height as usize
+        });
+    if w == 0 || h == 0 || !(ncomp == 1 || ncomp == 3) || !deferred.level || deferred.rct || !fits {
+        return None;
+    }
+    let maps: Vec<Nearest> = img.components.iter().map(|c| Nearest::new(c.width, c.height, w, h)).collect();
+    let level: Vec<Level> = img.components.iter().map(|c| Level::of(c).to_byte()).collect();
+    let planes = std::mem::take(&mut deferred.planes);
+    let mut data = vec![0u8; w * h * ncomp];
+    let made = by_strips(&mut data, w * ncomp, h, |from, out| {
+        plane_rows_u8(&planes, &maps, &level, w, from, out.chunks_exact_mut(w * ncomp));
+        Ok(())
+    });
+    for p in planes {
+        crate::recycle::give(p);
+    }
+    let (width, height, components, mct_applied) = (img.width, img.height, ncomp as u8, img.mct_applied);
+    Some(made.map(|()| TileU8 { width, height, components, data, mct_applied }))
+}
+
+/// [`planes_u8`]'s rows from `from` on: each component's source row rounded
+/// into 32 bits, level shifted and clamped into bytes, those widened to `w`
+/// through its map, a half-width row by doubling each byte, and the three
+/// interleaved.
+fn plane_rows_u8<'o>(
+    planes: &[Vec<f32>],
+    maps: &[Nearest],
+    level: &[Level],
+    w: usize,
+    from: usize,
+    rows: impl Iterator<Item = &'o mut [u8]>,
+) {
+    let widest = maps.iter().map(|m| m.cw).max().unwrap_or(0);
+    let mut whole = vec![0i32; widest];
+    let mut narrow = vec![0u8; widest];
+    let mut wide = vec![0u8; 3 * w];
+    let halves: Vec<bool> = maps.iter().map(|m| m.cols.iter().enumerate().all(|(x, &s)| s == x / 2)).collect();
+    for (y, out) in (from..).zip(rows) {
+        for (c, (map, plane)) in maps.iter().zip(planes).enumerate() {
+            let Some(&sy) = map.rows.get(y) else { continue };
+            let src = &plane[sy * map.cw..(sy + 1) * map.cw];
+            let row = &mut whole[..map.cw];
+            round_all(src, row);
+            let k = level[c];
+            let dst = if planes.len() == 1 { &mut *out } else { &mut wide[c * w..(c + 1) * w] };
+            if map.cw == w {
+                for (d, &s) in dst.iter_mut().zip(row.iter()) {
+                    *d = k.apply(s) as u8;
+                }
+            } else {
+                let bytes = &mut narrow[..map.cw];
+                for (d, &s) in bytes.iter_mut().zip(row.iter()) {
+                    *d = k.apply(s) as u8;
+                }
+                if halves[c] {
+                    let (pairs, odd) = dst.as_chunks_mut::<2>();
+                    for (d, &b) in pairs.iter_mut().zip(bytes.iter()) {
+                        *d = [b, b];
+                    }
+                    if let [last] = odd {
+                        *last = bytes[w / 2];
+                    }
+                } else {
+                    for (d, &x) in dst.iter_mut().zip(&map.cols) {
+                        *d = bytes[x];
+                    }
+                }
+            }
+        }
+        if planes.len() == 3 {
+            let (p0, rest) = wide.split_at(w);
+            let (p1, p2) = rest.split_at(w);
+            petunia_kernels::planar::interleave_u8_3(p0, p1, p2, out);
+        }
+    }
+}
+
 /// [`fused_u8`]'s rows from `from` on in 32 bits: `sources`' rows into
 /// `rows`, of `w` pixels each, through the inverse RCT, level shift and clamp.
 fn wide_rows_u8<'o>(
@@ -830,7 +934,7 @@ fn tiles_u8(cs: &[u8]) -> Option<Result<TileU8>> {
         }
         Ok(true)
     };
-    let (img, deferred) = match decode_with(cs, true, true, Some(&mut sink)) {
+    let (img, deferred) = match decode_with(cs, true, true, false, Some(&mut sink)) {
         Ok(d) => d,
         Err(e) => return Some(Err(e)),
     };
@@ -940,7 +1044,7 @@ fn tile_u16_deferring(bytes: &[u8], lazy: bool) -> std::result::Result<TileU16, 
     {
         return tile.map_err(|e| (e, true));
     }
-    let (mut img, mut deferred) = decode_any_deferring(bytes, plain, lazy).map_err(|e| (e, false))?;
+    let (mut img, mut deferred) = decode_any_deferring(bytes, plain, lazy, false).map_err(|e| (e, false))?;
     let lazy = deferred.last.iter().any(|l| l.is_lazy());
     let tile = match fused_u16(&img, &mut deferred) {
         Some(tile) => tile,
@@ -1058,7 +1162,7 @@ fn tiles_u16(cs: &[u8]) -> Option<Result<TileU16>> {
         }
         Ok(true)
     };
-    let (img, deferred) = match decode_with(cs, true, true, Some(&mut sink)) {
+    let (img, deferred) = match decode_with(cs, true, true, false, Some(&mut sink)) {
         Ok(d) => d,
         Err(e) => return Some(Err(e)),
     };
@@ -1543,7 +1647,8 @@ fn check_supported(header: &CodestreamHeader) -> Result<()> {
 ///
 /// With `defer_rct`, a tile that is the whole of its components returns
 /// their last levels instead of writing them; with `part` too, a tile that
-/// is a part of them does.
+/// is a part of them does. With `planes`, a tile of irreversible components,
+/// each the whole of its component, returns their samples unrounded.
 #[allow(clippy::too_many_arguments)]
 fn decode_tile<'b>(
     body: &[u8],
@@ -1557,9 +1662,10 @@ fn decode_tile<'b>(
     ppm_hdr: Option<&[u8]>,
     walker_scratch: &mut Vec<PackProgEntry>,
     defer_rct: bool,
+    planes: bool,
     lazy_body: Option<&'b [u8]>,
     part: bool,
-) -> Result<(bool, Vec<dwt::LevelRows53<'b>>)> {
+) -> Result<(bool, Vec<dwt::LevelRows53<'b>>, Vec<Vec<f32>>)> {
     let nl = cod.num_decomposition_levels as u32;
     let num_res = nl + 1;
 
@@ -1829,7 +1935,7 @@ fn decode_tile<'b>(
     // other way, from the start.
     if part && !to_last {
         tile_scratch.return_pooled();
-        return Ok((false, Vec::new()));
+        return Ok((false, Vec::new(), Vec::new()));
     }
     // With one thread, and the tile's body borrowed for as long as the levels
     // live, every band is decoded a row of code-blocks at a time as the
@@ -1853,7 +1959,7 @@ fn decode_tile<'b>(
                 #[cfg(test)]
                 crate::recycle::LAZY_BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 // The RCT, as the transform below would choose it.
-                return Ok((mct && cod.reversible(), levels));
+                return Ok((mct && cod.reversible(), levels, Vec::new()));
             }
         }
         return Err(DecodeError::Unsupported(
@@ -1964,7 +2070,7 @@ fn decode_tile<'b>(
                 }
             }
             // The RCT, as the transform below would choose it.
-            return Ok((mct && cod.reversible(), comp_last.into_iter().flatten().collect()));
+            return Ok((mct && cod.reversible(), comp_last.into_iter().flatten().collect(), Vec::new()));
         }
         // A component left whole after all: every one is finished here.
         for (last, out) in comp_last.iter_mut().zip(comp_i32.iter_mut()) {
@@ -2011,6 +2117,38 @@ fn decode_tile<'b>(
         }
     }
 
+    // With the level shift deferred, a single tile of irreversible components,
+    // each the whole of its component, leaves its samples unrounded for the
+    // caller to round in its own pass.
+    let keep_planes = planes
+        && !part
+        && (ncomp == 1 || ncomp == 3)
+        && comps.iter().enumerate().all(|(c_idx, comp)| {
+            let xorig = header.siz.xosiz.div_ceil(header.siz.components[c_idx].xrsiz as u32);
+            let yorig = header.siz.yosiz.div_ceil(header.siz.components[c_idx].yrsiz as u32);
+            let ctb = per_component[c_idx].ctb;
+            !per_component[c_idx].reversible
+                && tile_is_component(
+                    comp,
+                    ctb.tcx0.saturating_sub(xorig) as usize,
+                    ctb.tcy0.saturating_sub(yorig) as usize,
+                    ctb.width() as usize,
+                    ctb.height() as usize,
+                    comp_f32[c_idx].len(),
+                )
+        });
+    if keep_planes {
+        let planes = comp_f32.iter_mut().map(std::mem::take).collect();
+        for comp in per_component {
+            for res in comp.resolutions {
+                for band in res.bands {
+                    crate::recycle::give(band.coeffs);
+                }
+            }
+        }
+        return Ok((false, Vec::new(), planes));
+    }
+
     // Each component rounds and writes its own samples.
     let written: Vec<_> = comps
         .iter_mut()
@@ -2047,7 +2185,7 @@ fn decode_tile<'b>(
         }
     }
 
-    Ok((defer_rct && mct_applied && tile_reversible, Vec::new()))
+    Ok((defer_rct && mct_applied && tile_reversible, Vec::new(), Vec::new()))
 }
 
 // -------- Per-tile state -------------------------------------------
@@ -4485,6 +4623,68 @@ mod tests {
             }
         }
         assert_eq!(got, want);
+    }
+
+    /// A tile made in one pass from the unrounded planes is the tile of the
+    /// planes rounded first, level shifted and upsampled: one and three
+    /// components, full size, half width at even and odd widths, half both
+    /// ways and a third of the width, unsigned 8 and 12 bits and signed 8, ties,
+    /// samples too large for the quick rounding and NaN, on one thread and three.
+    #[test]
+    fn a_tile_from_unrounded_planes_is_the_tile_of_rounded_samples() {
+        let mut seed = 0x6A09_E667_F3BC_C908u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        // Forty rows split into three strips on three threads.
+        for (w, h) in [(16u32, 9u32), (17, 8), (5, 3), (1, 4), (13, 40)] {
+            let (half, third, half_h) = (w.div_ceil(2), w.div_ceil(3), h.div_ceil(2));
+            let layouts: [&[(u32, u32)]; 6] = [
+                &[(w, h)],
+                &[(w, h), (w, h), (w, h)],
+                &[(w, h), (half, h), (half, h)],
+                &[(w, h), (half, half_h), (half, half_h)],
+                &[(w, h), (third, h), (third, h)],
+                &[(half, h)],
+            ];
+            for dims in layouts {
+                for (bit_depth, is_signed) in [(8u8, false), (12, false), (8, true)] {
+                    for threads in [1, 3] {
+                        let comps: Vec<ImageComponent> = dims
+                            .iter()
+                            .map(|&(width, height)| ImageComponent {
+                                bit_depth,
+                                is_signed,
+                                samples: Vec::new(),
+                                width,
+                                height,
+                            })
+                            .collect();
+                        let mut sample = || match next() % 40 {
+                            0 => f32::NAN,
+                            1 => 9.0e6,
+                            2 => -3.0e7,
+                            3 => (next() % 600) as f32 - 300.5,
+                            _ => (next() % 9_000) as f32 / 7.0 - 650.0,
+                        };
+                        let planes: Vec<Vec<f32>> =
+                            dims.iter().map(|&(cw, ch)| (0..cw * ch).map(|_| sample()).collect()).collect();
+                        let image = || Image { width: dims[0].0, height: dims[0].1, components: comps.clone(), mct_applied: false };
+                        let deferred = |planes: Vec<Vec<f32>>| Deferred { level: true, planes, ..Deferred::default() };
+                        let img = image();
+                        let mut fused = deferred(planes.clone());
+                        let got = crate::with_threads(threads, || planes_u8(&img, &mut fused)).unwrap().unwrap();
+                        let mut img = image();
+                        finish(&mut img, deferred(planes)).unwrap();
+                        let want = tile_u8(&img).unwrap();
+                        assert_eq!(got.data, want.data, "{w} x {h}, {dims:?}, {bit_depth} bits, signed {is_signed}");
+                    }
+                }
+            }
+        }
     }
     use crate::codestream::{SizComponent, SizSegment};
 
