@@ -13,10 +13,13 @@
 //! weighted by distance from the block's end. The vector kernels form both for
 //! 32 bytes at a time, with widening multiplies by the weights 32 down to 1 on
 //! aarch64, and with `vpmaddubsw` and a byte-sum instruction on x86_64 with
-//! AVX2, checked at run time. A block stays short enough that no lane overflows
-//! before the sums are reduced modulo 65521. Elsewhere, and for the bytes
-//! after the last whole 32-byte run, the same two sums come from plain loops
-//! the compiler vectorises.
+//! AVX2. Where the CPU has the dot products, UDOT on aarch64 takes 64 bytes at
+//! a time, four 16-byte dots a run, and `vpdpbusd` (AVX-512 VNNI on 32-byte
+//! registers) on x86_64 takes 128, four 32-byte runs a step. All are checked at
+//! run time. A block stays short enough that no lane overflows before the sums
+//! are reduced modulo 65521.
+//! Elsewhere, and for the bytes after the last whole run, the same two sums
+//! come from plain loops the compiler vectorises.
 
 #![allow(unsafe_code)]
 
@@ -95,6 +98,99 @@ fn adler32_scalar(adler: u32, data: &[u8]) -> u32 {
 /// The column sums are weighted by 32 down to 1 once at the end of the block.
 #[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
 fn vector_all(data: &[u8], a: &mut u32, b: &mut u32) -> usize {
+    if data.len() >= 64 && std::arch::is_aarch64_feature_detected!("dotprod") {
+        // SAFETY: the dot-product instructions were checked at run time.
+        return unsafe { vector_dotprod(data, a, b) };
+    }
+    vector_neon(data, a, b)
+}
+
+/// The bytes a dot-product block takes before a reduction, a multiple of 64
+/// below the 5552 that keeps `b` inside 32 bits.
+#[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
+const DOT_BLOCK: usize = 5504;
+
+/// `acc` plus the dot products of the four-byte groups of `a` and `b`, lane
+/// by lane. This is the UDOT instruction, written out because its intrinsic
+/// is newer than the crate's minimum Rust.
+///
+/// # Safety
+///
+/// The CPU has the dot-product instructions, and the caller is compiled with
+/// them (`#[target_feature(enable = "dotprod")]`).
+#[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
+#[inline(always)]
+unsafe fn udot(
+    mut acc: std::arch::aarch64::uint32x4_t,
+    a: std::arch::aarch64::uint8x16_t,
+    b: std::arch::aarch64::uint8x16_t,
+) -> std::arch::aarch64::uint32x4_t {
+    // SAFETY: the caller's; UDOT reads and writes only these registers.
+    unsafe {
+        std::arch::asm!(
+            "udot {acc:v}.4s, {a:v}.16b, {b:v}.16b",
+            acc = inout(vreg) acc,
+            a = in(vreg) a,
+            b = in(vreg) b,
+            options(pure, nomem, nostack, preserves_flags)
+        );
+    }
+    acc
+}
+
+/// All whole 64-byte runs of `data` into `a` and `b` by dot products, four
+/// 16-byte loads a run, each dotted with the weights 64 down to 1 for `b`'s
+/// weighted sum and with ones for the byte sum, each in its own register so
+/// no dot product waits on another. Returns the bytes taken.
+///
+/// # Safety
+///
+/// The CPU has the dot-product instructions.
+#[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
+#[target_feature(enable = "dotprod")]
+unsafe fn vector_dotprod(data: &[u8], a: &mut u32, b: &mut u32) -> usize {
+    use std::arch::aarch64::*;
+    let whole = data.len() & !63;
+    const W: [u8; 64] = {
+        let mut w = [0u8; 64];
+        let mut i = 0;
+        while i < 64 {
+            w[i] = 64 - i as u8;
+            i += 1;
+        }
+        w
+    };
+    let w: [uint8x16_t; 4] = std::array::from_fn(|k| unsafe { vld1q_u8(W[16 * k..].as_ptr()) });
+    let ones = vdupq_n_u8(1);
+    let zero = vdupq_n_u32(0);
+    let (mut a32, mut b32) = (*a, *b);
+    for block in data[..whole].chunks(DOT_BLOCK) {
+        let (runs, _) = block.as_chunks::<64>();
+        let (mut s, mut wt) = ([zero; 4], [zero; 4]);
+        let mut before = zero;
+        for r in runs {
+            let d: [uint8x16_t; 4] = std::array::from_fn(|k| unsafe { vld1q_u8(r[16 * k..].as_ptr()) });
+            before = vaddq_u32(before, vaddq_u32(vaddq_u32(s[0], s[1]), vaddq_u32(s[2], s[3])));
+            for k in 0..4 {
+                // SAFETY: this function is compiled with the dot-product
+                // instructions, which the caller checked for.
+                (s[k], wt[k]) = unsafe { (udot(s[k], d[k], ones), udot(wt[k], d[k], w[k])) };
+            }
+        }
+        let sum = |v: [uint32x4_t; 4]| u64::from(vaddvq_u32(vaddq_u32(vaddq_u32(v[0], v[1]), vaddq_u32(v[2], v[3]))));
+        let n = runs.len() as u64;
+        let (sm, bf, wsum) = (sum(s), u64::from(vaddvq_u32(before)), sum(wt));
+        let b64 = u64::from(b32) + 64 * n * u64::from(a32) + 64 * bf + wsum;
+        a32 = ((u64::from(a32) + sm) % u64::from(MOD)) as u32;
+        b32 = (b64 % u64::from(MOD)) as u32;
+    }
+    (*a, *b) = (a32, b32);
+    whole
+}
+
+/// [`vector_all`] without the dot-product instructions.
+#[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
+fn vector_neon(data: &[u8], a: &mut u32, b: &mut u32) -> usize {
     use std::arch::aarch64::*;
     let whole = data.len() & !31;
     if whole == 0 {
@@ -158,6 +254,17 @@ fn vector_all(data: &[u8], a: &mut u32, b: &mut u32) -> usize {
     if data.len() < 32 {
         return 0;
     }
+    if data.len() >= 128
+        && std::is_x86_feature_detected!("avx2")
+        && std::is_x86_feature_detected!("avx512f")
+        && std::is_x86_feature_detected!("avx512vl")
+        && std::is_x86_feature_detected!("avx512vnni")
+    {
+        // SAFETY: AVX2, AVX-512F, AVX-512VL and AVX-512 VNNI are present,
+        // checked above.
+        let done = unsafe { vector_vnni(data, a, b) };
+        return done + unsafe { vector_avx2(&data[done..], a, b) };
+    }
     if std::is_x86_feature_detected!("avx2") {
         // SAFETY: AVX2 is present, checked above.
         return unsafe { vector_avx2(data, a, b) };
@@ -210,6 +317,76 @@ unsafe fn vector_avx2(data: &[u8], a: &mut u32, b: &mut u32) -> usize {
         let (s, bf, wt) = (lanes64(sums), lanes64(before), lanes32(weighted));
         let b64 = u64::from(b32) + 32 * n * u64::from(a32) + 32 * bf + wt;
         a32 = ((u64::from(a32) + s) % u64::from(MOD)) as u32;
+        b32 = (b64 % u64::from(MOD)) as u32;
+    }
+    (*a, *b) = (a32, b32);
+    whole
+}
+
+/// The bytes a VNNI block takes before a reduction, a whole number of
+/// 128-byte steps. Every lane stays far inside 32 bits.
+#[cfg(all(target_arch = "x86_64", not(petunia_force_scalar)))]
+const VNNI_BLOCK: usize = 5504;
+
+/// All whole 128-byte steps of `data` into `a` and `b`, four 32-byte runs a
+/// step. `vpdpbusd` multiplies each run by the weights 32 down to 1 and adds
+/// the products in four-byte groups into the run's own register, and `vpsadbw`
+/// sums each run's bytes into its own register. Over `g` steps of four runs
+/// whose byte sums are `s0..s3`, `b` gains `128 g a` for the bytes before,
+/// `128` times the sum before each step, `32 (3 s0 + 2 s1 + s2)` within the
+/// steps, and the weighted sums; returns the bytes taken.
+///
+/// The registers are 32 bytes wide and there is one multiply per 32 bytes.
+/// Wider registers, or a second multiply per run in place of `vpsadbw`, made
+/// this function faster alone and whole zlib decodes slower.
+///
+/// # Safety
+///
+/// The CPU must support AVX2, AVX-512VL and AVX-512 VNNI.
+#[cfg(all(target_arch = "x86_64", not(petunia_force_scalar)))]
+#[target_feature(enable = "avx2,avx512f,avx512vl,avx512vnni")]
+unsafe fn vector_vnni(data: &[u8], a: &mut u32, b: &mut u32) -> usize {
+    use std::arch::x86_64::*;
+    let whole = data.len() & !127;
+    let weights = _mm256_setr_epi8(
+        32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3,
+        2, 1,
+    );
+    let zero = _mm256_setzero_si256();
+    // The sums are folded by explicit 16-byte steps, so the compiler widens
+    // nothing here to 64-byte registers.
+    let lanes64 = |v: __m256i| -> u64 {
+        let x = _mm_add_epi64(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+        (_mm_cvtsi128_si64(x) as u64).wrapping_add(_mm_extract_epi64::<1>(x) as u64)
+    };
+    let lanes32 = |v: __m256i| -> u64 {
+        let x = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+        let x = _mm_add_epi32(x, _mm_unpackhi_epi64(x, x));
+        let x = _mm_add_epi32(x, _mm_shuffle_epi32::<1>(x));
+        u64::from(_mm_cvtsi128_si32(x) as u32)
+    };
+    let (mut a32, mut b32) = (*a, *b);
+    for block in data[..whole].chunks(VNNI_BLOCK) {
+        let (steps, _) = block.as_chunks::<128>();
+        let (mut sums, mut wt) = ([zero; 4], [zero; 4]);
+        let mut before = zero;
+        for step in steps {
+            before = _mm256_add_epi64(
+                before,
+                _mm256_add_epi64(_mm256_add_epi64(sums[0], sums[1]), _mm256_add_epi64(sums[2], sums[3])),
+            );
+            for (k, r) in step.as_chunks::<32>().0.iter().enumerate() {
+                // SAFETY: reads the 32 bytes of the run.
+                let d = unsafe { _mm256_loadu_si256(r.as_ptr().cast()) };
+                sums[k] = _mm256_add_epi64(sums[k], _mm256_sad_epu8(d, zero));
+                wt[k] = _mm256_dpbusd_epi32(wt[k], d, weights);
+            }
+        }
+        let (s0, s1, s2, s3) = (lanes64(sums[0]), lanes64(sums[1]), lanes64(sums[2]), lanes64(sums[3]));
+        let w = lanes32(_mm256_add_epi32(_mm256_add_epi32(wt[0], wt[1]), _mm256_add_epi32(wt[2], wt[3])));
+        let g = steps.len() as u64;
+        let b64 = u64::from(b32) + 128 * g * u64::from(a32) + 128 * lanes64(before) + 32 * (3 * s0 + 2 * s1 + s2) + w;
+        a32 = ((u64::from(a32) + s0 + s1 + s2 + s3) % u64::from(MOD)) as u32;
         b32 = (b64 % u64::from(MOD)) as u32;
     }
     (*a, *b) = (a32, b32);

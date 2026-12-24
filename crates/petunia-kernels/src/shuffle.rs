@@ -26,11 +26,16 @@
 //! and swap bits between registers in three masked steps, which is an 8 x 8
 //! bit transpose across eight registers at once. They run on NEON on aarch64
 //! and on SSE2 on x86_64, both part of those targets' baselines, for the byte
-//! shuffle of 2, 4 and 8-byte elements, the unshuffle of 8-byte ones, and the
-//! bit shuffles. The unshuffle of 2 and 4-byte elements is a plain loop the
-//! compiler vectorises as well as a kernel would. Other widths, and the
-//! elements after the last whole group of sixteen, go through plain Rust,
-//! which the tests check every kernel against.
+//! shuffles of 2, 4 and 8-byte elements and the bit shuffles; on aarch64 the
+//! unshuffle of 2 and 4-byte elements is a plain loop the compiler turns into
+//! NEON's interleaving stores. Where the CPU reports AVX2 (checked once a
+//! call), the byte shuffles of 2 and 4-byte elements move 32 elements a step,
+//! and the fused bit shuffles carry two byte planes a register, one in each
+//! sixteen-byte half, through the same lane moves. Where it reports AVX-512BW,
+//! the bit shuffle carries four 128-element blocks of one plane a register,
+//! so each bit row of a 512-element tile is one 64-byte store. Other widths,
+//! and the elements after the last whole group, go through plain Rust, which
+//! the tests check every kernel against.
 
 #![allow(unsafe_code)]
 
@@ -46,6 +51,18 @@ pub fn shuffle(typesize: usize, src: &[u8], dst: &mut [u8]) {
     if src.is_empty() {
         return;
     }
+    #[cfg(all(target_arch = "x86_64", not(petunia_force_scalar)))]
+    if (typesize == 2 || typesize == 4) && std::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support was checked at run time.
+        unsafe { avx2::shuffle(typesize, src, dst) };
+        return;
+    }
+    shuffle_inner(typesize, src, dst);
+}
+
+/// [`shuffle`] past its checks, for callers that have made them.
+#[inline(always)]
+fn shuffle_inner(typesize: usize, src: &[u8], dst: &mut [u8]) {
     if typesize == 1 {
         dst.copy_from_slice(src);
         return;
@@ -65,6 +82,18 @@ pub fn unshuffle(typesize: usize, src: &[u8], dst: &mut [u8]) {
     if src.is_empty() {
         return;
     }
+    #[cfg(all(target_arch = "x86_64", not(petunia_force_scalar)))]
+    if (typesize == 2 || typesize == 4) && std::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support was checked at run time.
+        unsafe { avx2::unshuffle(typesize, src, dst) };
+        return;
+    }
+    unshuffle_inner(typesize, src, dst);
+}
+
+/// [`unshuffle`] past its checks, for callers that have made them.
+#[inline(always)]
+fn unshuffle_inner(typesize: usize, src: &[u8], dst: &mut [u8]) {
     if typesize == 1 {
         dst.copy_from_slice(src);
         return;
@@ -135,7 +164,7 @@ pub fn bitshuffle(typesize: usize, src: &[u8], dst: &mut [u8], tmp: &mut [u8]) {
     if typesize == 1 {
         bits_of_planes(src, dst, 1);
     } else if typesize <= 16 {
-        bitshuffle_fused(typesize, src, dst);
+        bitshuffle_tiles(typesize, src, dst);
     } else {
         let planes = &mut tmp[..src.len()];
         shuffle(typesize, src, planes);
@@ -159,7 +188,7 @@ pub fn bitshuffle_direct(typesize: usize, src: &[u8], dst: &mut [u8]) {
     if typesize == 1 {
         bits_of_planes(src, dst, 1);
     } else if typesize <= 16 {
-        bitshuffle_fused(typesize, src, dst);
+        bitshuffle_tiles(typesize, src, dst);
     } else {
         let mut tmp = vec![0u8; src.len()];
         shuffle(typesize, src, &mut tmp);
@@ -184,7 +213,7 @@ pub fn bitunshuffle(typesize: usize, src: &[u8], dst: &mut [u8], tmp: &mut [u8])
     if typesize == 1 {
         planes_of_bits(src, dst, 1);
     } else if typesize <= 16 {
-        bitunshuffle_fused(typesize, src, dst);
+        bitunshuffle_tiles(typesize, src, dst);
     } else {
         let planes = &mut tmp[..src.len()];
         planes_of_bits(src, planes, typesize);
@@ -207,7 +236,7 @@ pub fn bitunshuffle_direct(typesize: usize, src: &[u8], dst: &mut [u8]) {
     if typesize == 1 {
         planes_of_bits(src, dst, 1);
     } else if typesize <= 16 {
-        bitunshuffle_fused(typesize, src, dst);
+        bitunshuffle_tiles(typesize, src, dst);
     } else {
         let mut tmp = vec![0u8; src.len()];
         planes_of_bits(src, &mut tmp, typesize);
@@ -215,18 +244,45 @@ pub fn bitunshuffle_direct(typesize: usize, src: &[u8], dst: &mut [u8]) {
     }
 }
 
-/// Fuse byte-shuffle and bit-transpose in 128-element L1-resident tiles for
-/// `2 <= t <= 16`.
-fn bitshuffle_fused(t: usize, src: &[u8], dst: &mut [u8]) {
-    let n = src.len() / t;
-    let row = n / 8;
-    let mut tile = [0u8; 128 * 16];
-    let tile_bytes = 128 * t;
-    let mut elem = 0;
-    while elem + 128 <= n {
-        let planes = &mut tile[..tile_bytes];
-        shuffle(t, &src[elem * t..][..tile_bytes], planes);
-        let m = elem / 8;
+/// [`bitshuffle_fused`] with the widest kernels the CPU has, chosen once a
+/// call.
+fn bitshuffle_tiles(t: usize, src: &[u8], dst: &mut [u8]) {
+    #[cfg(all(target_arch = "x86_64", not(petunia_force_scalar)))]
+    if avx512::present() {
+        // SAFETY: AVX2, AVX-512F and AVX-512BW support were checked at run
+        // time.
+        unsafe { avx512::bitshuffle_fused(t, src, dst) };
+        return;
+    }
+    #[cfg(all(target_arch = "x86_64", not(petunia_force_scalar)))]
+    if std::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support was checked at run time.
+        unsafe { avx2::bitshuffle_fused(t, src, dst) };
+        return;
+    }
+    bitshuffle_fused::<Narrow>(t, src, dst);
+}
+
+/// How a fused bit shuffle turns one 128-element tile's elements into its
+/// byte planes, and the planes into bit rows.
+trait EncodeTiles {
+    /// The elements of a tile, a multiple of 128.
+    const TILE: usize = 128;
+    /// The tile's `t` planes from its elements.
+    fn shuffle(t: usize, src: &[u8], planes: &mut [u8]);
+    /// The bit rows of the tile at bit-row byte `m` from its planes, plane
+    /// `j` in `planes[TILE j..][..TILE]`.
+    fn bits(t: usize, planes: &[u8], dst: &mut [u8], row: usize, m: usize);
+}
+
+impl EncodeTiles for Narrow {
+    #[inline(always)]
+    fn shuffle(t: usize, src: &[u8], planes: &mut [u8]) {
+        shuffle_inner(t, src, planes);
+    }
+
+    #[inline(always)]
+    fn bits(t: usize, planes: &[u8], dst: &mut [u8], row: usize, m: usize) {
         for j in 0..t {
             let plane = &planes[j * 128..][..128];
             let out = &mut dst[8 * j * row..][..8 * row];
@@ -239,13 +295,29 @@ fn bitshuffle_fused(t: usize, src: &[u8], dst: &mut [u8]) {
                 }
             }
         }
-        elem += 128;
+    }
+}
+
+/// Fuse byte-shuffle and bit-transpose in 128-element L1-resident tiles for
+/// `2 <= t <= 16`.
+#[inline(always)]
+fn bitshuffle_fused<K: EncodeTiles>(t: usize, src: &[u8], dst: &mut [u8]) {
+    let n = src.len() / t;
+    let row = n / 8;
+    let mut tile = [0u8; 512 * 16];
+    let tile_bytes = K::TILE * t;
+    let mut elem = 0;
+    while elem + K::TILE <= n {
+        let planes = &mut tile[..tile_bytes];
+        K::shuffle(t, &src[elem * t..][..tile_bytes], planes);
+        K::bits(t, planes, dst, row, elem / 8);
+        elem += K::TILE;
     }
     if elem < n {
         let rem = n - elem;
         let rem_bytes = rem * t;
         let planes = &mut tile[..rem_bytes];
-        shuffle(t, &src[elem * t..], planes);
+        K::shuffle(t, &src[elem * t..], planes);
         let m0 = elem / 8;
         let rem_rows = rem / 8;
         for j in 0..t {
@@ -261,17 +333,34 @@ fn bitshuffle_fused(t: usize, src: &[u8], dst: &mut [u8]) {
     }
 }
 
-/// Fuse bit-untranspose and byte-unshuffle in 128-element L1-resident tiles
-/// for `2 <= t <= 16`.
-fn bitunshuffle_fused(t: usize, src: &[u8], dst: &mut [u8]) {
-    let n = src.len() / t;
-    let row = n / 8;
-    let mut tile = [0u8; 128 * 16];
-    let tile_bytes = 128 * t;
-    let mut elem = 0;
-    while elem + 128 <= n {
-        let planes = &mut tile[..tile_bytes];
-        let m = elem / 8;
+/// [`bitunshuffle_fused`] with the widest kernels the CPU has, chosen once a
+/// call.
+fn bitunshuffle_tiles(t: usize, src: &[u8], dst: &mut [u8]) {
+    #[cfg(all(target_arch = "x86_64", not(petunia_force_scalar)))]
+    if std::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support was checked at run time.
+        unsafe { avx2::bitunshuffle_fused(t, src, dst) };
+        return;
+    }
+    bitunshuffle_fused::<Narrow>(t, src, dst);
+}
+
+/// How a fused bit unshuffle turns one 128-element tile's bit rows into its
+/// byte planes, and the planes into elements.
+trait Tiles {
+    /// The `t` planes of the tile at bit-row byte `m`, plane `j` in
+    /// `planes[128 j..][..128]`.
+    fn planes(t: usize, src: &[u8], row: usize, m: usize, planes: &mut [u8]);
+    /// The tile's elements from its planes.
+    fn unshuffle(t: usize, planes: &[u8], dst: &mut [u8]);
+}
+
+/// The sixteen-byte kernels, or plain Rust where there are none.
+struct Narrow;
+
+impl Tiles for Narrow {
+    #[inline(always)]
+    fn planes(t: usize, src: &[u8], row: usize, m: usize, planes: &mut [u8]) {
         for j in 0..t {
             let rows = &src[8 * j * row..][..8 * row];
             let plane = &mut planes[j * 128..][..128];
@@ -285,7 +374,27 @@ fn bitunshuffle_fused(t: usize, src: &[u8], dst: &mut [u8]) {
                 }
             }
         }
-        unshuffle(t, planes, &mut dst[elem * t..][..tile_bytes]);
+    }
+
+    #[inline(always)]
+    fn unshuffle(t: usize, planes: &[u8], dst: &mut [u8]) {
+        unshuffle_inner(t, planes, dst);
+    }
+}
+
+/// Fuse bit-untranspose and byte-unshuffle in 128-element L1-resident tiles
+/// for `2 <= t <= 16`.
+#[inline(always)]
+fn bitunshuffle_fused<K: Tiles>(t: usize, src: &[u8], dst: &mut [u8]) {
+    let n = src.len() / t;
+    let row = n / 8;
+    let mut tile = [0u8; 128 * 16];
+    let tile_bytes = 128 * t;
+    let mut elem = 0;
+    while elem + 128 <= n {
+        let planes = &mut tile[..tile_bytes];
+        K::planes(t, src, row, elem / 8, planes);
+        K::unshuffle(t, planes, &mut dst[elem * t..][..tile_bytes]);
         elem += 128;
     }
     if elem < n {
@@ -305,7 +414,7 @@ fn bitunshuffle_fused(t: usize, src: &[u8], dst: &mut [u8]) {
                 plane[8 * dm..][..8].copy_from_slice(&transpose8(u64::from_le_bytes(x)).to_le_bytes());
             }
         }
-        unshuffle(t, planes, &mut dst[elem * t..]);
+        K::unshuffle(t, planes, &mut dst[elem * t..]);
     }
 }
 
@@ -429,11 +538,9 @@ fn planes_of_bits(rows: &[u8], planes: &mut [u8], t: usize) {
     }
 }
 
-/// Sixteen bytes in a vector register, and the lane moves the kernels are
-/// built from.
-trait Lanes: Copy {
-    fn load(p: &[u8; 16]) -> Self;
-    fn store(self, p: &mut [u8; 16]);
+/// The lane moves the kernels are built from, on a register of sixteen
+/// bytes, or of two sixteen-byte halves that each move on their own (AVX2).
+trait Ops: Copy {
     /// Interleave the bytes, then the 16-bit and 32-bit lanes, of two
     /// registers, the low halves into the first and the high into the
     /// second.
@@ -448,10 +555,16 @@ trait Lanes: Copy {
     fn splat(v: u8) -> Self;
 }
 
+/// Sixteen bytes in a vector register.
+trait Lanes: Ops {
+    fn load(p: &[u8; 16]) -> Self;
+    fn store(self, p: &mut [u8; 16]);
+}
+
 /// The 8 x 8 bit transpose across eight registers, byte lane by byte lane.
 /// Afterwards register `c` bit `r` is what register `r` bit `c` was.
 #[inline(always)]
-fn transpose_bits<V: Lanes>(r: &mut [V; 8]) {
+fn transpose_bits<V: Ops>(r: &mut [V; 8]) {
     let (m1, m2, m4) = (V::splat(0x55), V::splat(0x33), V::splat(0x0F));
     for a in [0, 2, 4, 6] {
         (r[a], r[a + 1]) = r[a].swap::<1>(r[a + 1], m1);
@@ -467,7 +580,7 @@ fn transpose_bits<V: Lanes>(r: &mut [V; 8]) {
 /// Interleave eight registers byte by byte, so byte `i` of register `s` goes
 /// to byte `8 i + s` of the 128 bytes returned in order.
 #[inline(always)]
-fn interleave8<V: Lanes>(e: [V; 8]) -> [V; 8] {
+fn interleave8<V: Ops>(e: [V; 8]) -> [V; 8] {
     let (p0, p1) = e[0].zip8(e[1]);
     let (q0, q1) = e[2].zip8(e[3]);
     let (s0, s1) = e[4].zip8(e[5]);
@@ -486,7 +599,7 @@ fn interleave8<V: Lanes>(e: [V; 8]) -> [V; 8] {
 /// Undo [`interleave8`], so register `s` of the result takes every eighth
 /// byte from byte `s` on.
 #[inline(always)]
-fn deinterleave8<V: Lanes>(x: [V; 8]) -> [V; 8] {
+fn deinterleave8<V: Ops>(x: [V; 8]) -> [V; 8] {
     // Each unzip halves the stride: the even bytes of a pair hold the even
     // byte positions of eight-byte groups, the odd ones the odd positions.
     let (a0, b0) = x[0].unzip8(x[1]);
@@ -593,6 +706,38 @@ fn unshuffle8_blocks<V: Lanes, const REV: bool>(src: &[u8], dst: &mut [u8]) -> u
     whole
 }
 
+/// The planes of `T`-byte elements in `src`, `T` of 2 or 4, into the
+/// elements, sixteen at a time; returns the elements done. The inverse of
+/// [`shuffle_blocks`].
+#[inline(always)]
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+fn unshuffle_blocks<V: Lanes, const T: usize>(src: &[u8], dst: &mut [u8]) -> usize {
+    let n = src.len() / T;
+    let whole = n / 16 * 16;
+    let planes: [&[u8]; 4] = std::array::from_fn(|j| if j < T { &src[j * n..j * n + whole] } else { &[] });
+    let load = |p: &[u8], i: usize| V::load(p[i..i + 16].try_into().unwrap());
+    #[allow(clippy::chunks_exact_to_as_chunks)]
+    for (b, out) in dst.chunks_exact_mut(16 * T).take(whole / 16).enumerate() {
+        let i = 16 * b;
+        let mut put = |k: usize, v: V| v.store((&mut out[16 * k..16 * k + 16]).try_into().unwrap());
+        if T == 2 {
+            let (e0, e1) = load(planes[0], i).zip8(load(planes[1], i));
+            put(0, e0);
+            put(1, e1);
+        } else {
+            let (q0, q1) = load(planes[0], i).zip8(load(planes[1], i));
+            let (r0, r1) = load(planes[2], i).zip8(load(planes[3], i));
+            let (e0, e1) = q0.zip16(r0);
+            let (e2, e3) = q1.zip16(r1);
+            put(0, e0);
+            put(1, e1);
+            put(2, e2);
+            put(3, e3);
+        }
+    }
+    whole
+}
+
 #[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
 mod neon {
     use std::arch::aarch64::*;
@@ -608,6 +753,10 @@ mod neon {
         fn store(self, p: &mut [u8; 16]) {
             unsafe { vst1q_u8(p.as_mut_ptr(), self) }
         }
+    }
+
+    // SAFETY (every block in this impl): NEON is part of the aarch64 baseline.
+    impl super::Ops for uint8x16_t {
         #[inline(always)]
         fn zip8(self, b: Self) -> (Self, Self) {
             unsafe { (vzip1q_u8(self, b), vzip2q_u8(self, b)) }
@@ -661,6 +810,10 @@ mod sse2 {
         fn store(self, p: &mut [u8; 16]) {
             unsafe { _mm_storeu_si128(p.as_mut_ptr().cast(), self) }
         }
+    }
+
+    // SAFETY (every block in this impl): SSE2 is part of the x86_64 baseline.
+    impl super::Ops for __m128i {
         #[inline(always)]
         fn zip8(self, b: Self) -> (Self, Self) {
             unsafe { (_mm_unpacklo_epi8(self, b), _mm_unpackhi_epi8(self, b)) }
@@ -703,6 +856,436 @@ mod sse2 {
     pub(super) type V = __m128i;
 }
 
+/// The AVX2 kernels. The byte shuffles of two- and four-byte elements move
+/// 32 at a time, and the fused bit shuffles carry two byte planes a register,
+/// one in each sixteen-byte half, through the same lane moves as the
+/// sixteen-byte kernels.
+#[cfg(all(target_arch = "x86_64", not(petunia_force_scalar)))]
+mod avx2 {
+    use std::arch::x86_64::*;
+
+    /// Two sixteen-byte halves, each moved as [`super::Ops`] moves one
+    /// register. Made and used only inside this module's AVX2 functions.
+    #[derive(Clone, Copy)]
+    pub(super) struct Y(__m256i);
+
+    // SAFETY (every block in this impl): a `Y` exists only inside the AVX2
+    // functions below, which the callers enter after checking for AVX2; the
+    // methods inline into them.
+    impl super::Ops for Y {
+        #[inline(always)]
+        fn zip8(self, b: Self) -> (Self, Self) {
+            unsafe { (Y(_mm256_unpacklo_epi8(self.0, b.0)), Y(_mm256_unpackhi_epi8(self.0, b.0))) }
+        }
+        #[inline(always)]
+        fn zip16(self, b: Self) -> (Self, Self) {
+            unsafe { (Y(_mm256_unpacklo_epi16(self.0, b.0)), Y(_mm256_unpackhi_epi16(self.0, b.0))) }
+        }
+        #[inline(always)]
+        fn zip32(self, b: Self) -> (Self, Self) {
+            unsafe { (Y(_mm256_unpacklo_epi32(self.0, b.0)), Y(_mm256_unpackhi_epi32(self.0, b.0))) }
+        }
+        #[inline(always)]
+        fn unzip8(self, b: Self) -> (Self, Self) {
+            // As the SSE2 unzip, in each half.
+            unsafe {
+                let low = _mm256_set1_epi16(0x00FF);
+                let even = _mm256_packus_epi16(_mm256_and_si256(self.0, low), _mm256_and_si256(b.0, low));
+                let odd = _mm256_packus_epi16(_mm256_srli_epi16::<8>(self.0), _mm256_srli_epi16::<8>(b.0));
+                (Y(even), Y(odd))
+            }
+        }
+        #[inline(always)]
+        fn swap<const S: i32>(self, b: Self, mask: Self) -> (Self, Self) {
+            unsafe {
+                let t = _mm256_and_si256(_mm256_xor_si256(_mm256_srli_epi16::<S>(self.0), b.0), mask.0);
+                (Y(_mm256_xor_si256(self.0, _mm256_slli_epi16::<S>(t))), Y(_mm256_xor_si256(b.0, t)))
+            }
+        }
+        #[inline(always)]
+        fn splat(v: u8) -> Self {
+            unsafe { Y(_mm256_set1_epi8(v as i8)) }
+        }
+    }
+
+    /// Sixteen bytes from each of `lo` and `hi`, and back.
+    #[inline(always)]
+    unsafe fn load2(lo: &[u8; 16], hi: &[u8; 16]) -> Y {
+        unsafe { Y(_mm256_loadu2_m128i(hi.as_ptr().cast(), lo.as_ptr().cast())) }
+    }
+
+    #[inline(always)]
+    unsafe fn store2(v: Y, lo: &mut [u8; 16], hi: &mut [u8; 16]) {
+        unsafe { _mm256_storeu2_m128i(hi.as_mut_ptr().cast(), lo.as_mut_ptr().cast(), v.0) }
+    }
+
+    /// The planes of `T`-byte elements, `T` of 2 or 4, into the elements, 32
+    /// at a time; returns the elements done.
+    #[inline(always)]
+    unsafe fn unshuffle32<const T: usize>(src: &[u8], dst: &mut [u8]) -> usize {
+        let n = src.len() / T;
+        let whole = n / 32 * 32;
+        let planes: [&[u8]; 4] = std::array::from_fn(|j| if j < T { &src[j * n..j * n + whole] } else { &[] });
+        let load = |p: &[u8], i: usize| {
+            let b: &[u8; 32] = p[i..i + 32].try_into().unwrap();
+            unsafe { _mm256_loadu_si256(b.as_ptr().cast()) }
+        };
+        #[allow(clippy::chunks_exact_to_as_chunks)]
+        for (b, out) in dst.chunks_exact_mut(32 * T).take(whole / 32).enumerate() {
+            let i = 32 * b;
+            let mut put = |k: usize, v: __m256i| {
+                let o: &mut [u8; 32] = (&mut out[32 * k..32 * k + 32]).try_into().unwrap();
+                unsafe { _mm256_storeu_si256(o.as_mut_ptr().cast(), v) }
+            };
+            // The unpacks work in each half, so element order is restored by
+            // pairing halves across two registers.
+            unsafe {
+                let (a, c) = (load(planes[0], i), load(planes[1], i));
+                let (lo, hi) = (_mm256_unpacklo_epi8(a, c), _mm256_unpackhi_epi8(a, c));
+                if T == 2 {
+                    put(0, _mm256_permute2x128_si256::<0x20>(lo, hi));
+                    put(1, _mm256_permute2x128_si256::<0x31>(lo, hi));
+                } else {
+                    let (e, f) = (load(planes[2], i), load(planes[3], i));
+                    let (lo2, hi2) = (_mm256_unpacklo_epi8(e, f), _mm256_unpackhi_epi8(e, f));
+                    // Elements 0-3 | 16-19, 4-7 | 20-23, 8-11 | 24-27, 12-15 | 28-31.
+                    let x0 = _mm256_unpacklo_epi16(lo, lo2);
+                    let x1 = _mm256_unpackhi_epi16(lo, lo2);
+                    let x2 = _mm256_unpacklo_epi16(hi, hi2);
+                    let x3 = _mm256_unpackhi_epi16(hi, hi2);
+                    put(0, _mm256_permute2x128_si256::<0x20>(x0, x1));
+                    put(1, _mm256_permute2x128_si256::<0x20>(x2, x3));
+                    put(2, _mm256_permute2x128_si256::<0x31>(x0, x1));
+                    put(3, _mm256_permute2x128_si256::<0x31>(x2, x3));
+                }
+            }
+        }
+        whole
+    }
+
+    /// [`super::unshuffle`] for two- and four-byte elements.
+    ///
+    /// # Safety
+    ///
+    /// The CPU has AVX2.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn unshuffle(t: usize, src: &[u8], dst: &mut [u8]) {
+        let done = match t {
+            2 => unsafe { unshuffle32::<2>(src, dst) },
+            4 => unsafe { unshuffle32::<4>(src, dst) },
+            _ => 0,
+        };
+        super::unshuffle_portable(t, src, dst, done);
+    }
+
+    /// Planes `j` and `j + 1` of the tile at bit-row byte `m`, one in each
+    /// half, by the same transpose and interleave as [`super::plane_block`].
+    #[inline(always)]
+    unsafe fn plane_pair(src: &[u8], row: usize, m: usize, j: usize, planes: &mut [u8]) {
+        let rows_a = &src[8 * j * row..][..8 * row];
+        let rows_b = &src[8 * (j + 1) * row..][..8 * row];
+        let mut r: [Y; 8] = std::array::from_fn(|k| unsafe {
+            load2(rows_a[k * row + m..][..16].try_into().unwrap(), rows_b[k * row + m..][..16].try_into().unwrap())
+        });
+        super::transpose_bits(&mut r);
+        let o = super::interleave8(r);
+        let (pa, pb) = planes[128 * j..][..256].split_at_mut(128);
+        for (i, v) in o.into_iter().enumerate() {
+            unsafe { store2(v, (&mut pa[16 * i..][..16]).try_into().unwrap(), (&mut pb[16 * i..][..16]).try_into().unwrap()) };
+        }
+    }
+
+    /// The `T`-byte elements of `src`, `T` of 2 or 4, into their planes, 32 at
+    /// a time; returns the elements done.
+    #[inline(always)]
+    pub(super) unsafe fn shuffle32<const T: usize>(src: &[u8], dst: &mut [u8]) -> usize {
+        let n = src.len() / T;
+        let whole = n / 32 * 32;
+        let mut planes: [&mut [u8]; 4] = Default::default();
+        let mut rest = dst;
+        for p in planes.iter_mut().take(T) {
+            let (head, tail) = rest.split_at_mut(n);
+            *p = &mut head[..whole];
+            rest = tail;
+        }
+        let load = |c: &[u8], k: usize| {
+            let b: &[u8; 32] = c[32 * k..32 * k + 32].try_into().unwrap();
+            unsafe { _mm256_loadu_si256(b.as_ptr().cast()) }
+        };
+        let store = |v: __m256i, p: &mut [u8], i: usize| {
+            let o: &mut [u8; 32] = (&mut p[i..i + 32]).try_into().unwrap();
+            unsafe { _mm256_storeu_si256(o.as_mut_ptr().cast(), v) }
+        };
+        // The even and the odd bytes of two registers, in each half; the halves'
+        // quarters come out interleaved, and a permute puts them in order.
+        let unzip = |a: __m256i, b: __m256i| unsafe {
+            let low = _mm256_set1_epi16(0x00FF);
+            let even = _mm256_packus_epi16(_mm256_and_si256(a, low), _mm256_and_si256(b, low));
+            let odd = _mm256_packus_epi16(_mm256_srli_epi16::<8>(a), _mm256_srli_epi16::<8>(b));
+            (even, odd)
+        };
+        #[allow(clippy::chunks_exact_to_as_chunks)]
+        for (b, c) in src.chunks_exact(32 * T).take(whole / 32).enumerate() {
+            let i = 32 * b;
+            unsafe {
+                if T == 2 {
+                    let (e, o) = unzip(load(c, 0), load(c, 1));
+                    store(_mm256_permute4x64_epi64::<0xD8>(e), planes[0], i);
+                    store(_mm256_permute4x64_epi64::<0xD8>(o), planes[1], i);
+                } else {
+                    let (abe, abo) = unzip(load(c, 0), load(c, 1));
+                    let (cde, cdo) = unzip(load(c, 2), load(c, 3));
+                    let (p0, p2) = unzip(abe, cde);
+                    let (p1, p3) = unzip(abo, cdo);
+                    // Groups of four elements in the order 0, 2, 4, 6, 1, 3, 5, 7.
+                    let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+                    for (j, v) in [p0, p1, p2, p3].into_iter().enumerate() {
+                        store(_mm256_permutevar8x32_epi32(v, order), planes[j], i);
+                    }
+                }
+            }
+        }
+        whole
+    }
+
+    /// [`super::shuffle`] for two- and four-byte elements.
+    ///
+    /// # Safety
+    ///
+    /// The CPU has AVX2.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn shuffle(t: usize, src: &[u8], dst: &mut [u8]) {
+        let done = match t {
+            2 => unsafe { shuffle32::<2>(src, dst) },
+            4 => unsafe { shuffle32::<4>(src, dst) },
+            _ => 0,
+        };
+        super::shuffle_portable(t, src, dst, done);
+    }
+
+    /// The bit rows of planes `j` and `j + 1` of the tile at bit-row byte `m`,
+    /// one plane in each half, by the same unzip and transpose as
+    /// [`super::bits_block`].
+    #[inline(always)]
+    unsafe fn bits_pair(planes: &[u8], j: usize, dst: &mut [u8], row: usize, m: usize) {
+        let (pa, pb) = planes[128 * j..][..256].split_at(128);
+        let x: [Y; 8] = std::array::from_fn(|i| unsafe {
+            load2(pa[16 * i..][..16].try_into().unwrap(), pb[16 * i..][..16].try_into().unwrap())
+        });
+        let mut r = super::deinterleave8(x);
+        super::transpose_bits(&mut r);
+        let (oa, ob) = dst[8 * j * row..][..16 * row].split_at_mut(8 * row);
+        for (k, v) in r.into_iter().enumerate() {
+            unsafe {
+                store2(v, (&mut oa[k * row + m..][..16]).try_into().unwrap(), (&mut ob[k * row + m..][..16]).try_into().unwrap())
+            };
+        }
+    }
+
+    impl super::EncodeTiles for Wide {
+        #[inline(always)]
+        fn shuffle(t: usize, src: &[u8], planes: &mut [u8]) {
+            // SAFETY: a `Wide` tile runs only inside `bitshuffle_fused` below,
+            // which the caller enters after checking for AVX2.
+            let done = match t {
+                2 => unsafe { shuffle32::<2>(src, planes) },
+                4 => unsafe { shuffle32::<4>(src, planes) },
+                _ => return super::shuffle_inner(t, src, planes),
+            };
+            super::shuffle_portable(t, src, planes, done);
+        }
+
+        #[inline(always)]
+        fn bits(t: usize, planes: &[u8], dst: &mut [u8], row: usize, m: usize) {
+            let mut j = 0;
+            while j + 2 <= t {
+                // SAFETY: as in `shuffle`.
+                unsafe { bits_pair(planes, j, dst, row, m) };
+                j += 2;
+            }
+            if j < t {
+                let out = &mut dst[8 * j * row..][..8 * row];
+                super::bits_block::<__m128i>(planes[128 * j..][..128].try_into().unwrap(), out, row, m);
+            }
+        }
+    }
+
+    /// [`super::bitshuffle_fused`] with the AVX2 tile moves.
+    ///
+    /// # Safety
+    ///
+    /// The CPU has AVX2.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn bitshuffle_fused(t: usize, src: &[u8], dst: &mut [u8]) {
+        super::bitshuffle_fused::<Wide>(t, src, dst);
+    }
+
+    /// The AVX2 tile moves.
+    struct Wide;
+
+    impl super::Tiles for Wide {
+        #[inline(always)]
+        fn planes(t: usize, src: &[u8], row: usize, m: usize, planes: &mut [u8]) {
+            let mut j = 0;
+            while j + 2 <= t {
+                // SAFETY: a `Wide` tile runs only inside `bitunshuffle_fused`
+                // below, which the caller enters after checking for AVX2.
+                unsafe { plane_pair(src, row, m, j, planes) };
+                j += 2;
+            }
+            if j < t {
+                let rows = &src[8 * j * row..][..8 * row];
+                super::plane_block::<__m128i>(rows, (&mut planes[128 * j..][..128]).try_into().unwrap(), row, m);
+            }
+        }
+
+        #[inline(always)]
+        fn unshuffle(t: usize, planes: &[u8], dst: &mut [u8]) {
+            // SAFETY: as in `planes`.
+            let done = match t {
+                2 => unsafe { unshuffle32::<2>(planes, dst) },
+                4 => unsafe { unshuffle32::<4>(planes, dst) },
+                _ => return super::unshuffle_inner(t, planes, dst),
+            };
+            super::unshuffle_portable(t, planes, dst, done);
+        }
+    }
+
+    /// [`super::bitunshuffle_fused`] with the AVX2 tile moves.
+    ///
+    /// # Safety
+    ///
+    /// The CPU has AVX2.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn bitunshuffle_fused(t: usize, src: &[u8], dst: &mut [u8]) {
+        super::bitunshuffle_fused::<Wide>(t, src, dst);
+    }
+}
+
+/// The AVX-512BW bit shuffle. A 64-byte register's four sixteen-byte lanes
+/// hold four consecutive 128-element blocks of a plane, so each bit row of a
+/// 512-element tile leaves as one 64-byte store, through the same lane moves
+/// as the sixteen-byte kernels.
+#[cfg(all(target_arch = "x86_64", not(petunia_force_scalar)))]
+mod avx512 {
+    use std::arch::x86_64::*;
+
+    /// Whether the CPU has what these kernels use.
+    pub(super) fn present() -> bool {
+        std::is_x86_feature_detected!("avx2")
+            && std::is_x86_feature_detected!("avx512f")
+            && std::is_x86_feature_detected!("avx512bw")
+    }
+
+    /// Four sixteen-byte lanes, each moved as [`super::Ops`] moves one
+    /// register. Made and used only inside this module's AVX-512 functions.
+    #[derive(Clone, Copy)]
+    struct Z(__m512i);
+
+    // SAFETY (every block in this impl): a `Z` exists only inside the
+    // AVX-512 functions below, which the callers enter after checking for
+    // AVX-512BW; the methods inline into them.
+    impl super::Ops for Z {
+        #[inline(always)]
+        fn zip8(self, b: Self) -> (Self, Self) {
+            unsafe { (Z(_mm512_unpacklo_epi8(self.0, b.0)), Z(_mm512_unpackhi_epi8(self.0, b.0))) }
+        }
+        #[inline(always)]
+        fn zip16(self, b: Self) -> (Self, Self) {
+            unsafe { (Z(_mm512_unpacklo_epi16(self.0, b.0)), Z(_mm512_unpackhi_epi16(self.0, b.0))) }
+        }
+        #[inline(always)]
+        fn zip32(self, b: Self) -> (Self, Self) {
+            unsafe { (Z(_mm512_unpacklo_epi32(self.0, b.0)), Z(_mm512_unpackhi_epi32(self.0, b.0))) }
+        }
+        #[inline(always)]
+        fn unzip8(self, b: Self) -> (Self, Self) {
+            unsafe {
+                let low = _mm512_set1_epi16(0x00FF);
+                let even = _mm512_packus_epi16(_mm512_and_si512(self.0, low), _mm512_and_si512(b.0, low));
+                let odd = _mm512_packus_epi16(_mm512_srli_epi16::<8>(self.0), _mm512_srli_epi16::<8>(b.0));
+                (Z(even), Z(odd))
+            }
+        }
+        #[inline(always)]
+        fn swap<const S: i32>(self, b: Self, mask: Self) -> (Self, Self) {
+            // The count is the constant `S`, which the shifts by a register take
+            // as their immediate once inlined.
+            unsafe {
+                let count = _mm_cvtsi32_si128(S);
+                let t = _mm512_and_si512(_mm512_xor_si512(_mm512_srl_epi16(self.0, count), b.0), mask.0);
+                (Z(_mm512_xor_si512(self.0, _mm512_sll_epi16(t, count))), Z(_mm512_xor_si512(b.0, t)))
+            }
+        }
+        #[inline(always)]
+        fn splat(v: u8) -> Self {
+            unsafe { Z(_mm512_set1_epi8(v as i8)) }
+        }
+    }
+
+    /// Sixteen bytes from each of four places.
+    #[inline(always)]
+    unsafe fn load4(p: [&[u8; 16]; 4]) -> Z {
+        unsafe {
+            let l = |i: usize| _mm_loadu_si128(p[i].as_ptr().cast());
+            let v = _mm512_castsi128_si512(l(0));
+            let v = _mm512_inserti32x4::<1>(v, l(1));
+            let v = _mm512_inserti32x4::<2>(v, l(2));
+            Z(_mm512_inserti32x4::<3>(v, l(3)))
+        }
+    }
+
+    /// The AVX-512 tile moves.
+    struct Quads;
+
+    impl super::EncodeTiles for Quads {
+        const TILE: usize = 512;
+
+        #[inline(always)]
+        fn shuffle(t: usize, src: &[u8], planes: &mut [u8]) {
+            // SAFETY: a `Quads` tile runs only inside `bitshuffle_fused` below,
+            // which the caller enters after checking for AVX2 and AVX-512.
+            let done = match t {
+                2 => unsafe { super::avx2::shuffle32::<2>(src, planes) },
+                4 => unsafe { super::avx2::shuffle32::<4>(src, planes) },
+                _ => return super::shuffle_inner(t, src, planes),
+            };
+            super::shuffle_portable(t, src, planes, done);
+        }
+
+        #[inline(always)]
+        fn bits(t: usize, planes: &[u8], dst: &mut [u8], row: usize, m: usize) {
+            for j in 0..t {
+                let plane: &[u8; 512] = planes[512 * j..][..512].try_into().unwrap();
+                let (blocks, _) = plane.as_chunks::<128>();
+                let x: [Z; 8] = std::array::from_fn(|i| {
+                    let at = |b: usize| -> &[u8; 16] { blocks[b][16 * i..][..16].try_into().unwrap() };
+                    // SAFETY: as in `shuffle`.
+                    unsafe { load4([at(0), at(1), at(2), at(3)]) }
+                });
+                let mut r = super::deinterleave8(x);
+                super::transpose_bits(&mut r);
+                let out = &mut dst[8 * j * row..][..8 * row];
+                for (k, v) in r.into_iter().enumerate() {
+                    let o: &mut [u8; 64] = (&mut out[k * row + m..][..64]).try_into().unwrap();
+                    // SAFETY: as in `shuffle`; the store fills `o`.
+                    unsafe { _mm512_storeu_si512(o.as_mut_ptr().cast(), v.0) };
+                }
+            }
+        }
+    }
+
+    /// [`super::bitshuffle_fused`] with the AVX-512 tile moves.
+    ///
+    /// # Safety
+    ///
+    /// The CPU has AVX2, AVX-512F and AVX-512BW.
+    #[target_feature(enable = "avx2,avx512f,avx512bw")]
+    pub(super) unsafe fn bitshuffle_fused(t: usize, src: &[u8], dst: &mut [u8]) {
+        super::bitshuffle_fused::<Quads>(t, src, dst);
+    }
+}
+
 /// The vector kernels, each returning how far it got, in elements for the
 /// byte shuffles and bytes of a bit row for the bit shuffles. Without a kernel they
 /// return 0 and plain Rust does it all.
@@ -722,11 +1305,20 @@ mod vector {
         }
     }
 
-    /// Two- and four-byte elements are left to the plain loops, which the
-    /// compiler turns into interleaving stores at least as fast.
+    /// On aarch64 two- and four-byte elements are left to the plain loops,
+    /// which the compiler turns into NEON's interleaving stores; x86 has no
+    /// such store, and there the zips do them.
     #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(petunia_force_scalar)))]
+    #[inline(always)]
     pub(super) fn unshuffle(t: usize, src: &[u8], dst: &mut [u8]) -> usize {
-        if t == 8 { super::unshuffle8_blocks::<V, false>(src, dst) } else { 0 }
+        match t {
+            #[cfg(target_arch = "x86_64")]
+            2 => super::unshuffle_blocks::<V, 2>(src, dst),
+            #[cfg(target_arch = "x86_64")]
+            4 => super::unshuffle_blocks::<V, 4>(src, dst),
+            8 => super::unshuffle8_blocks::<V, false>(src, dst),
+            _ => 0,
+        }
     }
 
     #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(petunia_force_scalar)))]
@@ -899,6 +1491,33 @@ mod tests {
         let mut back = vec![0u8; src.len()];
         planes_of_bits(&a, &mut back, 1);
         assert_eq!(back, src, "planes of bit rows");
+    }
+
+    /// The widest kernels the CPU has (AVX2 where it reports it) against the
+    /// sixteen-byte kernels and plain Rust, at lengths with every remainder
+    /// past a 32-element step.
+    #[test]
+    fn wide_and_narrow_kernels_agree() {
+        let groups: &[usize] = if cfg!(miri) { &[16, 17, 20] } else { &[1, 4, 15, 16, 17, 31, 32, 33, 47, 200] };
+        for t in [2usize, 3, 4, 5, 8, 16] {
+            for &g in groups {
+                let n = 8 * g;
+                let src = bytes((t * 31 + n) as u64, t * n);
+                let (mut a, mut b) = (vec![0u8; src.len()], vec![0u8; src.len()]);
+                bitunshuffle_direct(t, &src, &mut a);
+                bitunshuffle_fused::<Narrow>(t, &src, &mut b);
+                assert_eq!(a, b, "bitunshuffle t {t} n {n}");
+                unshuffle(t, &src, &mut a);
+                unshuffle_portable(t, &src, &mut b, 0);
+                assert_eq!(a, b, "unshuffle t {t} n {n}");
+                bitshuffle_direct(t, &src, &mut a);
+                bitshuffle_fused::<Narrow>(t, &src, &mut b);
+                assert_eq!(a, b, "bitshuffle t {t} n {n}");
+                shuffle(t, &src, &mut a);
+                shuffle_portable(t, &src, &mut b, 0);
+                assert_eq!(a, b, "shuffle t {t} n {n}");
+            }
+        }
     }
 
     #[test]

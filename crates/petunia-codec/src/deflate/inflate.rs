@@ -56,7 +56,7 @@ const PRE_BITS: u32 = 7;
 /// The longest Huffman code DEFLATE allows.
 const MAX_LEN: usize = 15;
 
-/// The entries a table needs: its primary part, plus the subtables of the
+/// The entries a table needs, its primary part plus the subtables of the
 /// code that asks for the most. Only a code longer than the primary index
 /// takes a subtable. The shorter codes come first and each fills whole
 /// primary entries, so the long ones start on a fresh entry and their table
@@ -150,16 +150,18 @@ const FAST_ROOM: usize = 4 + 258 + 16;
 const FAST_INPUT: usize = 16;
 
 /// The decode tables of one block, pooled per thread so `inflate` neither
-/// allocates nor zeroes 20 KiB on every call.
+/// allocates nor zeroes 36 KiB on every call.
 struct Tables {
     lit: [u32; LIT_SIZE],
     dist: [u32; DIST_SIZE],
     pre: [u32; PRE_SIZE],
+    /// Scratch copy of the literal primary table used by `pair_literals`.
+    pair_tmp: [u32; 1 << LIT_BITS],
 }
 
 impl Tables {
     fn boxed() -> Box<Self> {
-        Box::new(Self { lit: [0; LIT_SIZE], dist: [0; DIST_SIZE], pre: [0; PRE_SIZE] })
+        Box::new(Self { lit: [0; LIT_SIZE], dist: [0; DIST_SIZE], pre: [0; PRE_SIZE], pair_tmp: [0; 1 << LIT_BITS] })
     }
 }
 
@@ -291,18 +293,21 @@ fn build(table: &mut [u32], lens: &[u8], bits: u32, payload: impl Fn(usize) -> (
 /// part wherever the second code also fits in the index after the first.
 ///
 /// The entry after a code of `n` bits sits at the index shifted down by `n`,
-/// which leaves the second code's bits at the bottom. That index is below the
-/// entry's own whenever `n` is not 0, and an entry that consumes nothing reads
-/// itself, so a pass from the top down reads every second before it changes,
-/// and picks each entry with no branch.
-fn pair_literals(lit: &mut [u32]) {
-    let part = &mut lit[..1 << LIT_BITS];
-    for i in (0..part.len()).rev() {
-        let e = part[i];
-        let next = part[i >> bit_count(e)];
+/// which leaves the second code's bits at the bottom. Every entry reads its
+/// second from `single`, a copy of the part as built, so the pass runs forward
+/// with no entry it reads changed under it, and picks each entry with no
+/// branch. Done in place, from the top down, the pass costs more than the copy
+/// saves, because each entry's read may be of one the pass has just written,
+/// which keeps the loop to one entry at a time.
+fn pair_literals(lit: &mut [u32], single: &mut [u32; 1 << LIT_BITS]) {
+    const N: usize = 1 << LIT_BITS;
+    single.copy_from_slice(&lit[..N]);
+    for (i, slot) in lit[..N].iter_mut().enumerate() {
+        let e = single[i];
+        let next = single[i >> bit_count(e)];
         let both = bit_count(e) + bit_count(next);
         let pair = (e >> 16 | (next >> 16) << 8) << 16 | LITERAL | 2 << 8 | both;
-        part[i] = if e & next & LITERAL != 0 && both <= LIT_BITS { pair } else { e };
+        *slot = if e & next & LITERAL != 0 && both <= LIT_BITS { pair } else { e };
     }
 }
 
@@ -346,7 +351,7 @@ fn fixed_tables(t: &mut Tables) -> Result<()> {
     lens[256..280].fill(7);
     lens[280..].fill(8);
     build(&mut t.lit, &lens, LIT_BITS, lit_payload)?;
-    pair_literals(&mut t.lit);
+    pair_literals(&mut t.lit, &mut t.pair_tmp);
     build(&mut t.dist, &[5; 32], DIST_BITS, dist_payload)
 }
 
@@ -556,7 +561,7 @@ pub fn inflate(src: &[u8], out: &mut [u8]) -> Result<(usize, usize)> {
                     let (end, ended) = huffman(&mut bits, t, out, op, limit, false)?;
                     op = end;
                     if !ended {
-                        pair_literals(&mut t.lit);
+                        pair_literals(&mut t.lit, &mut t.pair_tmp);
                         op = huffman(&mut bits, t, out, op, usize::MAX, true)?.0;
                     }
                 }
@@ -809,8 +814,8 @@ fn fast<const PAIRED: bool>(bits: &mut Bits<'_>, t: &Tables, out: &mut [u8], mut
 /// past `limit` with room to go on.
 ///
 /// `paired` says whether `t`'s literal entries may hold two literals. Pass
-/// `false` only for a table not yet paired: the main loop then writes one
-/// byte a literal entry, and would drop the second literal of a pair.
+/// `false` only for a table not yet paired, for which the main loop writes
+/// one byte a literal entry and would drop the second literal of a pair.
 ///
 /// On x86-64 a copy built for BMI2 runs where the processor has it. Its
 /// shifts by a register take one instruction and leave the flags alone.
@@ -930,7 +935,7 @@ mod tests {
     }
 
     /// Every count of each long code length, complete or not, for both
-    /// tables: the most entries any of them takes is the table's size. Slow,
+    /// tables. The most entries any of them takes is the table's size. Slow,
     /// so run by hand when the index widths change.
     #[test]
     #[ignore]
@@ -1236,7 +1241,7 @@ mod tests {
                 continue;
             }
             let mut b = a.clone();
-            pair_literals(&mut a);
+            pair_literals(&mut a, &mut [0; 1 << LIT_BITS]);
             pair_literals_in_place(&mut b);
             assert_eq!(a, b, "round {round}: lengths {lens:?}");
             tables += 1;
