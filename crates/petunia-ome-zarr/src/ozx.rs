@@ -67,6 +67,15 @@
 //! re-inflates it. Nothing written here is in that shape, and the fix would be
 //! a small cache of inflated entries rather than a different read path.
 //!
+//! # Checksums
+//!
+//! The directory holds the CRC-32 of each entry's value. Every read that has
+//! the whole value checks it. That covers metadata documents, chunks that are
+//! entries of their own, and anything from a deflated entry. A range of a
+//! stored entry, as of the inner chunks of a shard, cannot be checked against
+//! it. A shard's index and chunks have checksums of their own where they were
+//! written with the `crc32c` codec.
+//!
 //! Both the ZIP64 end-of-central-directory record and its locator are
 //! recognised, which archives whose directory size, offset or entry count
 //! overflows the original 32-bit fields require. The scanner falls back to the
@@ -106,8 +115,21 @@ struct Entry {
     stored: u64,
     /// Bytes the key's value has once decompressed.
     size: u64,
+    /// The CRC-32 of the key's value.
+    crc: u32,
     /// Compression method 8 (DEFLATE) rather than 0 (STORED).
     deflated: bool,
+}
+
+impl Entry {
+    /// `value` held to the CRC-32 the directory gives for `key`.
+    fn check<T: AsRef<[u8]>>(&self, key: &str, value: T) -> Result<T, Error> {
+        let crc = petunia_zarr::crc::crc32(value.as_ref());
+        if crc != self.crc {
+            return Err(Error::InvalidFormat(format!("ozx: the CRC-32 of {key:?} is {crc:#010x}, directory says {:#010x}", self.crc)));
+        }
+        Ok(value)
+    }
 }
 
 /// Resolved entry table plus the walker that drives the lazy phase.
@@ -357,8 +379,9 @@ impl OzxStore {
     ///
     /// # Errors
     ///
-    /// [`Error::Io`] if the range read fails, [`Error::Decode`] if a DEFLATE
-    /// entry does not inflate to the length its directory record claims.
+    /// [`Error::Io`] if the range read fails, and [`Error::Decode`] or
+    /// [`Error::InvalidFormat`] if a DEFLATE entry does not inflate, or the
+    /// value has not the length or the CRC-32 its directory record claims.
     pub fn read_key(&self, key: &str) -> Result<Option<Vec<u8>>, Error> {
         Ok(self.entry_bytes(key)?.map(|b| b.to_vec()))
     }
@@ -373,8 +396,9 @@ impl OzxStore {
     ///
     /// # Errors
     ///
-    /// [`Error::Io`] if the range read fails, [`Error::Decode`] if a DEFLATE
-    /// entry does not inflate to the length its directory record claims.
+    /// [`Error::Io`] if the range read fails, and [`Error::Decode`] or
+    /// [`Error::InvalidFormat`] if a DEFLATE entry does not inflate, or the
+    /// value has not the length or the CRC-32 its directory record claims.
     fn entry_bytes(&self, key: &str) -> Result<Option<Cow<'_, [u8]>>, Error> {
         let Some(e) = self.entry(key)? else {
             return Ok(None);
@@ -383,7 +407,7 @@ impl OzxStore {
             .map_err(|_| Error::Parse(format!("ozx: entry {key:?} is larger than usize")))?;
         let raw = self.src.range(e.offset, stored)?;
         if !e.deflated {
-            return Ok(Some(raw));
+            return e.check(key, raw).map(Some);
         }
         // Sized by the directory's word, which the decode holds to what
         // `stored` bytes of DEFLATE can make.
@@ -400,7 +424,7 @@ impl OzxStore {
                 e.size
             )));
         }
-        Ok(Some(Cow::Owned(out)))
+        Ok(Some(Cow::Owned(e.check(key, out)?)))
     }
 }
 
@@ -417,6 +441,7 @@ impl petunia_zarr::Store for OzxStore {
 
     /// A STORED entry lends its bytes straight from the archive, a range of a
     /// shard reading only that range; a DEFLATE entry inflates whole first.
+    /// A value read whole is checked against its CRC-32.
     fn read(
         &self,
         key: &str,
@@ -435,7 +460,8 @@ impl petunia_zarr::Store for OzxStore {
                 )));
             }
             let n = usize::try_from(len).map_err(|_| Error::Parse(format!("ozx: {len} bytes of {key:?}")))?;
-            petunia_core::source::with_range(self.src.as_ref(), e.offset + start, n, |b| f(b))?;
+            let whole = len == e.stored;
+            petunia_core::source::with_range(self.src.as_ref(), e.offset + start, n, |b| f(if whole { e.check(key, b)? } else { b }))?;
             return Ok(true);
         }
         let Some(v) = self.entry_bytes(key)? else {
@@ -833,6 +859,7 @@ fn read_json_first_hint(tail: &Tail, eocd_pos: u64) -> bool {
 struct CdHeader {
     name: String,
     method: u16,
+    crc: u32,
     compressed_size: u64,
     uncompressed_size: u64,
     local_header_offset: u64,
@@ -943,6 +970,7 @@ fn parse_cd_step(
                 offset: data_off,
                 stored: header.compressed_size,
                 size: header.uncompressed_size,
+                crc: header.crc,
                 deflated,
             },
         );
@@ -1020,6 +1048,7 @@ fn read_lfh_lengths(src: &dyn Source, lfh: u64, name: &str) -> Result<(usize, us
 /// variable-length name / extra / comment are known to be resident.
 struct CdFixed {
     method: u16,
+    crc: u32,
     compressed_size: u64,
     uncompressed_size: u64,
     local_header_offset: u64,
@@ -1040,6 +1069,7 @@ fn read_cd_header(cd: &CdWindow, pos: u64) -> Result<CdFixed, String> {
     }
     Ok(CdFixed {
         method: read_u16(h, 10),
+        crc: read_u32(h, 16),
         compressed_size: read_u32(h, 20) as u64,
         uncompressed_size: read_u32(h, 24) as u64,
         local_header_offset: read_u32(h, 42) as u64,
@@ -1054,6 +1084,7 @@ fn read_cd_header(cd: &CdWindow, pos: u64) -> Result<CdFixed, String> {
 fn resolve_cd_header(cd: &CdWindow, pos: u64, fixed: CdFixed) -> Result<CdHeader, String> {
     let CdFixed {
         method,
+        crc,
         mut compressed_size,
         mut uncompressed_size,
         mut local_header_offset,
@@ -1110,6 +1141,7 @@ fn resolve_cd_header(cd: &CdWindow, pos: u64, fixed: CdFixed) -> Result<CdHeader
     Ok(CdHeader {
         name,
         method,
+        crc,
         compressed_size,
         uncompressed_size,
         local_header_offset,
@@ -1173,6 +1205,7 @@ mod tests {
     // production-grade type alias would only obscure the test setup.
     #![allow(clippy::type_complexity)]
     use petunia_core::MemSource;
+    use petunia_zarr::Store as _;
 
     use super::*;
 
@@ -1262,7 +1295,7 @@ mod tests {
         data.extend_from_slice(&0u16.to_le_bytes()); // method (STORED)
         data.extend_from_slice(&0u16.to_le_bytes()); // mod time
         data.extend_from_slice(&0u16.to_le_bytes()); // mod date
-        data.extend_from_slice(&0u32.to_le_bytes()); // crc32 (don't validate)
+        data.extend_from_slice(&petunia_zarr::crc::crc32(payload).to_le_bytes());
         data.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         data.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         data.extend_from_slice(&(name.len() as u16).to_le_bytes());
@@ -1280,7 +1313,7 @@ mod tests {
         data.extend_from_slice(&0u16.to_le_bytes()); // method
         data.extend_from_slice(&0u16.to_le_bytes()); // mod time
         data.extend_from_slice(&0u16.to_le_bytes()); // mod date
-        data.extend_from_slice(&0u32.to_le_bytes()); // crc32
+        data.extend_from_slice(&petunia_zarr::crc::crc32(payload).to_le_bytes());
         data.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         data.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         data.extend_from_slice(&(name.len() as u16).to_le_bytes());
@@ -1309,10 +1342,19 @@ mod tests {
         assert_eq!(e.offset as usize, data_offset);
         assert_eq!(e.size as usize, payload.len());
         assert!(!e.deflated);
+        assert_eq!(e.crc, petunia_zarr::crc::crc32(payload));
         assert_eq!(
             &data[e.offset as usize..e.offset as usize + e.size as usize],
             payload
         );
+    }
+
+    /// The CRC-32 of the value `payload` holds, or 0 where it holds none.
+    fn crc_of(payload: &[u8], method: u16) -> u32 {
+        match method {
+            METHOD_STORED => petunia_zarr::crc::crc32(payload),
+            _ => petunia_codec::deflate::inflate_raw(payload).map_or(0, |v| petunia_zarr::crc::crc32(&v)),
+        }
     }
 
     /// Build a ZIP archive with explicit per-entry LFH and CDFH `extra` blobs
@@ -1338,7 +1380,7 @@ mod tests {
             data.extend_from_slice(&method.to_le_bytes());
             data.extend_from_slice(&0u16.to_le_bytes());
             data.extend_from_slice(&0u16.to_le_bytes());
-            data.extend_from_slice(&0u32.to_le_bytes());
+            data.extend_from_slice(&crc_of(payload, *method).to_le_bytes());
             data.extend_from_slice(&(payload.len() as u32).to_le_bytes());
             data.extend_from_slice(&(*usize_len as u32).to_le_bytes());
             data.extend_from_slice(&(name.len() as u16).to_le_bytes());
@@ -1359,7 +1401,7 @@ mod tests {
             data.extend_from_slice(&method.to_le_bytes());
             data.extend_from_slice(&0u16.to_le_bytes());
             data.extend_from_slice(&0u16.to_le_bytes());
-            data.extend_from_slice(&0u32.to_le_bytes());
+            data.extend_from_slice(&crc_of(payload, *method).to_le_bytes());
             data.extend_from_slice(&(payload.len() as u32).to_le_bytes());
             data.extend_from_slice(&(*usize_len as u32).to_le_bytes());
             data.extend_from_slice(&(name.len() as u16).to_le_bytes());
@@ -1707,6 +1749,50 @@ mod tests {
             matches!(stored, Cow::Borrowed(_)),
             "a STORED entry over a borrowing source must stay zero-copy"
         );
+    }
+
+    /// A value read whole is held to its CRC-32, through every way to read one;
+    /// a range of a stored one is lent as it is.
+    #[test]
+    fn a_value_that_does_not_match_its_crc_is_refused() {
+        let plain = b"0123456789abcdef".repeat(40);
+        let zlib = petunia_codec::deflate::compress_zlib(&plain, 6);
+        let spec: Vec<(&str, &[u8], usize, u16, &[u8], &[u8])> = vec![
+            ("zarr.json", b"{}", 2, METHOD_STORED, b"", b""),
+            ("c/0", &plain, plain.len(), METHOD_STORED, b"", b""),
+            ("c/1", &zlib[2..zlib.len() - 4], plain.len(), METHOD_DEFLATE, b"", b""),
+        ];
+        let (good, offsets) = build_archive_methods(&spec);
+        let read = |store: &OzxStore, key: &str, range| {
+            let mut got = Vec::new();
+            store.read(key, range, &mut |b| { got.extend_from_slice(b); Ok(()) }).map(|_| got)
+        };
+        let whole = plain.len() as u64;
+        // One bit of the payload, and the CRC-32 of the directory itself.
+        for (key, payload) in [("c/0", offsets[1]), ("c/1", offsets[2])] {
+            let name = (0..good.len()).rfind(|&i| good[i..].starts_with(key.as_bytes())).unwrap();
+            for at in [payload + 5, name - 46 + 16] {
+                let mut bad = good.clone();
+                bad[at] ^= 0x10;
+                let store = store_of(&bad);
+                assert!(store.read_key(key).is_err(), "{key}, byte {at}");
+                assert!(store.get(key).is_err());
+                assert!(read(&store, key, None).is_err());
+                assert!(read(&store, key, Some((0, whole))).is_err());
+                assert!(store.read_key("zarr.json").is_ok(), "the other entries still read");
+            }
+        }
+        let store = store_of(&good);
+        for key in ["c/0", "c/1"] {
+            assert_eq!(read(&store, key, None).unwrap(), plain);
+            assert_eq!(read(&store, key, Some((0, whole))).unwrap(), plain);
+            assert_eq!(read(&store, key, Some((3, 7))).unwrap(), plain[3..10]);
+        }
+        let mut bad = good.clone();
+        bad[offsets[1] + 100] ^= 1;
+        let store = store_of(&bad);
+        assert_eq!(read(&store, "c/0", Some((0, 50))).unwrap(), plain[..50]);
+        assert!(store.read_key("c/0").unwrap_err().to_string().contains("CRC-32"));
     }
 
     /// A DEFLATE member whose stream does not produce the length the directory

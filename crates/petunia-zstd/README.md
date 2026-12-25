@@ -34,7 +34,7 @@ let packed = petunia_zstd::encode(&all, 3, false);
 
 | Area | Supported |
 | --- | --- |
-| Frames | Zstandard frames, skippable frames, several frames in one input |
+| Frames | Zstandard frames, skippable frames, several frames in one input, content checksums |
 | Blocks | Raw, RLE, compressed |
 | Literals | Raw, RLE, Huffman and treeless, one or four streams, FSE-coded or direct weights |
 | Sequences | Predefined, RLE, FSE-compressed and repeat tables; repeat offsets |

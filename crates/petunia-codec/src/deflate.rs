@@ -6,7 +6,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! DEFLATE and zlib inflate, plus the one place petunia deflates.
+//! DEFLATE, zlib and gzip inflate, plus the one place petunia deflates.
 //!
 //! Covers TIFF Deflate (compression `8`) and Adobe Deflate (`32946`), both
 //! zlib-wrapped, and the raw headerless variant some producers emit. Both
@@ -25,15 +25,66 @@ enum Wrap {
     /// A two-byte zlib header before the stream and its Adler-32 checksum
     /// after (RFC 1950).
     Zlib,
+    /// A gzip header before the stream, and the CRC-32 and length of what it
+    /// holds after (RFC 1952).
+    Gzip,
     /// The bare stream.
     Raw,
 }
 
 /// Decode the `wrap` stream `input` into `out`, returning the bytes written.
 fn decode(input: &[u8], out: &mut [u8], wrap: Wrap) -> std::result::Result<usize, Fail> {
-    let Wrap::Zlib = wrap else {
-        return Ok(inflate::inflate(input, out)?.1);
+    match wrap {
+        Wrap::Zlib => decode_zlib(input, out),
+        Wrap::Gzip => decode_gzip(input, out),
+        Wrap::Raw => Ok(inflate::inflate(input, out)?.1),
+    }
+}
+
+/// [`decode`] of a gzip value's first member, which is all of the values
+/// written with one.
+fn decode_gzip(input: &[u8], out: &mut [u8]) -> std::result::Result<usize, Fail> {
+    let start = gzip_header(input)?;
+    let (end, n) = inflate::inflate(&input[start..], out)?;
+    let trailer = input.get(start + end..).and_then(|t| t.first_chunk::<8>()).ok_or(Fail::Malformed("the stream stops before its checksum"))?;
+    let (crc, len) = trailer.split_at(4);
+    // Of the length, the member states the low 32 bits.
+    if len != (n as u32).to_le_bytes() || crc != petunia_kernels::crc::crc32(&out[..n]).to_le_bytes() {
+        return Err(Fail::Malformed("the checksum does not match"));
+    }
+    Ok(n)
+}
+
+/// The length of the gzip header `input` starts with.
+fn gzip_header(input: &[u8]) -> std::result::Result<usize, Fail> {
+    const SHORT: Fail = Fail::Malformed("the gzip header is cut short");
+    let &[0x1f, 0x8b, 8, flags, ..] = input else {
+        return Err(Fail::Malformed("no gzip header"));
     };
+    let mut at = 10;
+    // An extra field, a name, a comment and the header's own checksum.
+    if flags & 4 != 0 {
+        let len = input.get(at..).and_then(|h| h.first_chunk::<2>()).ok_or(SHORT)?;
+        at += 2 + usize::from(u16::from_le_bytes(*len));
+    }
+    for text in [8, 16] {
+        if flags & text != 0 {
+            at += 1 + input.get(at..).and_then(|h| h.iter().position(|&b| b == 0)).ok_or(SHORT)?;
+        }
+    }
+    let header = input.get(..at).ok_or(SHORT)?;
+    if flags & 2 != 0 {
+        let sum = input[at..].first_chunk::<2>().ok_or(SHORT)?;
+        if u16::from_le_bytes(*sum) != petunia_kernels::crc::crc32(header) as u16 {
+            return Err(Fail::Malformed("the gzip header's checksum does not match"));
+        }
+        at += 2;
+    }
+    Ok(at)
+}
+
+/// [`decode`] of a zlib stream.
+fn decode_zlib(input: &[u8], out: &mut [u8]) -> std::result::Result<usize, Fail> {
     let &[cmf, flg, ..] = input else {
         return Err(Fail::Malformed("no zlib header"));
     };
@@ -55,6 +106,7 @@ fn decode(input: &[u8], out: &mut [u8], wrap: Wrap) -> std::result::Result<usize
 fn error(wrap: Wrap, fail: Fail, room: usize) -> Error {
     let kind = match wrap {
         Wrap::Zlib => "zlib",
+        Wrap::Gzip => "gzip",
         Wrap::Raw => "raw",
     };
     let what = match fail {
@@ -154,6 +206,17 @@ pub fn inflate_zlib_into(input: &[u8], out: &mut [u8]) -> Result<usize> {
     decode(input, out, Wrap::Zlib).map_err(|fail| error(Wrap::Zlib, fail, out.len()))
 }
 
+/// Inflate a gzip member into `out`, verifying its CRC-32 and length, and
+/// return the bytes written. What lies in `out` past them may be overwritten.
+///
+/// # Errors
+///
+/// [`Error::Decode`] when the header or the stream is malformed, the checksum
+/// or the length differs, or the member holds more than `out.len()` bytes.
+pub fn inflate_gzip_into(input: &[u8], out: &mut [u8]) -> Result<usize> {
+    decode(input, out, Wrap::Gzip).map_err(|fail| error(Wrap::Gzip, fail, out.len()))
+}
+
 /// Inflate a raw, headerless DEFLATE stream into `out` and return the bytes
 /// written. What lies in `out` past them may be overwritten.
 ///
@@ -233,6 +296,67 @@ mod tests {
         let long = inflate_zlib_sized(&z, data.len() + 9).unwrap();
         assert_eq!(long, data);
         assert!(inflate_zlib_sized(b"not deflate", 64).is_err());
+    }
+
+    /// `data` as a gzip member with the header fields `flags` names.
+    fn gzip(data: &[u8], flags: u8) -> Vec<u8> {
+        let mut out = vec![0x1f, 0x8b, 8, flags, 1, 2, 3, 4, 0, 255];
+        if flags & 4 != 0 {
+            out.extend_from_slice(&[5, 0, b'e', b'x', b't', 0, b'a']);
+        }
+        if flags & 8 != 0 {
+            out.extend_from_slice(b"name\0");
+        }
+        if flags & 16 != 0 {
+            out.extend_from_slice(b"a comment\0");
+        }
+        if flags & 2 != 0 {
+            let sum = petunia_kernels::crc::crc32(&out) as u16;
+            out.extend_from_slice(&sum.to_le_bytes());
+        }
+        let zlib = compress_zlib(data, 6);
+        out.extend_from_slice(&zlib[2..zlib.len() - 4]);
+        out.extend_from_slice(&petunia_kernels::crc::crc32(data).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out
+    }
+
+    /// Every header a member can have reads, no flipped bit changes the bytes
+    /// that come out, and a member cut short anywhere is an error.
+    #[test]
+    fn a_gzip_member_is_held_to_its_checksum() {
+        let data: Vec<u8> = (0..3000u32).map(|i| ((i * i) >> 7) as u8 ^ (i % 11) as u8).collect();
+        let mut out = vec![0; data.len() + 9];
+        for flags in (0..32).filter(|f| f & 1 == 0) {
+            let good = gzip(&data, flags);
+            assert_eq!(inflate_gzip_into(&good, &mut out).unwrap(), data.len(), "flags {flags}");
+            assert!(out[..data.len()] == data);
+            let padded = [&good[..], &[0; 20]].concat();
+            assert_eq!(inflate_gzip_into(&padded, &mut out).unwrap(), data.len(), "what follows a member is not read");
+            for cut in 0..good.len() {
+                assert!(inflate_gzip_into(&good[..cut], &mut out).is_err(), "flags {flags}, cut at {cut}");
+            }
+        }
+        let good = gzip(&data, 0);
+        for at in 0..good.len() {
+            for bit in 0..8 {
+                let mut bad = good.clone();
+                bad[at] ^= 1 << bit;
+                if let Ok(n) = inflate_gzip_into(&bad, &mut out) {
+                    assert!(out[..n] == data, "byte {at} bit {bit}");
+                }
+            }
+        }
+        for at in [good.len() - 8, good.len() - 1] {
+            let mut bad = good.clone();
+            bad[at] ^= 1;
+            let err = inflate_gzip_into(&bad, &mut out).unwrap_err().to_string();
+            assert!(err.contains("gzip") && err.contains("checksum does not match"), "{err}");
+        }
+        let mut named = gzip(&data, 2 | 8);
+        named[12] ^= 1;
+        assert!(inflate_gzip_into(&named, &mut out).unwrap_err().to_string().contains("header's checksum"));
+        assert!(inflate_gzip_into(&good, &mut out[..100]).unwrap_err().to_string().contains("more than 100"));
     }
 
     /// A stream cut short, or whose checksum does not match, is an error, as

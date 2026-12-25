@@ -515,7 +515,7 @@ fn decode_one_into(codec: &BytesCodec, data: &[u8], out: &mut [u8], budget: usiz
         BytesCodec::Blosc(_) => petunia_blosc::decode_into_split(data, out, budget).map_err(Error::decode)?,
         BytesCodec::Zstd { .. } => zstd_all(data, out)?,
         BytesCodec::Zlib { .. } => petunia_codec::deflate::inflate_zlib_into(data, out)?,
-        BytesCodec::Gzip { .. } => petunia_codec::deflate::inflate_raw_into(gzip_body(data)?, out)?,
+        BytesCodec::Gzip { .. } => petunia_codec::deflate::inflate_gzip_into(data, out)?,
         BytesCodec::Crc32c => {
             let body = strip_crc32c(data)?;
             if body.len() != n {
@@ -566,36 +566,12 @@ fn decode_one_to_vec(codec: &BytesCodec, data: &[u8], n: usize) -> Result<Vec<u8
         }
         BytesCodec::Gzip { .. } => {
             let mut out = vec![0u8; limit];
-            let len = petunia_codec::deflate::inflate_raw_into(gzip_body(data)?, &mut out)?;
+            let len = petunia_codec::deflate::inflate_gzip_into(data, &mut out)?;
             out.truncate(len);
             out
         }
         BytesCodec::Crc32c => strip_crc32c(data)?.to_vec(),
     })
-}
-
-/// The deflate stream of a one-member gzip value (RFC 1952), past its header.
-fn gzip_body(data: &[u8]) -> Result<&[u8]> {
-    let bad = |why: &str| Error::InvalidFormat(format!("zarr gzip: {why}"));
-    if data.len() < 18 || data[0] != 0x1f || data[1] != 0x8b || data[2] != 8 {
-        return Err(bad("not a gzip member"));
-    }
-    let flags = data[3];
-    let mut at = 10usize;
-    if flags & 4 != 0 {
-        let xlen = usize::from(u16::from_le_bytes([data[at], *data.get(at + 1).ok_or_else(|| bad("short header"))?]));
-        at += 2 + xlen;
-    }
-    for bit in [8u8, 16] {
-        if flags & bit != 0 {
-            let end = data.get(at..).and_then(|d| d.iter().position(|&b| b == 0)).ok_or_else(|| bad("unterminated name"))?;
-            at += end + 1;
-        }
-    }
-    if flags & 2 != 0 {
-        at += 2;
-    }
-    data.get(at..data.len().saturating_sub(8)).filter(|b| !b.is_empty()).ok_or_else(|| bad("short member"))
 }
 
 /// One bytes-to-bytes codec's encode of `data`.
@@ -875,12 +851,33 @@ mod tests {
     }
 
     #[test]
-    fn gzip_members_lose_their_header() {
-        let mut member = vec![0x1f, 0x8b, 8, 8, 0, 0, 0, 0, 0, 3];
-        member.extend_from_slice(b"name\0");
-        member.extend_from_slice(&[3, 0]);
-        member.extend_from_slice(&[0; 8]);
-        assert_eq!(gzip_body(&member).unwrap(), [3, 0]);
-        assert!(gzip_body(&[0x1f, 0x8b, 7]).is_err());
+    fn a_chunk_that_does_not_match_its_checksum_is_refused() {
+        // Every codec that stores one, alone and with another after it. A
+        // flipped bit is an error, or changes nothing: a gzip header has
+        // fields that do not matter.
+        let elements: Vec<u8> = (0..2048u32).map(|i| (i / 40 % 50) as u8 + (((i * i) >> 9) & 3) as u8).collect();
+        for bytes in [
+            vec![BytesCodec::Zstd { level: 3, checksum: true }],
+            vec![BytesCodec::Gzip { level: 6 }],
+            vec![BytesCodec::Crc32c],
+            vec![BytesCodec::Zstd { level: 3, checksum: true }, BytesCodec::Gzip { level: 1 }],
+            vec![BytesCodec::Gzip { level: 6 }, BytesCodec::Zstd { level: 3, checksum: true }],
+        ] {
+            let chain = CodecChain { transpose: None, to_bytes: ToBytes::Bytes(None), bytes };
+            let good = chain.encode(&elements, DataType::UInt8).unwrap();
+            let mut back = vec![0u8; elements.len()];
+            chain.decode(&good, &[2048], DataType::UInt8, &mut back).unwrap();
+            assert_eq!(back, elements, "{:?}", chain.bytes);
+            let mut refused = 0;
+            for at in 0..good.len() {
+                let mut bad = good.clone();
+                bad[at] ^= 1 << (at % 8);
+                match chain.decode(&bad, &[2048], DataType::UInt8, &mut back) {
+                    Ok(()) => assert!(back == elements, "{:?}, byte {at}", chain.bytes),
+                    Err(_) => refused += 1,
+                }
+            }
+            assert!(refused + 20 > good.len(), "{:?}: {refused} of {} refused", chain.bytes, good.len());
+        }
     }
 }

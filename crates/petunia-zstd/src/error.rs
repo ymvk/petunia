@@ -44,6 +44,13 @@ pub enum Error {
         /// What the blocks produced, as far as decoding went.
         decoded: u64,
     },
+    /// The content does not hash to the checksum stored after it.
+    ChecksumMismatch {
+        /// The low half of the content's XXH64, as the frame states it.
+        stored: u32,
+        /// What the decoded content gives.
+        computed: u32,
+    },
     /// Malformed data, with what was wrong.
     Corrupt(&'static str),
 }
@@ -65,6 +72,9 @@ impl fmt::Display for Error {
             }
             Error::ContentSizeMismatch { declared, decoded } => {
                 write!(f, "zstd: the frame declares {declared} bytes but its blocks produce {decoded}")
+            }
+            Error::ChecksumMismatch { stored, computed } => {
+                write!(f, "zstd: the content's checksum is {computed:#010x}, and the frame states {stored:#010x}")
             }
             Error::Corrupt(what) => write!(f, "zstd: corrupt data ({what})"),
         }

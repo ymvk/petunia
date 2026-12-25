@@ -24,6 +24,13 @@ pub(crate) trait Output {
     /// Copy `src` in; `self` is exactly as long.
     fn put(&mut self, src: &[u8]);
     fn fill_byte(&mut self, byte: u8);
+    /// The first `n` bytes.
+    ///
+    /// # Safety
+    ///
+    /// They have been written.
+    #[allow(unsafe_code)]
+    unsafe fn written(&self, n: usize) -> &[u8];
 }
 
 impl Output for [u8] {
@@ -36,6 +43,11 @@ impl Output for [u8] {
     #[inline(always)]
     fn fill_byte(&mut self, byte: u8) {
         self.fill(byte);
+    }
+    #[inline(always)]
+    #[allow(unsafe_code)]
+    unsafe fn written(&self, n: usize) -> &[u8] {
+        &self[..n]
     }
 }
 
@@ -50,6 +62,12 @@ impl Output for [MaybeUninit<u8>] {
     #[inline(always)]
     fn fill_byte(&mut self, byte: u8) {
         self.fill(MaybeUninit::new(byte));
+    }
+    #[inline(always)]
+    #[allow(unsafe_code)]
+    unsafe fn written(&self, n: usize) -> &[u8] {
+        // SAFETY: the caller's.
+        unsafe { self[..n].assume_init_ref() }
     }
 }
 

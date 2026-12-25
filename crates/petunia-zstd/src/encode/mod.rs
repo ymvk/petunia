@@ -20,7 +20,6 @@ pub(crate) mod block;
 mod fse;
 mod huffman;
 pub(crate) mod matcher;
-mod xxh64;
 
 use matcher::{Matcher, Params, Seq};
 use std::cell::Cell;
@@ -122,7 +121,7 @@ pub fn encode_into(input: &[u8], level: i32, checksum: bool, out: &mut Vec<u8>) 
     }
     let _ = BUFFERS.try_with(|b| b.set((seqs, lits)));
     if checksum {
-        out.extend_from_slice(&(xxh64::xxh64(input) as u32).to_le_bytes());
+        out.extend_from_slice(&(crate::xxh64::xxh64(input) as u32).to_le_bytes());
     }
 }
 

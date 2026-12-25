@@ -26,8 +26,8 @@
 //! compressed blocks; raw, RLE, Huffman and treeless literals in one or four
 //! streams; FSE sequence tables in predefined, RLE, compressed and repeat
 //! modes; and repeat offsets. A frame that names a dictionary is refused with
-//! [`Error::DictionaryUnsupported`]. A content checksum is read past but not
-//! verified.
+//! [`Error::DictionaryUnsupported`]. A frame with a content checksum is hashed as
+//! it decodes, and refused with [`Error::ChecksumMismatch`] when the two differ.
 //!
 //! # Encoding
 //!
@@ -70,6 +70,7 @@ mod relay;
 mod sequences;
 mod spare;
 mod tables;
+mod xxh64;
 
 pub use encode::{LEVELS, encode, encode_into};
 pub use error::Error;
@@ -78,6 +79,7 @@ pub use frame::{FrameHeader, Header, header};
 use copy::Output;
 use huffman::Huffman;
 use sequences::Sequences;
+use xxh64::Hasher;
 
 /// What decoding one frame consumed and produced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,8 +112,8 @@ impl Decoder {
         Decoder { huf: Huffman::new(), seq: Sequences::new(), lits: Vec::new(), checksum: None }
     }
 
-    /// The content checksum stored after the last frame decoded, when the
-    /// frame had one. It is read, not verified.
+    /// The content checksum of the last frame decoded, when it had one. The
+    /// decode has checked it.
     pub fn stored_checksum(&self) -> Option<u32> {
         self.checksum
     }
@@ -196,20 +198,33 @@ impl Decoder {
     {
         let mut ip = h.len;
         let mut pos = 0;
+        let mut hash = h.has_checksum.then(Hasher::new);
         loop {
-            match self.block(h, input, &mut ip, out, &mut pos) {
-                Ok(true) => break,
-                Ok(false) => {}
+            let last = match self.block(h, input, &mut ip, out, &mut pos) {
+                Ok(last) => last,
                 Err(Error::TargetTooSmall) if h.content_size.is_some() => {
                     return Err(mismatch(h, pos));
                 }
                 Err(e) => return Err(e),
+            };
+            if let Some(hash) = &mut hash {
+                // SAFETY: the blocks so far wrote every byte before `pos`.
+                #[allow(unsafe_code)]
+                hash.advance(unsafe { out.written(pos) });
+            }
+            if last {
+                break;
             }
         }
         if h.content_size.is_some_and(|n| n != pos as u64) {
             return Err(mismatch(h, pos));
         }
-        ip = self.read_checksum(h, input, ip)?;
+        if let Some(hash) = hash {
+            // SAFETY: as above.
+            #[allow(unsafe_code)]
+            let content = unsafe { out.written(pos) };
+            ip = self.check(hash.finish(content), input, ip)?;
+        }
         Ok(Decoded { consumed: ip, written: pos })
     }
 
@@ -227,11 +242,11 @@ impl Decoder {
         let mut ip = h.len;
         let mut pos = 0;
         let room = h.block_max() + 4096;
+        let mut hash = h.has_checksum.then(Hasher::new);
         loop {
             let want = (pos + room).min(limit);
-            match spare::block_growing(self, h, input, &mut ip, out, start, want, &mut pos) {
-                Ok(true) => break,
-                Ok(false) => {}
+            let last = match spare::block_growing(self, h, input, &mut ip, out, start, want, &mut pos) {
+                Ok(last) => last,
                 // With the full room a block that overflows is over the
                 // block maximum; with less, the limit cut the room short.
                 Err(Error::TargetTooSmall) if want == pos + room => {
@@ -241,17 +256,29 @@ impl Decoder {
                     return Err(Error::LimitExceeded { needed: (pos + room) as u64, limit });
                 }
                 Err(e) => return Err(e),
+            };
+            if let Some(hash) = &mut hash {
+                hash.advance(&out[start..]);
+            }
+            if last {
+                break;
             }
         }
-        self.read_checksum(h, input, ip)
+        match hash {
+            Some(hash) => self.check(hash.finish(&out[start..]), input, ip),
+            None => Ok(ip),
+        }
     }
 
-    fn read_checksum(&mut self, h: &FrameHeader, input: &[u8], ip: usize) -> Result<usize, Error> {
-        if !h.has_checksum {
-            return Ok(ip);
-        }
+    /// Hold the content's `hash` to the checksum at `ip`, and return where the
+    /// frame ends.
+    fn check(&mut self, hash: u64, input: &[u8], ip: usize) -> Result<usize, Error> {
         let b = input.get(ip..ip + 4).ok_or(Error::Truncated("content checksum"))?;
-        self.checksum = Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+        let (stored, computed) = (u32::from_le_bytes([b[0], b[1], b[2], b[3]]), hash as u32);
+        if stored != computed {
+            return Err(Error::ChecksumMismatch { stored, computed });
+        }
+        self.checksum = Some(stored);
         Ok(ip + 4)
     }
 
@@ -451,6 +478,103 @@ mod tests {
 
     fn fnv1a(b: &[u8]) -> u64 {
         b.iter().fold(0xCBF2_9CE4_8422_2325, |h, &x| (h ^ u64::from(x)).wrapping_mul(0x0100_0000_01B3))
+    }
+
+    /// A frame of stored blocks with a checksum, which declares its size or
+    /// not.
+    fn stored_frame(content: &[u8], block: usize, sized: bool) -> Vec<u8> {
+        let mut f = MAGIC.to_vec();
+        if sized {
+            f.push(0x84);
+            f.push(0x38);
+            f.extend_from_slice(&(content.len() as u32).to_le_bytes());
+        } else {
+            f.extend_from_slice(&[0x04, 0x38]);
+        }
+        let blocks = content.len().div_ceil(block).max(1);
+        for k in 0..blocks {
+            let part = &content[(k * block).min(content.len())..((k + 1) * block).min(content.len())];
+            f.extend_from_slice(&(((part.len() as u32) << 3) | u32::from(k + 1 == blocks)).to_le_bytes()[..3]);
+            f.extend_from_slice(part);
+        }
+        f.extend_from_slice(&(xxh64::xxh64(content) as u32).to_le_bytes());
+        f
+    }
+
+    /// What every entry point makes of `frame`, which holds up to `room` bytes.
+    fn every_way(frame: &[u8], room: usize) -> [Result<Vec<u8>, Error>; 4] {
+        let mut dec = Decoder::new();
+        let mut slice = vec![0; room];
+        let by_slice = dec.decode_frame(frame, &mut slice).map(|d| {
+            assert_eq!(d.consumed, frame.len());
+            slice[..d.written].to_vec()
+        });
+        let mut kept = b"before".to_vec();
+        let by_vec = dec.decode_frame_to_vec(frame, &mut kept, room);
+        assert!(by_vec.is_ok() || kept == b"before", "an error leaves the vector as it was");
+        let mut all = vec![0; room];
+        [
+            by_slice,
+            by_vec.map(|_| kept[6..].to_vec()),
+            decode_all(frame, &mut all).map(|n| all[..n].to_vec()),
+            decode_to_vec(frame, room),
+        ]
+    }
+
+    #[test]
+    fn a_frame_that_does_not_match_its_checksum_is_refused() {
+        let content: Vec<u8> = (0..1000u32).map(|i| ((i * i) >> 5) as u8).collect();
+        for sized in [true, false] {
+            for block in [1000, 333, 64] {
+                let good = stored_frame(&content, block, sized);
+                for got in every_way(&good, 1100) {
+                    assert_eq!(got.as_ref(), Ok(&content), "blocks of {block}, sized {sized}");
+                }
+                // Any bit of a block's content or of the checksum.
+                let first = if sized { 13 } else { 9 };
+                for at in (first..first + block).step_by(5).chain(good.len() - 4..good.len()) {
+                    let mut bad = good.clone();
+                    bad[at] ^= 1 << (at % 8);
+                    for got in every_way(&bad, 1100) {
+                        assert!(matches!(got, Err(Error::ChecksumMismatch { .. })), "byte {at}, blocks of {block}, sized {sized}: {got:?}");
+                    }
+                }
+                for cut in 1..=4 {
+                    for got in every_way(&good[..good.len() - cut], 1100) {
+                        assert_eq!(got, Err(Error::Truncated("content checksum")));
+                    }
+                }
+            }
+            let empty = stored_frame(&[], 1, sized);
+            assert!(every_way(&empty, 10).iter().all(|got| got.as_deref() == Ok(&[])));
+        }
+    }
+
+    #[test]
+    fn no_flipped_bit_of_a_checked_frame_changes_what_it_decodes_to() {
+        // Coded blocks, where a flip often leaves a stream that decodes. A
+        // flip may still land where it changes nothing.
+        let mut x = 1u32;
+        let content: Vec<u8> = (0..6000u32)
+            .map(|i| {
+                x = x.wrapping_mul(0x915F_77F5).wrapping_add(1);
+                (i / 50 % 90) as u8 + (x >> 29) as u8
+            })
+            .collect();
+        let good = encode(&content, 3, true);
+        assert!(good.len() < 5000, "coded, not stored");
+        let step = if cfg!(miri) { 97 } else { 1 };
+        let mut caught = 0;
+        for at in (0..good.len()).step_by(step) {
+            let mut bad = good.clone();
+            bad[at] ^= 1 << (at % 8);
+            match decode_to_vec(&bad, 1 << 20) {
+                Ok(got) => assert!(got == content, "byte {at}"),
+                Err(Error::ChecksumMismatch { .. }) => caught += 1,
+                Err(_) => {}
+            }
+        }
+        assert!(cfg!(miri) || caught > good.len() / 2, "the checksum caught {caught} of {}", good.len());
     }
 
     #[test]
