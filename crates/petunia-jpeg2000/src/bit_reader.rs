@@ -130,6 +130,22 @@ impl<'a> BitReader<'a> {
         Ok(bit)
     }
 
+    /// The number of zero bits before the next one bit, all of them read.
+    pub fn zeros_before_one(&mut self) -> Result<u32> {
+        let mut n = 0;
+        loop {
+            // `buf` holds nothing but zeros past its `bit_count` bits.
+            if self.buf != 0 {
+                let run = self.buf.leading_zeros();
+                self.buf = self.buf << run << 1;
+                self.bit_count -= run as u8 + 1;
+                return Ok(n + run);
+            }
+            n += u32::from(self.bit_count);
+            self.load_next_byte()?;
+        }
+    }
+
     /// Read `n` bits into a `u32` (MSB of the first bit read ends up as the
     /// most-significant bit of the result).
     ///

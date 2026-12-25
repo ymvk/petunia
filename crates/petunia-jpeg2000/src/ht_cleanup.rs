@@ -244,6 +244,45 @@ impl<'a> Packer<'a> {
         self.acc = if self.n == 0 { 0 } else { v >> (64 - self.n) };
     }
 
+    /// The `bits` bits of `v`, 1 to 64, with none set above them.
+    #[inline(always)]
+    fn put_long(&mut self, v: u64, bits: u32) {
+        self.out[self.at..self.at + 8].copy_from_slice(&(self.acc | v << self.n).to_le_bytes());
+        let n = self.n + bits;
+        // What the store left out when all 64 bits of it are full, else the byte it stopped in.
+        self.acc = if n >= 64 { v >> 1 >> (63 - self.n) } else { (self.acc | v << self.n) >> (n & 56) };
+        self.at += n as usize / 8;
+        self.n = n % 8;
+    }
+
+    /// Whole bytes of `src` from `pos` on, sixteen at a time up to the first sixteen that hold an 0xFF; returns how many.
+    /// The eight bytes before `pos` were the last put, so each output byte is two neighbouring input bytes, shifted.
+    #[inline(always)]
+    fn put_run(&mut self, src: &[u8], pos: usize) -> usize {
+        let n = self.n;
+        let (now, before) = (&src[pos..], &src[pos - 8..]);
+        let out = &mut self.out[self.at..];
+        let mut done = 0;
+        for ((a, b), o) in
+            now.as_chunks::<16>().0.iter().zip(before[..].as_chunks::<16>().0).zip(out.as_chunks_mut::<16>().0)
+        {
+            if a.iter().fold(0, |m, &v| v.max(m)) == 0xFF {
+                break;
+            }
+            let word = |s: &[u8; 16], k: usize| u64::from_le_bytes(s[k..k + 8].try_into().unwrap());
+            let (w0, w1, z) = (word(a, 0), word(a, 8), word(b, 0));
+            let r = [w0 << n | z >> 1 >> (63 - n), w1 << n | w0 >> 1 >> (63 - n)];
+            o[..8].copy_from_slice(&r[0].to_le_bytes());
+            o[8..].copy_from_slice(&r[1].to_le_bytes());
+            done += 16;
+        }
+        if done > 0 {
+            self.at += done;
+            self.acc = u64::from(now[done - 1]) << n >> 8;
+        }
+        done
+    }
+
     fn bits(&self) -> u64 {
         self.at as u64 * 8 + u64::from(self.n)
     }
@@ -264,30 +303,44 @@ impl<'a> Packer<'a> {
 #[inline(never)]
 fn unstuff_magsgn(dcup: &[u8], pcup: usize, out: &mut Vec<u8>) -> (u64, usize) {
     let mut p = Packer::new(out, pcup + PAD + 16);
-    let mut last = 0u32;
+    let src = &dcup[..pcup];
     let mut pos = 0;
+    // Whether the last byte was 0xFF, after which a byte holds seven bits.
+    let mut short = false;
     let readable = loop {
-        if last != 0xFF && pos + 8 <= pcup {
-            let word = u64::from_le_bytes(dcup[pos..pos + 8].try_into().unwrap());
-            if !has_byte(word, 0xFF) {
-                p.put64(word);
-                last = u32::from(dcup[pos + 7]);
-                pos += 8;
-                continue;
+        let Some(word) = src.get(pos..pos + 8) else {
+            // The last bytes one at a time, then the 0xFF past them.
+            let bits = if short { 7 } else { 8 };
+            let Some(&byte) = src.get(pos) else {
+                p.put((1 << bits) - 1, bits);
+                break p.bits();
+            };
+            if u32::from(byte) >> bits != 0 {
+                break p.bits();
             }
-        }
-        let bits = if last == 0xFF { 7 } else { 8 };
-        if pos == pcup {
-            p.put((1 << bits) - 1, bits);
+            p.put(u32::from(byte), bits);
+            short = byte == 0xFF;
+            pos += 1;
+            continue;
+        };
+        let word = u64::from_le_bytes(word.try_into().unwrap());
+        if short && word & 0x80 != 0 {
             break p.bits();
         }
-        let byte = u32::from(dcup[pos]);
-        if byte >> bits != 0 {
-            break p.bits();
+        // The bytes up to the word's first 0xFF, that one included, less the stuffed bit.
+        let ff = (!word).wrapping_sub(0x0101_0101_0101_0101) & word & 0x8080_8080_8080_8080;
+        let (v, gone) = if short { (word & 0x7F | word >> 8 << 7, 1) } else { (word, 0) };
+        if ff == 0 {
+            p.put_long(v, 64 - gone);
+            pos += 8;
+            short = false;
+            pos += p.put_run(src, pos);
+        } else {
+            let n = ff.trailing_zeros() + 1;
+            p.put_long(v & (u64::MAX >> (64 - n) >> gone), n - gone);
+            pos += n as usize / 8;
+            short = true;
         }
-        p.put(byte, bits);
-        last = byte;
-        pos += 1;
     };
     (readable, p.end_with_ones())
 }
@@ -1118,6 +1171,78 @@ fn pair_with(
                 Err(e) => Err(e),
             };
             [Ok(first), second]
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unstuff_magsgn_by_bytes(dcup: &[u8], pcup: usize, out: &mut Vec<u8>) -> (u64, usize) {
+        let mut p = Packer::new(out, pcup + PAD + 16);
+        let mut last = 0u32;
+        let mut pos = 0;
+        let readable = loop {
+            if last != 0xFF && pos + 8 <= pcup {
+                let word = u64::from_le_bytes(dcup[pos..pos + 8].try_into().unwrap());
+                if !has_byte(word, 0xFF) {
+                    p.put64(word);
+                    last = u32::from(dcup[pos + 7]);
+                    pos += 8;
+                    continue;
+                }
+            }
+            let bits = if last == 0xFF { 7 } else { 8 };
+            if pos == pcup {
+                p.put((1 << bits) - 1, bits);
+                break p.bits();
+            }
+            let byte = u32::from(dcup[pos]);
+            if byte >> bits != 0 {
+                break p.bits();
+            }
+            p.put(byte, bits);
+            last = byte;
+            pos += 1;
+        };
+        (readable, p.end_with_ones())
+    }
+
+    #[test]
+    fn unstuffing_by_runs_is_unstuffing_by_bytes() {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for round in 0..200_000 {
+            let len = (next() % if round % 8 == 0 { 400 } else { 60 }) as usize;
+            // Streams thick with the bytes the stuffing turns on, most of them legal: no byte over 0x7F after an 0xFF.
+            let few = next() % 4;
+            let legal = next() % 8 != 0;
+            let mut d: Vec<u8> = (0..len)
+                .map(|_| {
+                    let r = next();
+                    if few != 0 && r % (4 << few) == 0 {
+                        [0xFF, 0x7F, 0xFE, 0x80][(r >> 32) as usize % 4]
+                    } else {
+                        (r >> 40) as u8
+                    }
+                })
+                .collect();
+            if legal {
+                for i in 1..len {
+                    if d[i - 1] == 0xFF {
+                        d[i] &= 0x7F;
+                    }
+                }
+            }
+            let (mut a, mut b) = (vec![0xAA; 7], vec![0x55; 3]);
+            let (ra, rb) = (unstuff_magsgn(&d, len, &mut a), unstuff_magsgn_by_bytes(&d, len, &mut b));
+            assert_eq!((ra, &a[..ra.1]), (rb, &b[..rb.1]), "{d:02x?}");
         }
     }
 }

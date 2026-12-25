@@ -6,32 +6,44 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! Lossy WebP (VP8) reconstruction kernels: the inverse transform of a 4x4
-//! block added to its prediction, the loop filter across an edge, and the
-//! conversion of the decoded planes to RGB.
+//! Lossy WebP (VP8) reconstruction kernels: the inverse transform of 4x4
+//! blocks, the prediction of 4x4 luma subblocks, the loop filter across an
+//! edge, and the conversion of the decoded planes to RGB.
 //!
 //! # Inverse transform
 //!
 //! The transform multiplies by `sqrt(2) cos(pi/8)` and `sqrt(2) sin(pi/8)`;
 //! `scale(x, k)` takes `x` times `1 + k / 2^16` with the two constants below.
-//! The arithmetic runs in 16-bit lanes that wrap. For the coefficients a valid stream holds this is exactly the
-//! format's 32-bit transform; for a damaged one every path here still gives
-//! the same pixels. The columns are transformed first, then the rows, with a
-//! transpose between; the rounding is folded into the first coefficient, and
-//! each sum is added to its pixel and clamped to a byte. SSE2 (always present
-//! on x86_64) and NEON do a block in a few dozen instructions; elsewhere the
-//! scalar form does it.
+//! The arithmetic runs in 16-bit lanes that wrap. For the coefficients a valid
+//! stream holds this is exactly the format's 32-bit transform; for a damaged
+//! one every path here still gives the same pixels. The columns are
+//! transformed first, then the rows, with a transpose between; the rounding is
+//! folded into the first coefficient. Four blocks go at once, and their
+//! residuals come out as two byte arrays, what they add to a pixel and what
+//! they take off, so that adding them is two saturating operations.
+//!
+//! # Subblock prediction
+//!
+//! [`predict_subblocks`] predicts a macroblock's 16 luma subblocks one after
+//! the other, each from the reconstructed pixels of those before it. Every
+//! directional mode picks its pixels from the same few averages along the
+//! subblock's edge, so a mode is a set of table lookups (`source` says which)
+//! and there is no branch on it.
 //!
 //! # Colour
 //!
-//! [`yuv_to_rgb`] and [`yuv_to_rgba`] convert a row of luma and full-width
-//! chroma to packed red, green and blue. The matrix is BT.601's for
-//! studio-range luma; its weights are integers over 2^14, and each sample
-//! times weight is cut to 8 fractional bits before the sums, which is the
-//! rounding the output must match byte for byte. The vector forms keep those
-//! products in 16-bit lanes, exactly: x86 multiplies the sample, moved up a
-//! byte, and keeps the upper 16 bits; NEON splits each weight into its two
-//! bytes.
+//! [`halves_to_rgb`] and [`halves_to_rgba`] convert a row of luma, and chroma
+//! at half its size, to packed red, green and blue. Each output row takes its
+//! chroma from the two nearest chroma rows, the nearer weighted three times
+//! the farther, and across the row from the two nearest chroma columns
+//! likewise: weights 9, 3, 3 and 1 in sixteenths. That is what the format's
+//! reference decoder does by default, so the output matches it byte for byte.
+//! The matrix is BT.601's for studio-range luma; its weights are integers over
+//! 2^14, and each sample times weight is cut to 8 fractional bits before the
+//! sums, which is the rounding the output must match. The vector forms keep
+//! those products in 16-bit lanes, exactly: x86 multiplies the sample, moved
+//! up a byte, and keeps the upper 16 bits; NEON splits each weight into its
+//! two bytes.
 //!
 //! # Loop filter
 //!
@@ -56,338 +68,874 @@ const SIN_LESS_ONE: i16 = -30068;
 /// every one of the 16 sums once.
 const ROUNDING: i16 = 4;
 
-/// Add the inverse transform of `coeffs` (raster order) to the 4x4 pixels at
-/// `dst[at..]`, rows `stride` apart.
-///
-/// # Panics
-///
-/// When the block reaches past the end of `dst`.
-pub fn idct_add(coeffs: &[i16; 16], dst: &mut [u8], at: usize, stride: usize) {
-    // Checked, so no stride wraps the bound into range.
-    let last = stride.checked_mul(3).and_then(|s| s.checked_add(at)).and_then(|s| s.checked_add(4));
-    assert!(last.is_some_and(|last| last <= dst.len()), "block reaches past the output");
-    #[cfg(all(target_arch = "x86_64", not(petunia_force_scalar)))]
-    {
-        // SAFETY: SSE2 is part of the x86_64 baseline, and the four rows of four
-        // bytes lie inside `dst`, checked above.
-        unsafe { idct_add_sse2(coeffs, dst.as_mut_ptr().add(at), stride) };
-    }
-    #[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
-    {
-        // SAFETY: NEON is part of the aarch64 baseline, and the four rows of
-        // four bytes lie inside `dst`, checked above.
-        unsafe { idct_add_neon(coeffs, dst.as_mut_ptr().add(at), stride) };
-    }
-    #[cfg(any(not(any(target_arch = "x86_64", target_arch = "aarch64")), petunia_force_scalar))]
-    idct_add_scalar(coeffs, dst, at, stride);
+/// The residuals four 4x4 blocks of coefficients stand for, each block and its residuals in raster order: what they add to
+/// a pixel in `more` and what they take off in `less`, cut to a byte, which leaves the sum with any pixel as it was once
+/// that is cut to a byte too.
+pub fn residuals_of_blocks(blocks: &[i16; 64], more: &mut [u8; 64], less: &mut [u8; 64]) {
+    residuals::<false>(blocks, more, less);
 }
 
-/// The high half of a 16-bit product.
-#[inline(always)]
-fn mul_hi(x: i16, k: i16) -> i16 {
-    ((i32::from(x) * i32::from(k)) >> 16) as i16
+/// As [`residuals_of_blocks`] with the residuals of all four in the raster order of the eight-pixel square they make.
+pub fn residuals_of_square(blocks: &[i16; 64], more: &mut [u8; 64], less: &mut [u8; 64]) {
+    residuals::<true>(blocks, more, less);
+}
+
+fn residuals<const SQUARE: bool>(blocks: &[i16; 64], more: &mut [u8; 64], less: &mut [u8; 64]) {
+    #[cfg(all(target_arch = "x86_64", not(petunia_force_scalar)))]
+    if std::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 checked above.
+        unsafe { residuals_avx2::<SQUARE>(blocks, more, less) };
+    } else {
+        // SAFETY: SSE2 is part of the x86_64 baseline.
+        unsafe { residuals_sse2::<SQUARE>(blocks, more, less) };
+    }
+    #[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
+    // SAFETY: NEON is part of the aarch64 baseline.
+    unsafe {
+        residuals_neon::<SQUARE>(blocks, more, less)
+    };
+    #[cfg(any(not(any(target_arch = "x86_64", target_arch = "aarch64")), petunia_force_scalar))]
+    residuals_scalar::<SQUARE>(blocks, more, less);
 }
 
 /// `x` times `1 + less_one / 2^16`.
+#[cfg(any(test, not(any(target_arch = "x86_64", target_arch = "aarch64")), petunia_force_scalar))]
 #[inline(always)]
 fn scale(x: i16, less_one: i16) -> i16 {
-    x.wrapping_add(mul_hi(x, less_one))
-}
-
-/// One pass over four lanes: `x0..x3` are the inputs in order.
-#[inline(always)]
-fn pass(x0: [i16; 4], x1: [i16; 4], x2: [i16; 4], x3: [i16; 4]) -> [[i16; 4]; 4] {
-    let mut out = [[0i16; 4]; 4];
-    for i in 0..4 {
-        let (sum, diff) = (x0[i].wrapping_add(x2[i]), x0[i].wrapping_sub(x2[i]));
-        let near = scale(x1[i], SIN_LESS_ONE).wrapping_sub(scale(x3[i], COS_LESS_ONE));
-        let far = scale(x1[i], COS_LESS_ONE).wrapping_add(scale(x3[i], SIN_LESS_ONE));
-        out[0][i] = sum.wrapping_add(far);
-        out[1][i] = diff.wrapping_add(near);
-        out[2][i] = diff.wrapping_sub(near);
-        out[3][i] = sum.wrapping_sub(far);
-    }
-    out
-}
-
-#[inline(always)]
-fn transpose(m: [[i16; 4]; 4]) -> [[i16; 4]; 4] {
-    let mut t = [[0i16; 4]; 4];
-    for (r, row) in m.iter().enumerate() {
-        for (c, &v) in row.iter().enumerate() {
-            t[c][r] = v;
-        }
-    }
-    t
+    x.wrapping_add(((i32::from(x) * i32::from(less_one)) >> 16) as i16)
 }
 
 /// The scalar form, also the reference the vector forms are checked against.
-pub fn idct_add_scalar(coeffs: &[i16; 16], dst: &mut [u8], at: usize, stride: usize) {
-    let row = |k: usize| [coeffs[4 * k], coeffs[4 * k + 1], coeffs[4 * k + 2], coeffs[4 * k + 3]];
-    let mut first = row(0);
-    first[0] = first[0].wrapping_add(ROUNDING);
-    let [c0, c1, c2, c3] = transpose(pass(first, row(1), row(2), row(3)));
-    let out = transpose(pass(c0, c1, c2, c3));
-    for (r, o) in out.iter().enumerate() {
-        let px = &mut dst[at + r * stride..at + r * stride + 4];
-        for (p, &v) in px.iter_mut().zip(o) {
-            *p = i16::from(*p).wrapping_add(v >> 3).clamp(0, 255) as u8;
+#[cfg(any(test, not(any(target_arch = "x86_64", target_arch = "aarch64")), petunia_force_scalar))]
+fn residuals_scalar<const SQUARE: bool>(blocks: &[i16; 64], more: &mut [u8; 64], less: &mut [u8; 64]) {
+    // One dimension over the four rows of a block, transposed on the way out, so that twice is the whole transform.
+    let pass = |m: [i16; 16]| -> [i16; 16] {
+        let mut out = [0; 16];
+        for c in 0..4 {
+            let [x0, x1, x2, x3] = [m[c], m[4 + c], m[8 + c], m[12 + c]];
+            let (sum, diff) = (x0.wrapping_add(x2), x0.wrapping_sub(x2));
+            let near = scale(x1, SIN_LESS_ONE).wrapping_sub(scale(x3, COS_LESS_ONE));
+            let far = scale(x1, COS_LESS_ONE).wrapping_add(scale(x3, SIN_LESS_ONE));
+            out[4 * c..4 * c + 4].copy_from_slice(&[
+                sum.wrapping_add(far),
+                diff.wrapping_add(near),
+                diff.wrapping_sub(near),
+                sum.wrapping_sub(far),
+            ]);
+        }
+        out
+    };
+    for (b, &block) in blocks.as_chunks::<16>().0.iter().enumerate() {
+        let mut block = block;
+        block[0] = block[0].saturating_add(ROUNDING);
+        for (i, v) in pass(pass(block)).into_iter().enumerate() {
+            let at = if SQUARE { 32 * (b / 2) + 4 * (b % 2) + 8 * (i / 4) + i % 4 } else { 16 * b + i };
+            (more[at], less[at]) = ((v >> 3).clamp(0, 255) as u8, -(v >> 3).clamp(-255, 0) as u8);
         }
     }
 }
 
-/// # Safety
-///
-/// `dst` must be valid for four rows of four bytes, `stride` apart.
+/// The transform on x86_64 for any register width. Each 16-byte lane works on two blocks of its own, `a` and `b`, held as
+/// two rows a register: `[a01, a23, b01, b23]`. The bytes to add come back in the first two registers, those to take off in
+/// the last two: `a` then `b`, or the top four rows of the square they make and the low four.
 #[cfg(all(target_arch = "x86_64", not(petunia_force_scalar)))]
-#[target_feature(enable = "sse2")]
-unsafe fn idct_add_sse2(coeffs: &[i16; 16], dst: *mut u8, stride: usize) {
-    use std::arch::x86_64::*;
-    let (cos, sin) = (_mm_set1_epi16(COS_LESS_ONE), _mm_set1_epi16(SIN_LESS_ONE));
-    let scale = |x: __m128i, less_one: __m128i| _mm_add_epi16(x, _mm_mulhi_epi16(x, less_one));
-    // One pass on four lanes held in the low halves.
-    let pass = |x0: __m128i, x1: __m128i, x2: __m128i, x3: __m128i| {
-        let (sum, diff) = (_mm_add_epi16(x0, x2), _mm_sub_epi16(x0, x2));
-        let near = _mm_sub_epi16(scale(x1, sin), scale(x3, cos));
-        let far = _mm_add_epi16(scale(x1, cos), scale(x3, sin));
-        [_mm_add_epi16(sum, far), _mm_add_epi16(diff, near), _mm_sub_epi16(diff, near), _mm_sub_epi16(sum, far)]
-    };
-    // Rows of a 4x4 block in the low halves become its columns.
-    let transpose = |m: [__m128i; 4]| {
-        let t01 = _mm_unpacklo_epi16(m[0], m[1]);
-        let t23 = _mm_unpacklo_epi16(m[2], m[3]);
-        let lo = _mm_unpacklo_epi32(t01, t23);
-        let hi = _mm_unpackhi_epi32(t01, t23);
-        [lo, _mm_srli_si128(lo, 8), hi, _mm_srli_si128(hi, 8)]
-    };
-    let p = coeffs.as_ptr();
-    // SAFETY: each load reads four of the 16 coefficients.
-    let rows = unsafe {
-        [
-            _mm_loadl_epi64(p.cast()),
-            _mm_loadl_epi64(p.add(4).cast()),
-            _mm_loadl_epi64(p.add(8).cast()),
-            _mm_loadl_epi64(p.add(12).cast()),
-        ]
-    };
-    let zero = _mm_setzero_si128();
-    // The rounding goes into the first coefficient only.
-    let first = _mm_add_epi16(rows[0], _mm_setr_epi16(ROUNDING, 0, 0, 0, 0, 0, 0, 0));
-    let [c0, c1, c2, c3] = transpose(pass(first, rows[1], rows[2], rows[3]));
-    let out = transpose(pass(c0, c1, c2, c3));
-    for (r, &o) in out.iter().enumerate() {
-        // SAFETY: row `r` of the block is four bytes inside the caller's buffer.
-        unsafe {
-            let at = dst.add(r * stride);
-            let px = _mm_unpacklo_epi8(_mm_cvtsi32_si128(at.cast::<i32>().read_unaligned()), zero);
-            let sum = _mm_packus_epi16(_mm_add_epi16(px, _mm_srai_epi16(o, 3)), zero);
-            at.cast::<i32>().write_unaligned(_mm_cvtsi128_si32(sum));
-        }
-    }
-}
-
-/// # Safety
-///
-/// `dst` must be valid for four rows of four bytes, `stride` apart.
-#[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
-#[target_feature(enable = "neon")]
-unsafe fn idct_add_neon(coeffs: &[i16; 16], dst: *mut u8, stride: usize) {
-    use std::arch::aarch64::*;
-    // `x` plus the high half of its 16-bit product with `less_one`.
-    let scale = |x: int16x4_t, less_one: i16| vadd_s16(x, vshrn_n_s32::<16>(vmull_n_s16(x, less_one)));
-    let pass = |x0: int16x4_t, x1: int16x4_t, x2: int16x4_t, x3: int16x4_t| {
-        let (sum, diff) = (vadd_s16(x0, x2), vsub_s16(x0, x2));
-        let near = vsub_s16(scale(x1, SIN_LESS_ONE), scale(x3, COS_LESS_ONE));
-        let far = vadd_s16(scale(x1, COS_LESS_ONE), scale(x3, SIN_LESS_ONE));
-        [vadd_s16(sum, far), vadd_s16(diff, near), vsub_s16(diff, near), vsub_s16(sum, far)]
-    };
-    let transpose = |m: [int16x4_t; 4]| {
-        let t01 = vtrn_s16(m[0], m[1]);
-        let t23 = vtrn_s16(m[2], m[3]);
-        let lo = vtrn_s32(vreinterpret_s32_s16(t01.0), vreinterpret_s32_s16(t23.0));
-        let hi = vtrn_s32(vreinterpret_s32_s16(t01.1), vreinterpret_s32_s16(t23.1));
-        [
-            vreinterpret_s16_s32(lo.0),
-            vreinterpret_s16_s32(hi.0),
-            vreinterpret_s16_s32(lo.1),
-            vreinterpret_s16_s32(hi.1),
-        ]
-    };
-    let p = coeffs.as_ptr();
-    // SAFETY: each load reads four of the 16 coefficients.
-    let rows = unsafe { [vld1_s16(p), vld1_s16(p.add(4)), vld1_s16(p.add(8)), vld1_s16(p.add(12))] };
-    // The rounding goes into the first coefficient only.
-    let first = vadd_s16(rows[0], vcreate_s16(ROUNDING as u64));
-    let [c0, c1, c2, c3] = transpose(pass(first, rows[1], rows[2], rows[3]));
-    let out = transpose(pass(c0, c1, c2, c3));
-    for (r, &o) in out.iter().enumerate() {
-        // SAFETY: row `r` of the block is four bytes inside the caller's buffer.
-        unsafe {
-            let at = dst.add(r * stride);
-            let px = vreinterpret_u8_u32(vdup_n_u32(at.cast::<u32>().read_unaligned()));
-            let wide = vreinterpretq_s16_u16(vmovl_u8(px));
-            let sum = vqmovun_s16(vaddq_s16(wide, vcombine_s16(vshr_n_s16::<3>(o), vdup_n_s16(0))));
-            at.cast::<u32>().write_unaligned(vget_lane_u32::<0>(vreinterpret_u32_u8(sum)));
-        }
-    }
-}
-
-/// Convert a row of luma `y` and full-width chroma `u`, `v` to packed red,
-/// green, blue in `out`.
-///
-/// # Panics
-///
-/// When `u` or `v` is shorter than `y`, or `out` shorter than `3 * y.len()`.
-pub fn yuv_to_rgb(y: &[u8], u: &[u8], v: &[u8], out: &mut [u8]) {
-    convert::<3>(y, u, v, out, false);
-}
-
-/// As [`yuv_to_rgb`] into four-byte pixels: alpha is set to 255 when
-/// `opaque`, and otherwise left as it is.
-///
-/// # Panics
-///
-/// When `u` or `v` is shorter than `y`, or `out` shorter than `4 * y.len()`.
-pub fn yuv_to_rgba(y: &[u8], u: &[u8], v: &[u8], out: &mut [u8], opaque: bool) {
-    convert::<4>(y, u, v, out, opaque);
-}
-
-fn convert<const N: usize>(y: &[u8], u: &[u8], v: &[u8], out: &mut [u8], opaque: bool) {
-    let n = y.len();
-    let (u, v, out) = (&u[..n], &v[..n], &mut out[..N * n]);
-    let done = yuv_vector::<N>(y, u, v, out, opaque);
-    yuv_scalar::<N>(&y[done..], &u[done..], &v[done..], &mut out[N * done..], opaque);
-}
-
-/// The scalar form, also the reference the vector forms are checked against.
-pub fn yuv_to_rgb_scalar(y: &[u8], u: &[u8], v: &[u8], out: &mut [u8]) {
-    yuv_scalar::<3>(y, u, v, out, false);
-}
-
-/// The scalar form of [`yuv_to_rgba`].
-pub fn yuv_to_rgba_scalar(y: &[u8], u: &[u8], v: &[u8], out: &mut [u8], opaque: bool) {
-    yuv_scalar::<4>(y, u, v, out, opaque);
-}
-
-fn yuv_scalar<const N: usize>(y: &[u8], u: &[u8], v: &[u8], out: &mut [u8], opaque: bool) {
-    let m = |v: u8, c: i32| (i32::from(v) * c) >> 8;
-    let c = |v: i32| (v >> 6).clamp(0, 255) as u8;
-    for (((px, &y), &u), &v) in out.as_chunks_mut::<N>().0.iter_mut().zip(y).zip(u).zip(v) {
-        let luma = m(y, 19077);
-        px[0] = c(luma + m(v, 26149) - 14234);
-        px[1] = c(luma - m(u, 6419) - m(v, 13320) + 8708);
-        px[2] = c(luma + m(u, 33050) - 17685);
-        if N == 4 && opaque {
-            px[3] = 255;
-        }
-    }
-}
-
-/// Convert whole groups of 16 pixels; returns how many pixels were done.
-#[cfg(all(target_arch = "x86_64", not(petunia_force_scalar)))]
-fn yuv_vector<const N: usize>(y: &[u8], u: &[u8], v: &[u8], out: &mut [u8], opaque: bool) -> usize {
-    const BLOCK: usize = 64;
-    let n = y.len() / 16 * 16;
-    let [mut r, mut g, mut b, mut a] = [[0u8; BLOCK]; 4];
-    if opaque {
-        a = [255; BLOCK];
-    }
-    let mut at = 0;
-    while at < n {
-        let len = BLOCK.min(n - at);
-        let (ys, us, vs) = (&y[at..at + len], &u[at..at + len], &v[at..at + len]);
-        for k in (0..len).step_by(16) {
-            let (yk, uk, vk) = (ys[k..k + 16].try_into().unwrap(), us[k..k + 16].try_into().unwrap(), vs[k..k + 16].try_into().unwrap());
-            // SAFETY: SSE2 is part of the x86_64 baseline.
-            let [rk, gk, bk] = unsafe { yuv16_sse2(yk, uk, vk) };
-            r[k..k + 16].copy_from_slice(&rk);
-            g[k..k + 16].copy_from_slice(&gk);
-            b[k..k + 16].copy_from_slice(&bk);
-        }
-        let dst = &mut out[N * at..N * (at + len)];
-        if N == 3 {
-            crate::planar::interleave_u8_3(&r[..len], &g[..len], &b[..len], dst);
-        } else {
-            if !opaque {
-                // Keep the alpha already there; the colour planes are
-                // overwritten, so they serve as scratch.
-                let mut scratch = [[0u8; BLOCK]; 3];
-                let [s0, s1, s2] = &mut scratch;
-                crate::planar::deinterleave_u8_4(dst, &mut s0[..len], &mut s1[..len], &mut s2[..len], &mut a[..len]);
+macro_rules! transform_lanes {
+    ($name:ident, $feature:literal, $reg:ident, $first:expr, $set:ident, $add:ident, $adds:ident, $sub:ident, $mulhi:ident, $sra:ident, $packus:ident, $zero:ident,
+     [$lo16:ident, $hi16:ident, $lo32:ident, $hi32:ident, $lo64:ident, $hi64:ident]) => {
+        #[target_feature(enable = $feature)]
+        #[inline]
+        fn $name<const SQUARE: bool>(
+            [a01, a23, b01, b23]: [std::arch::x86_64::$reg; 4],
+        ) -> [std::arch::x86_64::$reg; 4] {
+            use std::arch::x86_64::*;
+            let (cos, sin) = ($set(COS_LESS_ONE), $set(SIN_LESS_ONE));
+            let scale = |x, less_one| $add(x, $mulhi(x, less_one));
+            // One dimension over the blocks' rows, transposed on the way out into the layout it takes.
+            let pass = |[a01, a23, b01, b23]: [$reg; 4]| {
+                let (x0, x1, x2, x3) = ($lo64(a01, b01), $hi64(a01, b01), $lo64(a23, b23), $hi64(a23, b23));
+                let (sum, diff) = ($add(x0, x2), $sub(x0, x2));
+                let near = $sub(scale(x1, sin), scale(x3, cos));
+                let far = $add(scale(x1, cos), scale(x3, sin));
+                let (y0, y1, y2, y3) = ($add(sum, far), $add(diff, near), $sub(diff, near), $sub(sum, far));
+                let (a_top, a_low) = ($lo16(y0, y1), $lo16(y2, y3));
+                let (b_top, b_low) = ($hi16(y0, y1), $hi16(y2, y3));
+                [$lo32(a_top, a_low), $hi32(a_top, a_low), $lo32(b_top, b_low), $hi32(b_top, b_low)]
+            };
+            // The rounding goes into each block's first coefficient only.
+            let [a01, a23, b01, b23] =
+                pass(pass([$adds(a01, $first), a23, $adds(b01, $first), b23])).map(|v| $sra::<3>(v));
+            let minus = |v| $sub($zero(), v);
+            let (more_a, more_b) = ($packus(a01, a23), $packus(b01, b23));
+            let (less_a, less_b) = ($packus(minus(a01), minus(a23)), $packus(minus(b01), minus(b23)));
+            if SQUARE {
+                [$lo32(more_a, more_b), $hi32(more_a, more_b), $lo32(less_a, less_b), $hi32(less_a, less_b)]
+            } else {
+                [more_a, more_b, less_a, less_b]
             }
-            crate::planar::interleave_u8_4(&r[..len], &g[..len], &b[..len], &a[..len], dst);
         }
-        at += len;
-    }
-    n
+    };
 }
+#[cfg(all(target_arch = "x86_64", not(petunia_force_scalar)))]
+transform_lanes!(
+    two_blocks,
+    "sse2",
+    __m128i,
+    _mm_set_epi64x(0, ROUNDING as i64),
+    _mm_set1_epi16,
+    _mm_add_epi16,
+    _mm_adds_epi16,
+    _mm_sub_epi16,
+    _mm_mulhi_epi16,
+    _mm_srai_epi16,
+    _mm_packus_epi16,
+    _mm_setzero_si128,
+    [
+        _mm_unpacklo_epi16,
+        _mm_unpackhi_epi16,
+        _mm_unpacklo_epi32,
+        _mm_unpackhi_epi32,
+        _mm_unpacklo_epi64,
+        _mm_unpackhi_epi64
+    ]
+);
+#[cfg(all(target_arch = "x86_64", not(petunia_force_scalar)))]
+transform_lanes!(
+    four_blocks,
+    "avx2",
+    __m256i,
+    _mm256_set_epi64x(0, ROUNDING as i64, 0, ROUNDING as i64),
+    _mm256_set1_epi16,
+    _mm256_add_epi16,
+    _mm256_adds_epi16,
+    _mm256_sub_epi16,
+    _mm256_mulhi_epi16,
+    _mm256_srai_epi16,
+    _mm256_packus_epi16,
+    _mm256_setzero_si256,
+    [
+        _mm256_unpacklo_epi16,
+        _mm256_unpackhi_epi16,
+        _mm256_unpacklo_epi32,
+        _mm256_unpackhi_epi32,
+        _mm256_unpacklo_epi64,
+        _mm256_unpackhi_epi64
+    ]
+);
 
-/// Sixteen pixels' red, green and blue planes.
-///
 /// # Safety
 ///
 /// The CPU must support SSE2.
 #[cfg(all(target_arch = "x86_64", not(petunia_force_scalar)))]
 #[target_feature(enable = "sse2")]
-#[inline]
-unsafe fn yuv16_sse2(y: &[u8; 16], u: &[u8; 16], v: &[u8; 16]) -> [[u8; 16]; 3] {
+unsafe fn residuals_sse2<const SQUARE: bool>(blocks: &[i16; 64], more: &mut [u8; 64], less: &mut [u8; 64]) {
     use std::arch::x86_64::*;
-    // SAFETY: each load reads one 16-byte array.
-    let load = |a: &[u8; 16]| unsafe { _mm_loadu_si128(a.as_ptr().cast()) };
-    let (y, u, v) = (load(y), load(u), load(v));
-    let zero = _mm_setzero_si128();
-    let k = |c: u16| _mm_set1_epi16(c as i16);
-    // `x << 8` in 16-bit lanes, low and high halves.
-    let half = |x: __m128i, high: bool| if high { _mm_unpackhi_epi8(zero, x) } else { _mm_unpacklo_epi8(zero, x) };
-    let lanes = |high: bool| {
-        let (y, u, v) = (half(y, high), half(u, high), half(v, high));
-        let luma = _mm_mulhi_epu16(y, k(19077));
-        let red = _mm_srai_epi16(_mm_sub_epi16(_mm_add_epi16(luma, _mm_mulhi_epu16(v, k(26149))), k(14234)), 6);
-        let green = _mm_sub_epi16(_mm_sub_epi16(luma, _mm_mulhi_epu16(u, k(6419))), _mm_mulhi_epu16(v, k(13320)));
-        let green = _mm_srai_epi16(_mm_add_epi16(green, k(8708)), 6);
-        // Blue's sum would leave the signed range, so it takes 8192 more off,
-        // 128 once shifted, and gets the 128 back after the shift.
-        let blue = _mm_add_epi16(
-            _mm_srai_epi16(_mm_sub_epi16(_mm_add_epi16(luma, _mm_mulhi_epu16(u, k(33050))), k(17685 + 8192)), 6),
-            k(128),
-        );
-        [red, green, blue]
-    };
-    let (lo, hi) = (lanes(false), lanes(true));
-    let mut out = [[0u8; 16]; 3];
-    for (o, (l, h)) in out.iter_mut().zip(lo.into_iter().zip(hi)) {
-        // SAFETY: each store writes one 16-byte array.
-        unsafe { _mm_storeu_si128(o.as_mut_ptr().cast(), _mm_packus_epi16(l, h)) };
+    for (half, pair) in blocks.as_chunks::<32>().0.iter().enumerate() {
+        // SAFETY: two blocks are four registers, their residuals two of each kind, from byte 32 of `more` and of `less` on
+        // for the second two.
+        unsafe {
+            let p = pair.as_ptr().cast::<__m128i>();
+            let out = two_blocks::<SQUARE>(std::array::from_fn(|k| _mm_loadu_si128(p.add(k))));
+            for (k, &v) in out.iter().enumerate() {
+                let to = if k < 2 { more.as_mut_ptr() } else { less.as_mut_ptr() };
+                _mm_storeu_si128(to.cast::<__m128i>().add(2 * half + k % 2), v);
+            }
+        }
     }
-    out
 }
 
-/// Convert whole groups of 16 pixels; returns how many pixels were done.
+/// # Safety
+///
+/// The CPU must support AVX2.
+#[cfg(all(target_arch = "x86_64", not(petunia_force_scalar)))]
+#[target_feature(enable = "avx2")]
+unsafe fn residuals_avx2<const SQUARE: bool>(blocks: &[i16; 64], more: &mut [u8; 64], less: &mut [u8; 64]) {
+    use std::arch::x86_64::*;
+    let p = blocks.as_ptr().cast::<__m128i>();
+    // SAFETY: the four blocks are eight 16-byte halves, the first two blocks loaded into the low lanes and the last two into
+    // the high ones; `more` and `less` are two registers each.
+    unsafe {
+        let [a, b, c, d] = four_blocks::<SQUARE>(std::array::from_fn(|k| {
+            _mm256_inserti128_si256::<1>(
+                _mm256_castsi128_si256(_mm_loadu_si128(p.add(k))),
+                _mm_loadu_si128(p.add(k + 4)),
+            )
+        }));
+        for (to, a, b) in [(more, a, b), (less, c, d)] {
+            let to = to.as_mut_ptr().cast::<__m256i>();
+            _mm256_storeu_si256(to, _mm256_permute2x128_si256::<0x20>(a, b));
+            _mm256_storeu_si256(to.add(1), _mm256_permute2x128_si256::<0x31>(a, b));
+        }
+    }
+}
+
+/// # Safety
+///
+/// The CPU must support NEON.
 #[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
-fn yuv_vector<const N: usize>(y: &[u8], u: &[u8], v: &[u8], out: &mut [u8], opaque: bool) -> usize {
-    let n = y.len() / 16 * 16;
-    for at in (0..n).step_by(16) {
-        let (yk, uk, vk) = (y[at..at + 16].try_into().unwrap(), u[at..at + 16].try_into().unwrap(), v[at..at + 16].try_into().unwrap());
-        let px = &mut out[N * at..N * at + 16 * N];
-        // SAFETY: NEON is part of the aarch64 baseline.
-        unsafe { yuv16_neon::<N>(yk, uk, vk, px, opaque) };
+#[target_feature(enable = "neon")]
+unsafe fn residuals_neon<const SQUARE: bool>(blocks: &[i16; 64], more: &mut [u8; 64], less: &mut [u8; 64]) {
+    use std::arch::aarch64::*;
+    // `x` plus the high half of its product with `less_one`, which is half of twice the product's.
+    let scale = |x: int16x8_t, less_one: i16| vsraq_n_s16::<1>(x, vqdmulhq_n_s16(x, less_one));
+    let (lo64, hi64) = (
+        |a, b| vreinterpretq_s16_s64(vzip1q_s64(vreinterpretq_s64_s16(a), vreinterpretq_s64_s16(b))),
+        |a, b| vreinterpretq_s16_s64(vzip2q_s64(vreinterpretq_s64_s16(a), vreinterpretq_s64_s16(b))),
+    );
+    let (lo32, hi32) = (
+        |a, b| vreinterpretq_s16_s32(vzip1q_s32(vreinterpretq_s32_s16(a), vreinterpretq_s32_s16(b))),
+        |a, b| vreinterpretq_s16_s32(vzip2q_s32(vreinterpretq_s32_s16(a), vreinterpretq_s32_s16(b))),
+    );
+    // One dimension over the rows of two blocks held as `[a01, a23, b01, b23]`, two rows a register, transposed on the way
+    // out into the layout it takes.
+    let pass = |[a01, a23, b01, b23]: [int16x8_t; 4]| {
+        let (x0, x1, x2, x3) = (lo64(a01, b01), hi64(a01, b01), lo64(a23, b23), hi64(a23, b23));
+        let (sum, diff) = (vaddq_s16(x0, x2), vsubq_s16(x0, x2));
+        let near = vsubq_s16(scale(x1, SIN_LESS_ONE), scale(x3, COS_LESS_ONE));
+        let far = vaddq_s16(scale(x1, COS_LESS_ONE), scale(x3, SIN_LESS_ONE));
+        let (y0, y1, y2, y3) = (vaddq_s16(sum, far), vaddq_s16(diff, near), vsubq_s16(diff, near), vsubq_s16(sum, far));
+        let (a_top, a_low) = (vzip1q_s16(y0, y1), vzip1q_s16(y2, y3));
+        let (b_top, b_low) = (vzip2q_s16(y0, y1), vzip2q_s16(y2, y3));
+        [lo32(a_top, a_low), hi32(a_top, a_low), lo32(b_top, b_low), hi32(b_top, b_low)]
+    };
+    // The rounding goes into each block's first coefficient only.
+    let first = vsetq_lane_s16::<0>(ROUNDING, vdupq_n_s16(0));
+    let halves = more.as_chunks_mut::<32>().0.iter_mut().zip(less.as_chunks_mut::<32>().0);
+    for (pair, (more, less)) in blocks.as_chunks::<32>().0.iter().zip(halves) {
+        // SAFETY: two blocks are four registers, their residuals two of each kind.
+        unsafe {
+            let [a01, a23, b01, b23]: [int16x8_t; 4] = std::array::from_fn(|k| vld1q_s16(pair.as_ptr().add(8 * k)));
+            let out =
+                pass(pass([vqaddq_s16(a01, first), a23, vqaddq_s16(b01, first), b23])).map(|v| vshrq_n_s16::<3>(v));
+            for (to, [a01, a23, b01, b23]) in [(more, out), (less, out.map(|v| vnegq_s16(v)))] {
+                let (a, b) = (vqmovun_high_s16(vqmovun_s16(a01), a23), vqmovun_high_s16(vqmovun_s16(b01), b23));
+                let (wide_a, wide_b) = (vreinterpretq_u32_u8(a), vreinterpretq_u32_u8(b));
+                let square = (
+                    vreinterpretq_u8_u32(vzip1q_u32(wide_a, wide_b)),
+                    vreinterpretq_u8_u32(vzip2q_u32(wide_a, wide_b)),
+                );
+                let (a, b) = if SQUARE { square } else { (a, b) };
+                vst1q_u8(to.as_mut_ptr(), a);
+                vst1q_u8(to.as_mut_ptr().add(16), b);
+            }
+        }
     }
-    n
 }
 
-/// Sixteen pixels into `px`, `16 * N` bytes.
+/// The ten ways to predict a 4x4 luma subblock, in the order RFC 6386 (section 12.3) numbers them.
+const MODES: usize = 10;
+
+/// Where a predicted pixel comes from: a mode's pixels are picked from averages along the edge. The edge runs from the
+/// bottom of the column to the left (0 to 3) through the corner (4) to the eight pixels above and above-right (5 to 12),
+/// and its two ends repeat.
+#[derive(Clone, Copy)]
+enum Source {
+    /// The mean of three edge pixels around this one, the middle one counted twice.
+    Three(usize),
+    /// The mean of this edge pixel and the next.
+    Two(usize),
+    /// This edge pixel.
+    Edge(usize),
+    /// The mean of the four pixels to the left and the four above.
+    Mean,
+}
+
+/// Where mode `mode` takes the pixel at row `r`, column `c` from. "True motion" (1) takes the pixel to the left of the row,
+/// to which it then adds the difference between the pixel above the column and the corner.
+const fn source(mode: usize, r: usize, c: usize) -> Source {
+    use Source::*;
+    match mode {
+        0 => Mean,
+        1 => Edge(3 - r),
+        2 => Three(5 + c),
+        3 => Three(3 - r),
+        4 => Three(6 + r + c),
+        5 => Three(4 + c - r),
+        // Half a step down a row for each column: the averages of two and of three take turns, and past the corner the
+        // pixels follow the column to the left.
+        6 if 2 * c < r => Three(5 + 2 * c - r),
+        6 if r.is_multiple_of(2) => Two(4 + c - r / 2),
+        6 => Three(4 + c - r / 2),
+        // The same down to the left, but for two pixels at the far end.
+        7 if c == 3 && r >= 2 => Three(8 + r),
+        7 if r.is_multiple_of(2) => Two(5 + c + r / 2),
+        7 => Three(6 + c + r / 2),
+        // Mode 6 with rows and columns swapped, along the column to the left.
+        8 if 2 * r < c => Three(3 + c - 2 * r),
+        8 if c.is_multiple_of(2) => Two(3 + c / 2 - r),
+        8 => Three(4 + c / 2 - r),
+        // Up the column to the left, ending on its last pixel.
+        _ if 2 * r + c >= 6 => Edge(0),
+        _ if c.is_multiple_of(2) => Two(2 - r - c / 2),
+        _ => Three(2 - r - c / 2),
+    }
+}
+
+/// The lookups that make a mode's 16 pixels: for each source, where a pixel comes from in it, or [`NONE`]. The pixels are
+/// the lookups' sum, and then "true motion" adds `above` and takes off `corner`, both edge pixels.
+#[repr(align(32))]
+struct Picks {
+    three: [u8; 16],
+    two: [u8; 16],
+    edge: [u8; 16],
+    mean: [u8; 16],
+    above: [u8; 16],
+    corner: [u8; 16],
+}
+
+/// An index past every source, for which a lookup gives zero.
+const NONE: u8 = 0x80;
+
+static PICKS: [Picks; MODES] = {
+    const EMPTY: Picks = Picks {
+        three: [NONE; 16],
+        two: [NONE; 16],
+        edge: [NONE; 16],
+        mean: [NONE; 16],
+        above: [NONE; 16],
+        corner: [NONE; 16],
+    };
+    let (mut all, mut mode) = ([EMPTY; MODES], 0);
+    while mode < MODES {
+        let mut i = 0;
+        while i < 16 {
+            let to = &mut all[mode];
+            match source(mode, i / 4, i % 4) {
+                Source::Three(q) => to.three[i] = q as u8,
+                Source::Two(q) => to.two[i] = q as u8,
+                Source::Edge(q) => to.edge[i] = q as u8,
+                Source::Mean => to.mean[i] = 0,
+            }
+            if mode == 1 {
+                (to.above[i], to.corner[i]) = (5 + (i % 4) as u8, 4);
+            }
+            i += 1;
+        }
+        mode += 1;
+    }
+    all
+};
+
+/// What a macroblock's residuals add to its pixels and what they take off, each cut to a byte, a row of four blocks at a
+/// time.
+pub struct Residuals<'a> {
+    pub more: &'a [[u8; 64]; 4],
+    pub less: &'a [[u8; 64]; 4],
+}
+
+/// Predict the 16 luma subblocks of a macroblock and add their residuals. `modes` and the residuals come in raster order;
+/// `corner` and `above` are the pixels over the macroblock, with the four above-right that the last subblock of every row
+/// reads. `left` is the column to its left, and becomes its own last column.
+///
+/// # Panics
+///
+/// When a mode is not below ten.
+pub fn predict_subblocks(
+    corner: u8,
+    above: &[u8; 20],
+    left: &mut [u8; 16],
+    modes: &[u8; 16],
+    residuals: Residuals,
+    out: &mut [u8; 256],
+) {
+    #[cfg(all(target_arch = "x86_64", not(petunia_force_scalar)))]
+    if std::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 checked above.
+        unsafe { subblocks_avx2(corner, above, left, modes, residuals, out) };
+    } else {
+        subblocks_scalar(corner, above, left, modes, residuals, out);
+    }
+    #[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
+    // SAFETY: NEON is part of the aarch64 baseline.
+    unsafe {
+        subblocks_neon(corner, above, left, modes, residuals, out)
+    };
+    #[cfg(any(not(any(target_arch = "x86_64", target_arch = "aarch64")), petunia_force_scalar))]
+    subblocks_scalar(corner, above, left, modes, residuals, out);
+}
+
+/// The scalar form, also the reference the vector forms are checked against.
+#[cfg_attr(all(target_arch = "aarch64", not(test), not(petunia_force_scalar)), allow(dead_code))]
+fn subblocks_scalar(
+    corner: u8,
+    above: &[u8; 20],
+    left: &mut [u8; 16],
+    modes: &[u8; 16],
+    residuals: Residuals,
+    out: &mut [u8; 256],
+) {
+    // The row above the subblocks, from its corner to the four pixels above-right.
+    let mut line = [0; 21];
+    line[0] = corner;
+    line[1..].copy_from_slice(above);
+    for (n, &mode) in modes.iter().enumerate() {
+        let (r, c, p) = (n / 4, n % 4, &PICKS[usize::from(mode)]);
+        let at = 64 * r + 4 * c;
+        let mut edge = [0; 16];
+        for (k, e) in edge[..4].iter_mut().enumerate() {
+            *e = if c == 0 { left[4 * r + 3 - k] } else { out[at + 16 * (3 - k) - 1] };
+        }
+        edge[4..13].copy_from_slice(&line[4 * c..4 * c + 9]);
+        let e = |q: usize| u16::from(edge[q.min(12)]);
+        let three: [u8; 16] = std::array::from_fn(|q| ((e(q.saturating_sub(1)) + 2 * e(q) + e(q + 1) + 2) >> 2) as u8);
+        let two: [u8; 16] = std::array::from_fn(|q| ((e(q) + e(q + 1) + 1) >> 1) as u8);
+        let mean = [((e(0) + e(1) + e(2) + e(3) + e(5) + e(6) + e(7) + e(8) + 4) >> 3) as u8];
+        for i in 0..16 {
+            let pick = |from: &[u8], index: &[u8; 16]| from.get(usize::from(index[i])).copied().unwrap_or(0);
+            let flat = pick(&three, &p.three) + pick(&two, &p.two) + pick(&edge, &p.edge) + pick(&mean, &p.mean);
+            let (above, corner) = (pick(&edge, &p.above), pick(&edge, &p.corner));
+            let pixel = flat.saturating_add(above.saturating_sub(corner)).saturating_sub(corner.saturating_sub(above));
+            out[at + 16 * (i / 4) + i % 4] =
+                pixel.saturating_add(residuals.more[r][16 * c + i]).saturating_sub(residuals.less[r][16 * c + i]);
+        }
+        if c == 3 {
+            // The next row reads this one's bottom pixels, its corner from the column to the left.
+            line[0] = left[4 * r + 3];
+            line[1..17].copy_from_slice(&out[64 * r + 48..64 * r + 64]);
+        }
+    }
+    for (r, l) in left.iter_mut().enumerate() {
+        *l = out[16 * r + 15];
+    }
+}
+
+/// Lookups that gather an edge's bytes. Row `r` of `UP` takes the four pixels to the left of subblock row `r`, lowest first,
+/// and row `r` of `CORNER` the one over them into the last byte.
+static UP: [[u8; 16]; 4] = {
+    let (mut all, mut r) = ([[NONE; 16]; 4], 0);
+    while r < 4 {
+        let mut k = 0;
+        while k < 4 {
+            all[r][k] = (4 * r + 3 - k) as u8;
+            k += 1;
+        }
+        r += 1;
+    }
+    all
+};
+static CORNER: [[u8; 16]; 4] = [[0; 16], [3; 16], [7; 16], [11; 16]];
+/// A subblock's last column, lowest first, and highest first.
+static LAST_UP: [u8; 16] = [15, 11, 7, 3, NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE];
+static LAST_DOWN: [u8; 16] = [3, 7, 11, 15, 3, 7, 11, 15, 3, 7, 11, 15, 3, 7, 11, 15];
+/// Each edge pixel's neighbours, the ends' own values standing in past them.
+static BEFORE: [u8; 16] = [0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 12, 12];
+static AFTER: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 12, 12, 12, 12];
+
+/// # Safety
+///
+/// The CPU must support AVX2.
+#[cfg(all(target_arch = "x86_64", not(petunia_force_scalar)))]
+#[target_feature(enable = "avx2")]
+unsafe fn subblocks_avx2(
+    corner: u8,
+    above: &[u8; 20],
+    left: &mut [u8; 16],
+    modes: &[u8; 16],
+    residuals: Residuals,
+    out: &mut [u8; 256],
+) {
+    use std::arch::x86_64::*;
+    // SAFETY: the load reads one 16-byte array.
+    let load = |a: &[u8; 16]| unsafe { _mm_loadu_si128(a.as_ptr().cast()) };
+    let look = |v: __m128i, index: &[u8; 16]| _mm_shuffle_epi8(v, load(index));
+    let ones = _mm_set1_epi8(1);
+    let (mut row, far) = (load(above[..16].try_into().unwrap()), load(above[4..].try_into().unwrap()));
+    let far = _mm_srli_si128::<12>(far);
+    let column = load(left);
+    let mut last = _mm_setzero_si128();
+    for r in 0..4 {
+        let over = if r == 0 { _mm_set1_epi8(corner as i8) } else { look(column, &CORNER[r]) };
+        let mut side = look(column, &UP[r]);
+        // The edge of each subblock from its corner on, in place after four bytes for the column to its left.
+        let edges = [
+            _mm_alignr_epi8::<11>(row, over),
+            _mm_slli_si128::<1>(row),
+            _mm_srli_si128::<3>(row),
+            _mm_alignr_epi8::<7>(far, row),
+        ];
+        let mut px = [_mm_setzero_si128(); 4];
+        let (more, less) = (residuals.more[r].as_chunks::<16>().0, residuals.less[r].as_chunks::<16>().0);
+        for c in 0..4 {
+            let edge = _mm_blend_epi32::<1>(edges[c], side);
+            let (before, after) = (look(edge, &BEFORE), look(edge, &AFTER));
+            // The mean of the outer two rounded down, then that with the middle one rounded up.
+            let outer = _mm_sub_epi8(_mm_avg_epu8(before, after), _mm_and_si128(_mm_xor_si128(before, after), ones));
+            let (three, two) = (_mm_avg_epu8(edge, outer), _mm_avg_epu8(edge, after));
+            // The low eight bytes: the four to the left, and the four above moved next to them.
+            let sum = _mm_sad_epu8(_mm_blend_epi32::<1>(after, edge), _mm_setzero_si128());
+            let mean = _mm_srli_epi16::<3>(_mm_add_epi16(sum, _mm_set1_epi16(4)));
+            let p = &PICKS[usize::from(modes[4 * r + c])];
+            let flat = _mm_or_si128(
+                _mm_or_si128(look(three, &p.three), look(two, &p.two)),
+                _mm_or_si128(look(edge, &p.edge), look(mean, &p.mean)),
+            );
+            let (a, b) = (look(edge, &p.above), look(edge, &p.corner));
+            let pixels = _mm_subs_epu8(_mm_adds_epu8(flat, _mm_subs_epu8(a, b)), _mm_subs_epu8(b, a));
+            px[c] = _mm_subs_epu8(_mm_adds_epu8(pixels, load(&more[c])), load(&less[c]));
+            side = look(px[c], &LAST_UP);
+        }
+        last = _mm_alignr_epi8::<4>(look(px[3], &LAST_DOWN), last);
+        let (a, b) = (_mm_unpacklo_epi32(px[0], px[1]), _mm_unpackhi_epi32(px[0], px[1]));
+        let (c, d) = (_mm_unpacklo_epi32(px[2], px[3]), _mm_unpackhi_epi32(px[2], px[3]));
+        let lines =
+            [_mm_unpacklo_epi64(a, c), _mm_unpackhi_epi64(a, c), _mm_unpacklo_epi64(b, d), _mm_unpackhi_epi64(b, d)];
+        for (to, &line) in out[64 * r..64 * r + 64].as_chunks_mut::<16>().0.iter_mut().zip(&lines) {
+            // SAFETY: the store writes one 16-byte array.
+            unsafe { _mm_storeu_si128(to.as_mut_ptr().cast(), line) };
+        }
+        row = lines[3];
+    }
+    // SAFETY: the store writes one 16-byte array.
+    unsafe { _mm_storeu_si128(left.as_mut_ptr().cast(), last) };
+}
+
+/// # Safety
+///
+/// The CPU must support NEON.
+#[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
+#[target_feature(enable = "neon")]
+unsafe fn subblocks_neon(
+    corner: u8,
+    above: &[u8; 20],
+    left: &mut [u8; 16],
+    modes: &[u8; 16],
+    residuals: Residuals,
+    out: &mut [u8; 256],
+) {
+    use std::arch::aarch64::*;
+    // SAFETY: the load reads one 16-byte array.
+    let load = |a: &[u8; 16]| unsafe { vld1q_u8(a.as_ptr()) };
+    let look = |v: uint8x16_t, index: &[u8; 16]| vqtbl1q_u8(v, load(index));
+    let left_four = |edge: uint8x16_t, side: uint8x16_t| {
+        vreinterpretq_u8_u32(vcopyq_laneq_u32::<0, 0>(vreinterpretq_u32_u8(edge), vreinterpretq_u32_u8(side)))
+    };
+    let (mut row, far) = (load(above[..16].try_into().unwrap()), load(above[4..].try_into().unwrap()));
+    let zero = vdupq_n_u8(0);
+    let far = vextq_u8::<12>(far, zero);
+    let column = load(left);
+    let mut last = zero;
+    for r in 0..4 {
+        let over = if r == 0 { vdupq_n_u8(corner) } else { look(column, &CORNER[r]) };
+        let mut side = look(column, &UP[r]);
+        // The edge of each subblock from its corner on, in place after four bytes for the column to its left.
+        let edges =
+            [vextq_u8::<11>(over, row), vextq_u8::<15>(zero, row), vextq_u8::<3>(row, zero), vextq_u8::<7>(row, far)];
+        let mut px = [zero; 4];
+        let (more, less) = (residuals.more[r].as_chunks::<16>().0, residuals.less[r].as_chunks::<16>().0);
+        for c in 0..4 {
+            let edge = left_four(edges[c], side);
+            let (before, after) = (look(edge, &BEFORE), look(edge, &AFTER));
+            // The mean of the outer two rounded down, then that with the middle one rounded up.
+            let (three, two) = (vrhaddq_u8(edge, vhaddq_u8(before, after)), vrhaddq_u8(edge, after));
+            // The low eight bytes: the four to the left, and the four above moved next to them.
+            let sum = vaddlv_u8(vget_low_u8(left_four(after, edge)));
+            let mean = vreinterpretq_u8_u16(vrshrq_n_u16::<3>(vdupq_n_u16(sum)));
+            let p = &PICKS[usize::from(modes[4 * r + c])];
+            let flat = vorrq_u8(
+                vorrq_u8(look(three, &p.three), look(two, &p.two)),
+                vorrq_u8(look(edge, &p.edge), look(mean, &p.mean)),
+            );
+            let (a, b) = (look(edge, &p.above), look(edge, &p.corner));
+            let pixels = vqsubq_u8(vqaddq_u8(flat, vqsubq_u8(a, b)), vqsubq_u8(b, a));
+            px[c] = vqsubq_u8(vqaddq_u8(pixels, load(&more[c])), load(&less[c]));
+            side = look(px[c], &LAST_UP);
+        }
+        last = vextq_u8::<4>(last, look(px[3], &LAST_DOWN));
+        let px = px.map(|v| vreinterpretq_u32_u8(v));
+        let (a, b) = (vzip1q_u32(px[0], px[1]), vzip2q_u32(px[0], px[1]));
+        let (c, d) = (vzip1q_u32(px[2], px[3]), vzip2q_u32(px[2], px[3]));
+        let pair = |a: uint32x4_t, c: uint32x4_t| (vreinterpretq_u64_u32(a), vreinterpretq_u64_u32(c));
+        let ((a, c), (b, d)) = (pair(a, c), pair(b, d));
+        let lines =
+            [vzip1q_u64(a, c), vzip2q_u64(a, c), vzip1q_u64(b, d), vzip2q_u64(b, d)].map(|v| vreinterpretq_u8_u64(v));
+        for (to, &line) in out[64 * r..64 * r + 64].as_chunks_mut::<16>().0.iter_mut().zip(&lines) {
+            // SAFETY: the store writes one 16-byte array.
+            unsafe { vst1q_u8(to.as_mut_ptr(), line) };
+        }
+        row = lines[3];
+    }
+    // SAFETY: the store writes one 16-byte array.
+    unsafe { vst1q_u8(left.as_mut_ptr(), last) };
+}
+
+/// Convert a row of luma `y` to packed red, green, blue in `out`, with chroma at half its width and height. `u` and `v`
+/// each hold the plane's row nearer the output row, then the next nearest.
+///
+/// # Panics
+///
+/// When a chroma row holds less than one sample for two of `y`, or `out` is shorter than `3 * y.len()`.
+pub fn halves_to_rgb(y: &[u8], u: [&[u8]; 2], v: [&[u8]; 2], out: &mut [u8]) {
+    halves::<3>(y, u, v, out, false);
+}
+
+/// As [`halves_to_rgb`] into four-byte pixels: alpha is set to 255 when `opaque`, and otherwise left as it is.
+///
+/// # Panics
+///
+/// When a chroma row holds less than one sample for two of `y`, or `out` is shorter than `4 * y.len()`.
+pub fn halves_to_rgba(y: &[u8], u: [&[u8]; 2], v: [&[u8]; 2], out: &mut [u8], opaque: bool) {
+    halves::<4>(y, u, v, out, opaque);
+}
+
+fn halves<const N: usize>(y: &[u8], u: [&[u8]; 2], v: [&[u8]; 2], out: &mut [u8], opaque: bool) {
+    let n = y.len().div_ceil(2);
+    let (u, v, out) = (u.map(|c| &c[..n]), v.map(|c| &c[..n]), &mut out[..N * y.len()]);
+    // The pixels between two chroma columns, in pairs; the vector forms do all of them or none.
+    let pairs = y.len().saturating_sub(1) / 2;
+    let done = pairs >= STEP && pairs_vector::<N>(pairs, y, u, v, out, opaque);
+    halves_scalar::<N>(y, u, v, out, opaque, if done { pairs } else { 0 });
+}
+
+/// Pairs of pixels the vector forms take at a time.
+const STEP: usize = 16;
+
+/// The scalar form, also the reference the vector forms are checked against, without the first `done` pairs.
+fn halves_scalar<const N: usize>(y: &[u8], u: [&[u8]; 2], v: [&[u8]; 2], out: &mut [u8], opaque: bool, done: usize) {
+    let times = |v: i32, c: i32| (v * c) >> 8;
+    let c = |v: i32| (v >> 6).clamp(0, 255) as u8;
+    let mut put = |x: usize, u: i32, v: i32| {
+        let (px, luma) = (&mut out[N * x..N * x + N], times(i32::from(y[x]), 19077));
+        px[0] = c(luma + times(v, 26149) - 14234);
+        px[1] = c(luma - times(u, 6419) - times(v, 13320) + 8708);
+        px[2] = c(luma + times(u, 33050) - 17685);
+        if N == 4 && opaque {
+            px[3] = 255;
+        }
+    };
+    // A chroma column blended down, three parts of the nearer row to one of the other; then two columns blended across for
+    // a pixel, three parts of the nearer to one of the other. A pixel at either end has one column only.
+    let down = |c: [&[u8]; 2], i: usize| 3 * i32::from(c[0][i]) + i32::from(c[1][i]);
+    let across = |c: [&[u8]; 2], near: usize, far: usize| (3 * down(c, near) + down(c, far) + 8) >> 4;
+    let alone = |c: [&[u8]; 2], i: usize| (down(c, i) + 2) >> 2;
+    if let Some(last) = y.len().checked_sub(1) {
+        put(0, alone(u, 0), alone(v, 0));
+        for i in done..last / 2 {
+            put(2 * i + 1, across(u, i, i + 1), across(v, i, i + 1));
+            put(2 * i + 2, across(u, i + 1, i), across(v, i + 1, i));
+        }
+        if last % 2 == 1 {
+            put(last, alone(u, last / 2), alone(v, last / 2));
+        }
+    }
+}
+
+/// Convert `pairs` pairs of pixels, at least [`STEP`], from the second pixel on, where the CPU can; returns whether it
+/// did. The last step may overlap the one before.
+#[cfg(all(target_arch = "x86_64", not(petunia_force_scalar)))]
+fn pairs_vector<const N: usize>(
+    pairs: usize,
+    y: &[u8],
+    u: [&[u8]; 2],
+    v: [&[u8]; 2],
+    out: &mut [u8],
+    opaque: bool,
+) -> bool {
+    let avx2 = std::is_x86_feature_detected!("avx2");
+    if avx2 {
+        // SAFETY: AVX2 checked, and [`halves`] cut every slice to the row's length.
+        unsafe { pairs_avx2::<N>(pairs, y, u, v, out, opaque) };
+    }
+    avx2
+}
+
+/// Channel `c` of a lane's 16 pixels, the even ones first, in the order its three outputs take them. Pixel `i` goes to byte
+/// `3 i + c`, and 3 has an inverse modulo 16, so one order serves all three.
+#[cfg(all(target_arch = "x86_64", not(petunia_force_scalar)))]
+const fn order(c: usize) -> [u8; 16] {
+    let (mut m, mut i) = ([0; 16], 0);
+    while i < 16 {
+        m[(3 * i + c) % 16] = (i / 2 + 8 * (i % 2)) as u8;
+        i += 1;
+    }
+    m
+}
+/// For output `k` of a lane's three, 0xFF at the bytes that come from channel `c`: byte `j` is byte `16 k + j` of the
+/// lane's 48.
+#[cfg(all(target_arch = "x86_64", not(petunia_force_scalar)))]
+const fn from(k: usize, c: usize) -> [u8; 16] {
+    let (mut m, mut j) = ([0; 16], 0);
+    while j < 16 {
+        m[j] = if (16 * k + j) % 3 == c { 0xFF } else { 0 };
+        j += 1;
+    }
+    m
+}
+#[cfg(all(target_arch = "x86_64", not(petunia_force_scalar)))]
+static ORDER: [[u8; 16]; 3] = [order(0), order(1), order(2)];
+#[cfg(all(target_arch = "x86_64", not(petunia_force_scalar)))]
+static FROM: [[[u8; 16]; 2]; 3] = [[from(0, 1), from(0, 2)], [from(1, 1), from(1, 2)], [from(2, 1), from(2, 2)]];
+
+/// # Safety
+///
+/// The CPU must support AVX2. `pairs` is at least [`STEP`]; `y` holds a pixel and `pairs` pairs, each chroma row one sample
+/// more than `pairs`, and `out` `N` bytes for each of `y`.
+#[cfg(all(target_arch = "x86_64", not(petunia_force_scalar)))]
+#[target_feature(enable = "avx2")]
+unsafe fn pairs_avx2<const N: usize>(
+    pairs: usize,
+    y: &[u8],
+    u: [&[u8]; 2],
+    v: [&[u8]; 2],
+    out: &mut [u8],
+    opaque: bool,
+) {
+    use std::arch::x86_64::*;
+    let k = |c: u16| _mm256_set1_epi16(c as i16);
+    // SAFETY: a step at `i`, at most `pairs - 16`, reads 32 of `y` from `1 + 2 i` and 16 of each chroma row from `i` and from
+    // `i + 1`, and reads and writes `32 N` bytes of `out` from pixel `1 + 2 i`.
+    unsafe {
+        let both = |m: &[u8; 16]| _mm256_broadcastsi128_si256(_mm_loadu_si128(m.as_ptr().cast()));
+        let order = [both(&ORDER[0]), both(&ORDER[1]), both(&ORDER[2])];
+        let from = [0, 1, 2].map(|k: usize| [both(&FROM[k][0]), both(&FROM[k][1])]);
+        let upper = k(0xFF00);
+        let down = |c: [&[u8]; 2], i: usize| {
+            let [near, far] = c.map(|row| _mm256_cvtepu8_epi16(_mm_loadu_si128(row.as_ptr().add(i).cast())));
+            _mm256_add_epi16(_mm256_add_epi16(near, far), _mm256_add_epi16(near, near))
+        };
+        // The chroma of the pairs' first pixels, then of their second ones, each in the upper byte of its 16 bits.
+        let across = |c: [&[u8]; 2], i: usize| {
+            let (a, b) = (down(c, i), down(c, i + 1));
+            let sum = _mm256_add_epi16(_mm256_add_epi16(a, b), k(8));
+            [a, b]
+                .map(|x| _mm256_and_si256(_mm256_slli_epi16::<4>(_mm256_add_epi16(sum, _mm256_add_epi16(x, x))), upper))
+        };
+        let mut i = 0;
+        while i < pairs {
+            let luma = _mm256_loadu_si256(y.as_ptr().add(1 + 2 * i).cast());
+            let luma = [_mm256_slli_epi16::<8>(luma), _mm256_and_si256(luma, upper)];
+            let (u, v) = (across(u, i), across(v, i));
+            let colours = |p: usize| {
+                let (y, u, v) = (_mm256_mulhi_epu16(luma[p], k(19077)), u[p], v[p]);
+                let red = _mm256_sub_epi16(_mm256_add_epi16(y, _mm256_mulhi_epu16(v, k(26149))), k(14234));
+                let green = _mm256_add_epi16(_mm256_mulhi_epu16(u, k(6419)), _mm256_mulhi_epu16(v, k(13320)));
+                let green = _mm256_sub_epi16(_mm256_add_epi16(y, k(8708)), green);
+                // Blue's sum needs all 16 bits; its offset saturates at zero.
+                let blue = _mm256_subs_epu16(_mm256_add_epi16(y, _mm256_mulhi_epu16(u, k(33050))), k(17685));
+                [_mm256_srai_epi16::<6>(red), _mm256_srai_epi16::<6>(green), _mm256_srli_epi16::<6>(blue)]
+            };
+            let ([r0, g0, b0], [r1, g1, b1]) = (colours(0), colours(1));
+            // Sixteen pixels a lane, the pairs' first ones in its low half.
+            let (r, g, b) = (_mm256_packus_epi16(r0, r1), _mm256_packus_epi16(g0, g1), _mm256_packus_epi16(b0, b1));
+            let to = out.as_mut_ptr().add(N * (1 + 2 * i)).cast::<__m256i>();
+            if N == 3 {
+                let (r, g, b) = (
+                    _mm256_shuffle_epi8(r, order[0]),
+                    _mm256_shuffle_epi8(g, order[1]),
+                    _mm256_shuffle_epi8(b, order[2]),
+                );
+                let part = |k: usize| _mm256_blendv_epi8(_mm256_blendv_epi8(r, g, from[k][0]), b, from[k][1]);
+                let (p, q, s) = (part(0), part(1), part(2));
+                _mm256_storeu_si256(to, _mm256_permute2x128_si256::<0x20>(p, q));
+                _mm256_storeu_si256(to.add(1), _mm256_permute2x128_si256::<0x30>(s, p));
+                _mm256_storeu_si256(to.add(2), _mm256_permute2x128_si256::<0x31>(q, s));
+            } else {
+                // Red with green and blue with alpha, for the pairs' first pixels and for their second ones.
+                let alpha = _mm256_set1_epi8(-1);
+                let (rg0, rg1) = (_mm256_unpacklo_epi8(r, g), _mm256_unpackhi_epi8(r, g));
+                let (ba0, ba1) = (_mm256_unpacklo_epi8(b, alpha), _mm256_unpackhi_epi8(b, alpha));
+                // Whole pixels, four a lane: the first ones of pairs 0 to 3, then of 4 to 7, and the second ones likewise.
+                let (p0, p4) = (_mm256_unpacklo_epi16(rg0, ba0), _mm256_unpackhi_epi16(rg0, ba0));
+                let (q0, q4) = (_mm256_unpacklo_epi16(rg1, ba1), _mm256_unpackhi_epi16(rg1, ba1));
+                let (a, b) = (_mm256_unpacklo_epi32(p0, q0), _mm256_unpackhi_epi32(p0, q0));
+                let (c, d) = (_mm256_unpacklo_epi32(p4, q4), _mm256_unpackhi_epi32(p4, q4));
+                let parts = [
+                    _mm256_permute2x128_si256::<0x20>(a, b),
+                    _mm256_permute2x128_si256::<0x20>(c, d),
+                    _mm256_permute2x128_si256::<0x31>(a, b),
+                    _mm256_permute2x128_si256::<0x31>(c, d),
+                ];
+                for (n, &new) in parts.iter().enumerate() {
+                    let kept = _mm256_loadu_si256(to.add(n));
+                    let whole = if opaque {
+                        new
+                    } else {
+                        _mm256_blendv_epi8(new, kept, _mm256_set1_epi32(0xFF00_0000u32 as i32))
+                    };
+                    _mm256_storeu_si256(to.add(n), whole);
+                }
+            }
+            i = if i + STEP == pairs { pairs } else { (i + STEP).min(pairs - STEP) };
+        }
+    }
+}
+
+/// Convert `pairs` pairs of pixels, at least [`STEP`], from the second pixel on; returns that it did. The last step may
+/// overlap the one before.
+#[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
+fn pairs_vector<const N: usize>(
+    pairs: usize,
+    y: &[u8],
+    u: [&[u8]; 2],
+    v: [&[u8]; 2],
+    out: &mut [u8],
+    opaque: bool,
+) -> bool {
+    // SAFETY: NEON is part of the aarch64 baseline, and [`halves`] cut every slice to the row's length.
+    unsafe { pairs_neon::<N>(pairs, y, u, v, out, opaque) };
+    true
+}
+
+/// # Safety
+///
+/// The CPU must support NEON. `pairs` is at least [`STEP`]; `y` holds a pixel and `pairs` pairs, each chroma row one sample
+/// more than `pairs`, and `out` `N` bytes for each of `y`.
+#[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
+#[target_feature(enable = "neon")]
+unsafe fn pairs_neon<const N: usize>(
+    pairs: usize,
+    y: &[u8],
+    u: [&[u8]; 2],
+    v: [&[u8]; 2],
+    out: &mut [u8],
+    opaque: bool,
+) {
+    use std::arch::aarch64::*;
+    let mut i = 0;
+    while i < pairs {
+        // SAFETY: `i` is at most `pairs - 16`: this reads 16 of a chroma row from `i` and from `i + 1`.
+        let across = |c: [&[u8]; 2]| unsafe {
+            let down = |i: usize| {
+                let (near, far, three) =
+                    (vld1q_u8(c[0].as_ptr().add(i)), vld1q_u8(c[1].as_ptr().add(i)), vdupq_n_u8(3));
+                (
+                    vaddw_u8(vmull_u8(vget_low_u8(near), vget_low_u8(three)), vget_low_u8(far)),
+                    vaddw_high_u8(vmull_high_u8(near, three), far),
+                )
+            };
+            let (a, b) = (down(i), down(i + 1));
+            let nearer = |a: (uint16x8_t, uint16x8_t), b: (uint16x8_t, uint16x8_t)| {
+                vrshrn_high_n_u16::<4>(vrshrn_n_u16::<4>(vmlaq_n_u16(b.0, a.0, 3)), vmlaq_n_u16(b.1, a.1, 3))
+            };
+            let (first, second) = (nearer(a, b), nearer(b, a));
+            [vzip1q_u8(first, second), vzip2q_u8(first, second)]
+        };
+        let (u, v) = (across(u), across(v));
+        for half in 0..2 {
+            let x = 1 + 2 * i + 16 * half;
+            // SAFETY: the step's 32 pixels from `1 + 2 i` lie in `y` and in `out`.
+            unsafe {
+                sixteen_neon::<N>(vld1q_u8(y.as_ptr().add(x)), u[half], v[half], out.as_mut_ptr().add(N * x), opaque)
+            };
+        }
+        i = if i + STEP == pairs { pairs } else { (i + STEP).min(pairs - STEP) };
+    }
+}
+
+/// Sixteen pixels into the `16 * N` bytes at `px`.
 ///
 /// # Safety
 ///
-/// The CPU must support NEON, and `px` must hold `16 * N` bytes.
+/// The CPU must support NEON, and `px` must be valid for `16 * N` bytes.
 #[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
 #[target_feature(enable = "neon")]
 #[inline]
-unsafe fn yuv16_neon<const N: usize>(y: &[u8; 16], u: &[u8; 16], v: &[u8; 16], px: &mut [u8], opaque: bool) {
+unsafe fn sixteen_neon<const N: usize>(
+    y: std::arch::aarch64::uint8x16_t,
+    u: std::arch::aarch64::uint8x16_t,
+    v: std::arch::aarch64::uint8x16_t,
+    px: *mut u8,
+    opaque: bool,
+) {
     use std::arch::aarch64::*;
-    debug_assert_eq!(px.len(), 16 * N);
-    // SAFETY: each load reads one 16-byte array.
-    let (y, u, v) = unsafe { (vld1q_u8(y.as_ptr()), vld1q_u8(u.as_ptr()), vld1q_u8(v.as_ptr())) };
     // `x * c >> 8` as `x * (c >> 8) + (x * (c & 255) >> 8)`, both products
     // within 16 bits.
     let product = |x: uint8x16_t, c: u16| {
@@ -415,18 +963,18 @@ unsafe fn yuv16_neon<const N: usize>(y: &[u8; 16], u: &[u8; 16], v: &[u8; 16], p
     );
     if N == 3 {
         // SAFETY: the store writes the 48 bytes of `px`.
-        unsafe { vst3q_u8(px.as_mut_ptr(), uint8x16x3_t(r, g, b)) };
+        unsafe { vst3q_u8(px, uint8x16x3_t(r, g, b)) };
     } else {
         // SAFETY: the load reads, and the store writes, the 64 bytes of `px`.
-        let a = if opaque { vdupq_n_u8(255) } else { unsafe { vld4q_u8(px.as_ptr()).3 } };
-        unsafe { vst4q_u8(px.as_mut_ptr(), uint8x16x4_t(r, g, b, a)) };
+        let a = if opaque { vdupq_n_u8(255) } else { unsafe { vld4q_u8(px).3 } };
+        unsafe { vst4q_u8(px, uint8x16x4_t(r, g, b, a)) };
     }
 }
 
 /// No vector form: the scalar form does every pixel.
 #[cfg(any(not(any(target_arch = "x86_64", target_arch = "aarch64")), petunia_force_scalar))]
-fn yuv_vector<const N: usize>(_: &[u8], _: &[u8], _: &[u8], _: &mut [u8], _: bool) -> usize {
-    0
+fn pairs_vector<const N: usize>(_: usize, _: &[u8], _: [&[u8]; 2], _: [&[u8]; 2], _: &mut [u8], _: bool) -> bool {
+    false
 }
 
 /// The pixels across an edge: eight rows of 16 lanes, `p3 p2 p1 p0 q0 q1 q2
@@ -1051,11 +1599,10 @@ mod tests {
         }
     }
 
-    /// The format's transform in 32-bit arithmetic: one dimension at a
-    /// time, columns then rows, rounded at the end.
-    fn reference(coeffs: &[i16; 16], dst: &mut [u8; 64], at: usize) {
-        // `x` times sqrt(2) cos(pi/8) and sqrt(2) sin(pi/8), as the format
-        // rounds them.
+    /// The format's transform of one block in 32-bit arithmetic: one dimension at a time, columns then rows, rounded at the
+    /// end.
+    fn reference(coeffs: &[i16]) -> [i32; 16] {
+        // `x` times sqrt(2) cos(pi/8) and sqrt(2) sin(pi/8), as the format rounds them.
         let by_cos = |x: i32| x + ((x * 20091) >> 16);
         let by_sin = |x: i32| (x * 35468) >> 16;
         let line = |[x0, x1, x2, x3]: [i32; 4]| {
@@ -1064,82 +1611,134 @@ mod tests {
             [sum + far, diff + near, diff - near, sum - far]
         };
         let input = |r: usize, c: usize| i32::from(coeffs[4 * r + c]);
-        let columns: [[i32; 4]; 4] = std::array::from_fn(|c| line([input(0, c), input(1, c), input(2, c), input(3, c)]));
-        for r in 0..4 {
-            let row = line([columns[0][r], columns[1][r], columns[2][r], columns[3][r]]);
-            for (c, v) in row.into_iter().enumerate() {
-                let px = &mut dst[at + 16 * r + c];
-                *px = (i32::from(*px) + ((v + 4) >> 3)).clamp(0, 255) as u8;
-            }
-        }
+        let columns: [[i32; 4]; 4] =
+            std::array::from_fn(|c| line([input(0, c), input(1, c), input(2, c), input(3, c)]));
+        let rows: [[i32; 4]; 4] =
+            std::array::from_fn(|r| line([columns[0][r], columns[1][r], columns[2][r], columns[3][r]]));
+        std::array::from_fn(|i| (rows[i / 4][i % 4] + 4) >> 3)
+    }
+
+    /// The residuals of `blocks` as numbers, block by block, from each layout.
+    fn joined(blocks: &[i16; 64], form: impl Fn(&[i16; 64], &mut [u8; 64], &mut [u8; 64]), square: bool) -> [i32; 64] {
+        let (mut more, mut less) = ([1; 64], [1; 64]);
+        form(blocks, &mut more, &mut less);
+        std::array::from_fn(|i| {
+            let (b, r, c) = (i / 16, i / 4 % 4, i % 4);
+            let at = if square { 8 * (4 * (b / 2) + r) + 4 * (b % 2) + c } else { i };
+            assert!(more[at] == 0 || less[at] == 0);
+            i32::from(more[at]) - i32::from(less[at])
+        })
     }
 
     #[test]
     fn matches_the_32_bit_transform_on_valid_coefficients() {
         let mut next = rng(1);
-        for _ in 0..if cfg!(miri) { 200 } else { 20_000 } {
-            let coeffs: [i16; 16] = std::array::from_fn(|_| (next() % 4096) as i16 - 2048);
-            let start: [u8; 64] = std::array::from_fn(|_| next() as u8);
-            let (mut want, mut got) = (start, start);
-            reference(&coeffs, &mut want, 5);
-            idct_add(&coeffs, &mut got, 5, 16);
-            assert_eq!(got, want, "{coeffs:?}");
+        for n in 0..if cfg!(miri) { 100 } else { 20_000 } {
+            // Whole blocks, blocks of a DC alone and blocks of zeros, mixed.
+            let full: [u64; 4] = std::array::from_fn(|_| if n % 2 == 0 { 2 } else { next() % 3 });
+            let blocks: [i16; 64] = std::array::from_fn(|i| {
+                if full[i / 16] == 2 || (full[i / 16] == 1 && i % 16 == 0) { (next() % 4096) as i16 - 2048 } else { 0 }
+            });
+            let want: Vec<i32> = blocks.chunks(16).flat_map(reference).map(|v| v.clamp(-255, 255)).collect();
+            assert_eq!(joined(&blocks, residuals_of_blocks, false)[..], want, "{blocks:?}");
+            assert_eq!(joined(&blocks, residuals_of_square, true)[..], want, "{blocks:?}");
         }
     }
 
     #[test]
-    fn vector_and_scalar_forms_agree_on_any_coefficients() {
+    fn vector_and_scalar_residuals_agree_on_any_coefficients() {
         let mut next = rng(2);
-        for _ in 0..if cfg!(miri) { 200 } else { 50_000 } {
-            let coeffs: [i16; 16] = std::array::from_fn(|_| next() as i16);
-            let start: [u8; 64] = std::array::from_fn(|_| next() as u8);
-            let (mut want, mut got) = (start, start);
-            idct_add_scalar(&coeffs, &mut want, 7, 16);
-            idct_add(&coeffs, &mut got, 7, 16);
-            assert_eq!(got, want, "{coeffs:?}");
-        }
-    }
-    #[test]
-    fn colour_matches_the_reference_on_every_input() {
-        // Every chroma pair for each luma value, in rows of odd length so the
-        // scalar tail runs too.
-        let lumas: Vec<u8> = if cfg!(miri) { vec![0, 77, 255] } else { (0..=255).collect() };
-        let len = 65_536 + 7;
-        let (mut u, mut v) = (vec![0u8; len], vec![0u8; len]);
-        for i in 0..len {
-            (u[i], v[i]) = ((i & 255) as u8, ((i >> 8) & 255) as u8);
-        }
-        let len = if cfg!(miri) { 300 } else { len };
-        let (mut want, mut got) = (vec![0u8; 3 * len], vec![0u8; 3 * len]);
-        for y in lumas {
-            let ys = vec![y; len];
-            yuv_to_rgb_scalar(&ys, &u[..len], &v[..len], &mut want);
-            yuv_to_rgb(&ys, &u[..len], &v[..len], &mut got);
-            assert_eq!(got, want, "luma {y}");
-            let (mut want4, mut got4) = (vec![9u8; 4 * len], vec![9u8; 4 * len]);
-            yuv_to_rgba_scalar(&ys, &u[..len], &v[..len], &mut want4, false);
-            yuv_to_rgba(&ys, &u[..len], &v[..len], &mut got4, false);
-            assert_eq!(got4, want4, "luma {y}, four bytes");
+        for n in 0..if cfg!(miri) { 100 } else { 50_000 } {
+            let blocks: [i16; 64] = std::array::from_fn(|_| {
+                if n % 4 == 0 { [i16::MIN, i16::MAX, 0, -1][next() as usize % 4] } else { next() as i16 }
+            });
+            let want = joined(&blocks, residuals_scalar::<false>, false);
+            assert_eq!(joined(&blocks, residuals_scalar::<true>, true), want, "{blocks:?}");
+            assert_eq!(joined(&blocks, residuals_of_blocks, false), want, "{blocks:?}");
+            assert_eq!(joined(&blocks, residuals_of_square, true), want, "{blocks:?}");
+            #[cfg(all(target_arch = "x86_64", not(petunia_force_scalar)))]
+            {
+                // SAFETY: SSE2 is part of the x86_64 baseline.
+                assert_eq!(
+                    joined(&blocks, |b, m, l| unsafe { residuals_sse2::<false>(b, m, l) }, false),
+                    want,
+                    "two at a time, {blocks:?}"
+                );
+                // SAFETY: as above.
+                assert_eq!(
+                    joined(&blocks, |b, m, l| unsafe { residuals_sse2::<true>(b, m, l) }, true),
+                    want,
+                    "two at a time, {blocks:?}"
+                );
+            }
         }
     }
 
     #[test]
-    fn colour_handles_every_short_length() {
+    fn subblocks_are_predicted_as_the_scalar_form_predicts_them() {
+        let mut next = rng(7);
+        for n in 0..if cfg!(miri) { 60 } else { 40_000 } {
+            // One mode for all, then a mix; flat, gentle and wild pixels and residuals.
+            let spread = [1u64, 9, 256][n / 11 % 3];
+            let mut byte = || (next() % spread) as u8;
+            let (corner, above, left) = (byte(), std::array::from_fn(|_| byte()), std::array::from_fn(|_| byte()));
+            let more: [[u8; 64]; 4] = std::array::from_fn(|_| std::array::from_fn(|_| byte()));
+            let less: [[u8; 64]; 4] = std::array::from_fn(|_| std::array::from_fn(|_| byte()));
+            let modes: [u8; 16] =
+                std::array::from_fn(|_| if n % 11 < 10 { (n % 11) as u8 } else { (next() % 10) as u8 });
+            let (mut left_want, mut left_got) = (left, left);
+            let (mut want, mut got) = ([0; 256], [0; 256]);
+            subblocks_scalar(corner, &above, &mut left_want, &modes, Residuals { more: &more, less: &less }, &mut want);
+            predict_subblocks(corner, &above, &mut left_got, &modes, Residuals { more: &more, less: &less }, &mut got);
+            assert_eq!(got, want, "{modes:?}");
+            assert_eq!(left_got, left_want);
+            assert_eq!(left_got, std::array::from_fn(|r| got[16 * r + 15]));
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "index out of bounds")]
+    fn a_mode_past_the_last_is_refused() {
+        let none = [[0; 64]; 4];
+        predict_subblocks(0, &[0; 20], &mut [0; 16], &[10; 16], Residuals { more: &none, less: &none }, &mut [0; 256]);
+    }
+
+    #[test]
+    fn colour_matches_the_scalar_form_on_every_input() {
+        // Flat chroma reaches the conversion as it is, so every pair of chroma values meets every luma.
+        let step = if cfg!(miri) { 85 } else { 1 };
+        for u in (0..=255u8).step_by(step) {
+            for v in (0..=255u8).step_by(step) {
+                let y: [u8; 257] = std::array::from_fn(|x| (x as u8).wrapping_add(u));
+                let (us, vs) = ([u; 129], [v; 129]);
+                let (mut want, mut got) = ([0u8; 771], [0u8; 771]);
+                halves_scalar::<3>(&y, [&us, &us], [&vs, &vs], &mut want, false, 0);
+                halves_to_rgb(&y, [&us, &us], [&vs, &vs], &mut got);
+                assert!(got == want, "chroma {u} {v}");
+            }
+        }
+    }
+
+    #[test]
+    fn chroma_is_blended_as_the_scalar_form_blends_it_at_every_width() {
         let mut next = rng(11);
-        for n in 0..100 {
-            let row = |next: &mut dyn FnMut() -> u64| (0..n).map(|_| next() as u8).collect::<Vec<u8>>();
-            let (y, u, v) = (row(&mut next), row(&mut next), row(&mut next));
-            let (mut want, mut got) = (vec![1u8; 3 * n + 5], vec![1u8; 3 * n + 5]);
-            yuv_to_rgb_scalar(&y, &u, &v, &mut want);
-            yuv_to_rgb(&y, &u, &v, &mut got);
-            assert_eq!(got, want, "length {n}");
+        for n in 0..if cfg!(miri) { 80 } else { 600usize } {
+            let mut row = |len: usize| (0..len).map(|_| next() as u8).collect::<Vec<u8>>();
+            let half = n.div_ceil(2);
+            let (y, u0, u1, v0, v1) = (row(n), row(half), row(half), row(half), row(half));
+            let (u, v) = ([&u0[..], &u1[..]], [&v0[..], &v1[..]]);
+            let start = row(3 * n + 5);
+            let (mut want, mut got) = (start.clone(), start);
+            halves_scalar::<3>(&y, u, v, &mut want, false, 0);
+            halves_to_rgb(&y, u, v, &mut got);
+            assert_eq!(got, want, "width {n}");
             for opaque in [false, true] {
                 // Alpha starts as noise: kept unless opaque.
-                let start: Vec<u8> = (0..4 * n + 5).map(|_| next() as u8).collect();
+                let start = row(4 * n + 5);
                 let (mut want, mut got) = (start.clone(), start);
-                yuv_to_rgba_scalar(&y, &u, &v, &mut want, opaque);
-                yuv_to_rgba(&y, &u, &v, &mut got, opaque);
-                assert_eq!(got, want, "length {n}, opaque {opaque}");
+                halves_scalar::<4>(&y, u, v, &mut want, opaque, 0);
+                halves_to_rgba(&y, u, v, &mut got, opaque);
+                assert_eq!(got, want, "width {n}, opaque {opaque}");
             }
         }
     }
@@ -1243,13 +1842,6 @@ mod tests {
             }
             assert_eq!((gu, gv), (wu, wv), "pair {kind:?} vertical {vertical} at {at}");
         }
-    }
-
-    #[test]
-    #[should_panic(expected = "block reaches past the output")]
-    fn a_stride_that_wraps_the_block_bound_is_refused() {
-        // 3 * stride wraps to 2, so an unchecked bound would pass.
-        idct_add(&[0; 16], &mut [0u8; 8], 0, usize::MAX / 3 + 1);
     }
 
     #[test]

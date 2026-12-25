@@ -14,8 +14,9 @@
 //! it at run time, and positioned reads into uninitialised memory on 64-bit Unix. Anywhere else
 //! the function falls back to plain Rust, and the tests check each kernel
 //! against that fallback. The LZ4, BloscLZ and Snappy block decoders in
-//! [`lz4`], [`blosclz`] and [`snappy`] run through raw pointers on every
-//! target, checking each sequence once rather than each access, and are
+//! [`lz4`], [`blosclz`] and [`snappy`] and the DEFLATE block decoder in
+//! [`inflate`] run through raw pointers on every target, checking each
+//! sequence or each round of symbols once rather than each access, and are
 //! tested against plain decoders. [`pool`] keeps threads from
 //! one call to the next for work split across a call's threads. This crate is the one place
 //! outside the JPEG and zstd decoders where petunia uses `unsafe`; the crates
@@ -30,6 +31,7 @@ pub mod blosclz;
 pub mod crc;
 pub mod filter;
 pub mod htj2k;
+pub mod inflate;
 pub mod io;
 pub mod lz4;
 mod lzcopy;
@@ -41,3 +43,4 @@ pub mod snappy;
 pub mod swap;
 pub mod vp8;
 pub mod vp8l;
+pub mod ycc;

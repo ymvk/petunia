@@ -46,6 +46,14 @@ pub fn decode_codestream(
         let samples = reconstruct::stream_window(&ci, parser, &window, le16)?;
         return Ok((samples, ci.primary.num_components));
     }
+    // On more, each tile is on whichever thread takes it. An image whose
+    // tiles are filtered apart, and one tile alone, are read whole.
+    packets.sort_by_key(|p| p.tile);
+    let several = packets.first().zip(packets.last()).is_some_and(|(a, b)| a.tile != b.tile);
+    if several && !ci.image.hard_tiling {
+        let samples = reconstruct::stream_tiles(&ci, &packets, codestream, &window)?;
+        return Ok((samples, ci.primary.num_components));
+    }
     let coeffs = decode_tiles(&ci, &packets, codestream)?;
 
     let samples = reconstruct::reconstruct_and_format_window(&ci, &coeffs, &window, le16)?;

@@ -127,6 +127,8 @@ petunia_macros::x86_v3_copy! {
     /// needs 16-bit output or per-component i32 samples should use
     /// [`decode_any`] directly.
     pub fn decode_tile_u8 = decode::decode_tile_u8;
+    /// [`decode_tile_u8`] of components the container calls YCbCr, in RGB.
+    pub fn decode_tile_u8_ycc = decode::decode_tile_u8_ycc;
     /// [`decode_tile_u8`] at 16 bits per sample.
     pub fn decode_tile_u16 = decode::decode_tile_u16;
     /// Decode a raw codestream or a JP2 file into per-component samples at

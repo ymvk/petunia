@@ -22,7 +22,7 @@
 //! the plane rather than a case analysis over strip pointers.
 
 x86_v3_items! {
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use petunia_kernels::pool::{self, Grain};
 
@@ -204,7 +204,7 @@ struct Region {
 /// takes over along the edge, and the 2x2 corner patches are filtered as if
 /// they were a four-sample run.
 fn overlap_region(v: &mut [i32], r: Region) {
-    overlap_units(v, r, 0..overlap_unit_count(r.h), 0);
+    overlap_units(v, r, 0..overlap_unit_count(r.h), 0, Sides::EDGES);
 }
 
 /// How many units [`overlap_units`] cuts a region `h` rows tall into, which
@@ -213,7 +213,23 @@ fn overlap_unit_count(h: usize) -> usize {
     h / 4 + 1
 }
 
-/// [`overlap_region`] for the rows of `units` alone.
+/// Which sides of a region are edges of the plane the filter runs over, where the four-tap filters take the outermost
+/// samples. On another side a neighbour goes on, and the two samples beside it are left as they are, for
+/// [`filter_seams`] to filter with the neighbour's.
+#[derive(Clone, Copy)]
+struct Sides {
+    left: bool,
+    right: bool,
+    top: bool,
+    bottom: bool,
+}
+
+impl Sides {
+    const EDGES: Self = Self { left: true, right: true, top: true, bottom: true };
+}
+
+/// [`overlap_region`] for the rows of `units` alone. The caller leaves out the first and the last unit where `sides` has
+/// no edge at the top or the bottom.
 ///
 /// A region is filtered in units of rows that share no sample, so they run
 /// in any order and on any threads. Unit 0 is the top two rows, filtered
@@ -222,14 +238,8 @@ fn overlap_unit_count(h: usize) -> usize {
 /// last unit is the bottom two rows. `v` holds the plane from its row `top`
 /// on, which is at or above the first row of the units, and at least as far
 /// as their last.
-fn overlap_units(v: &mut [i32], r: Region, units: std::ops::Range<usize>, top: usize) {
-    let Region {
-        x0,
-        y0,
-        w,
-        h,
-        stride,
-    } = r;
+fn overlap_units(v: &mut [i32], r: Region, units: std::ops::Range<usize>, top: usize, sides: Sides) {
+    let Region { x0, y0, w, h, stride } = r;
     let at = |x: usize, y: usize| (y0 + y - top) * stride + x0 + x;
     // A window starting at 2 spans 2..=5, so the last one starts 4 short of the
     // far edge; the two outermost rows and columns are the edge filters' job.
@@ -256,8 +266,10 @@ fn overlap_units(v: &mut [i32], r: Region, units: std::ops::Range<usize>, top: u
                     overlap_filter_4(v, [at(x, y), at(x + 1, y), at(x + 2, y), at(x + 3, y)]);
                 }
             }
-            for x in [0, w - 2] {
-                overlap_filter_4(v, [at(x, y), at(x + 1, y), at(x, y + 1), at(x + 1, y + 1)]);
+            for (x, edge) in [(0, sides.left), (w - 2, sides.right)] {
+                if edge {
+                    overlap_filter_4(v, [at(x, y), at(x + 1, y), at(x, y + 1), at(x + 1, y + 1)]);
+                }
             }
             continue;
         }
@@ -313,8 +325,10 @@ fn overlap_units(v: &mut [i32], r: Region, units: std::ops::Range<usize>, top: u
         }
         // Left and right edges: vertical four-taps down the outermost two
         // columns.
-        for x in [0, 1, w - 2, w - 1] {
-            overlap_filter_4(v, [at(x, y), at(x, y + 1), at(x, y + 2), at(x, y + 3)]);
+        for (x, edge) in [(0, sides.left), (1, sides.left), (w - 2, sides.right), (w - 1, sides.right)] {
+            if edge {
+                overlap_filter_4(v, [at(x, y), at(x, y + 1), at(x, y + 2), at(x, y + 3)]);
+            }
         }
     }
 }
@@ -367,6 +381,8 @@ pub fn reconstruct(ci: &CodedImage, coeffs: &CoeffPlane) -> Result<SamplePlane> 
 /// Which coefficient plane holds each macroblock, for planes that lie on a
 /// grid, as the planes of an image's tiles do.
 struct Cover<'a> {
+    /// The one plane there is, which holds the whole window, and no grid.
+    one: Option<&'a CoeffPlane>,
     /// The grid's column and row edges in macroblocks, ascending.
     xs: Vec<usize>,
     ys: Vec<usize>,
@@ -375,6 +391,15 @@ struct Cover<'a> {
 }
 
 impl<'a> Cover<'a> {
+    /// The cover `plane` alone makes, checked to hold every macroblock of `window`.
+    fn of(plane: &'a CoeffPlane, window: &Window) -> Result<Self> {
+        let holds = |at: usize, n: usize, (lo, hi): (usize, usize)| at <= lo && hi <= at + n;
+        if !holds(plane.mb_x0, plane.mb_width, window.mbx) || !holds(plane.mb_y0, plane.mb_height, window.mby) {
+            return Err(DecodeError::OutOfRange("no coefficients for part of the window".into()));
+        }
+        Ok(Self { one: Some(plane), xs: Vec::new(), ys: Vec::new(), cells: Vec::new() })
+    }
+
     /// The cover `planes` make, checked to hold every macroblock of `window`.
     fn new(planes: &'a [CoeffPlane], window: &Window) -> Result<Self> {
         let held = || planes.iter().filter(|p| p.mb_width > 0 && p.mb_height > 0);
@@ -397,7 +422,7 @@ impl<'a> Cover<'a> {
                 }
             }
         }
-        let cover = Self { xs, ys, cells };
+        let cover = Self { one: None, xs, ys, cells };
         for mby in window.mby.0..window.mby.1 {
             let spanned: usize = cover.row(mby, window).map(|(mbs, _)| mbs.len()).sum();
             if spanned != window.mbx.1 - window.mbx.0 {
@@ -414,11 +439,12 @@ impl<'a> Cover<'a> {
         // The row's cell, when the grid reaches it.
         let yi = self.ys.partition_point(|&edge| edge <= mby).checked_sub(1).filter(|&yi| yi + 1 < self.ys.len());
         let (x0, x1) = window.mbx;
-        self.xs.windows(2).enumerate().filter_map(move |(xi, x)| {
+        let one = self.one.map(|p| (x0..x1, p));
+        one.into_iter().chain(self.xs.windows(2).enumerate().filter_map(move |(xi, x)| {
             let mbs = x[0].max(x0)..x[1].min(x1);
             let plane = self.cells[yi? * across + xi]?;
             (!mbs.is_empty()).then_some((mbs, plane))
-        })
+        }))
     }
 }
 
@@ -480,7 +506,7 @@ pub fn reconstruct_window(
         if whole {
             pool::for_range_into(plane, 2 * plane_w, 4 * plane_w, Grain::ONE, budget, |units, part| {
                 let top = (4 * units.start).saturating_sub(2);
-                overlap_units(part, region, units, top);
+                overlap_units(part, region, units, top, Sides::EDGES);
             });
         }
     }
@@ -777,6 +803,14 @@ struct FormatParams {
 }
 
 impl FormatParams {
+    /// An output with no sample in it.
+    fn no_samples(&self) -> Formatted {
+        Formatted::Samples(match self.bitdepth {
+            OutputBitDepth::Bd16 | OutputBitDepth::Bd10 => Samples::U16(Vec::new()),
+            _ => Samples::U8(Vec::new()),
+        })
+    }
+
     fn from_image(ci: &CodedImage) -> Result<Self> {
         let ih = &ci.image;
         let hdr = &ci.primary;
@@ -870,70 +904,162 @@ pub(crate) fn reconstruct_and_format_window(
     window: &Window,
     le16: bool,
 ) -> Result<Formatted> {
-    let ih = &ci.image;
-    let hdr = &ci.primary;
-    let clr_fmt = hdr.internal_clr_fmt;
-    let nc = hdr.num_components;
-
-    if matches!(clr_fmt, InternalClrFmt::Yuv420 | InternalClrFmt::Yuv422) {
-        return Err(DecodeError::Unsupported(
-            "sample reconstruction for subsampled chroma (YUV420 / YUV422)".into(),
-        ));
-    }
-    if ih.overlap_mode == OverlapMode::Both {
-        return Err(DecodeError::Unsupported(
-            "first-level overlap filtering (OVERLAP_MODE 2)".into(),
-        ));
-    }
-    let params = FormatParams::from_image(ci)?;
-
-    if ih.hard_tiling {
+    if ci.image.hard_tiling {
         let plane = reconstruct_window(ci, coeffs, window)?;
         return format_window(ci, &plane, window).map(Formatted::Samples);
     }
-
-    let (mbw, mbh) = (window.mbx.1 - window.mbx.0, window.mby.1 - window.mby.0);
-    let (plane_w, plane_h) = (mbw * 16, mbh * 16);
-    let out_rect = window.out;
-    let (w, h) = (out_rect.width as usize, out_rect.height as usize);
-    if w == 0 || h == 0 || nc == 0 || plane_w == 0 || plane_h == 0 {
-        return Ok(Formatted::Samples(match params.bitdepth {
-            OutputBitDepth::Bd16 | OutputBitDepth::Bd10 => Samples::U16(Vec::new()),
-            _ => Samples::U8(Vec::new()),
-        }));
+    let (params, g) = set_up(ci, window)?;
+    if g.is_empty() {
+        return Ok(params.no_samples());
     }
-
+    let nc = ci.primary.num_components;
     let cover = Cover::new(coeffs, window)?;
-    let x0 = (out_rect.x + ih.left_margin) as usize - window.mbx.0 * 16;
-    let y0 = (out_rect.y + ih.top_margin) as usize - window.mby.0 * 16;
-    let overlap = ih.overlap_mode != OverlapMode::None;
-    let geometry = Geometry { plane_w, plane_h, x0, y0, w, h, overlap };
-    let rows = BandSplit { mbh, row_elems: w * nc, y0, h, overlap };
-
+    let split = BandSplit { mbh: g.plane_h / 16, row_elems: g.w * nc, y0: g.y0, h: g.h, overlap: g.overlap };
+    let row = g.w * nc;
     match params.bitdepth {
         OutputBitDepth::Bd16 | OutputBitDepth::Bd10 if le16 => {
-            let mut out = vec![[0u8; 2]; w * h * nc];
-            rows.stream(&mut out, |band, oy0, dst| {
-                stream_band_u16(ci, &mut Coeffs::Planes(&cover), window, geometry, params, band, oy0, dst, u16::to_le_bytes)
+            let mut out = vec![[0u8; 2]; g.h * row];
+            split.stream(&mut out, |band, dst| {
+                with_finish_u16!(params, u16::to_le_bytes, |finish| {
+                    stream_band(
+                        ci,
+                        &mut Coeffs::Planes(&cover),
+                        window,
+                        g,
+                        params.colour,
+                        band,
+                        Sides::EDGES,
+                        None,
+                        dst.chunks_exact_mut(row),
+                        finish,
+                    )
+                })
             })?;
             Ok(Formatted::U16Le(out.into_flattened()))
         }
         OutputBitDepth::Bd16 | OutputBitDepth::Bd10 => {
-            let mut out = vec![0u16; w * h * nc];
-            rows.stream(&mut out, |band, oy0, dst| {
-                stream_band_u16(ci, &mut Coeffs::Planes(&cover), window, geometry, params, band, oy0, dst, |v| v)
+            let mut out = vec![0u16; g.h * row];
+            split.stream(&mut out, |band, dst| {
+                with_finish_u16!(params, std::convert::identity::<u16>, |finish| {
+                    stream_band(
+                        ci,
+                        &mut Coeffs::Planes(&cover),
+                        window,
+                        g,
+                        params.colour,
+                        band,
+                        Sides::EDGES,
+                        None,
+                        dst.chunks_exact_mut(row),
+                        finish,
+                    )
+                })
             })?;
             Ok(Formatted::Samples(Samples::U16(out)))
         }
         _ => {
-            let mut out = petunia_kernels::mem::zeroed(w * h * nc);
-            rows.stream(&mut out, |band, oy0, dst| {
-                stream_band_u8(ci, &mut Coeffs::Planes(&cover), window, geometry, params, band, oy0, dst)
+            let mut out = petunia_kernels::mem::zeroed(g.h * row);
+            split.stream(&mut out, |band, dst| {
+                with_finish_u8!(params, |finish| {
+                    stream_band(
+                        ci,
+                        &mut Coeffs::Planes(&cover),
+                        window,
+                        g,
+                        params.colour,
+                        band,
+                        Sides::EDGES,
+                        None,
+                        dst.chunks_exact_mut(row),
+                        finish,
+                    )
+                })
             })?;
             Ok(Formatted::Samples(Samples::U8(out)))
         }
     }
 }
+
+/// How `window` is formatted and where its samples lie, once the image is known to be one this module reconstructs.
+fn set_up(ci: &CodedImage, window: &Window) -> Result<(FormatParams, Geometry)> {
+    let ih = &ci.image;
+    let clr_fmt = ci.primary.internal_clr_fmt;
+    if matches!(clr_fmt, InternalClrFmt::Yuv420 | InternalClrFmt::Yuv422) {
+        return Err(DecodeError::Unsupported("sample reconstruction for subsampled chroma (YUV420 / YUV422)".into()));
+    }
+    if ih.overlap_mode == OverlapMode::Both {
+        return Err(DecodeError::Unsupported("first-level overlap filtering (OVERLAP_MODE 2)".into()));
+    }
+    let params = FormatParams::from_image(ci)?;
+    let out = window.out;
+    let g = Geometry {
+        plane_w: (window.mbx.1 - window.mbx.0) * 16,
+        plane_h: (window.mby.1 - window.mby.0) * 16,
+        x0: ((out.x + ih.left_margin) as usize).saturating_sub(window.mbx.0 * 16),
+        y0: ((out.y + ih.top_margin) as usize).saturating_sub(window.mby.0 * 16),
+        w: if ci.primary.num_components == 0 { 0 } else { out.width as usize },
+        h: out.height as usize,
+        overlap: ih.overlap_mode != OverlapMode::None,
+    };
+    Ok((params, g))
+}
+
+/// Run `$body` with `$finish` the step from a sample to an 8-bit output value under `$params`.
+///
+/// The closures take the values, not references to them: where the band
+/// loop is not inlined into this frame, the bytes it stores could alias
+/// such a reference, and the loop that formats a row would stay scalar.
+macro_rules! with_finish_u8 {
+    ($params:expr, |$finish:ident| $body:expr) => {{
+        let FormatParams { add, clip_low: low, clip_high: high, scale, shift_bits: shift, .. } = $params;
+        match ($params.bitdepth, scale, shift) {
+            (OutputBitDepth::Bd8, 0, 0) => {
+                let $finish = move |s: i32| s.wrapping_add(add).clamp(low, high) as u8;
+                $body
+            }
+            (OutputBitDepth::Bd8, 3, 0) => {
+                let $finish = move |s: i32| (s.wrapping_add(add) >> 3).clamp(low, high) as u8;
+                $body
+            }
+            (OutputBitDepth::Bd5, _, _) => {
+                let $finish = move |s: i32| widen5(((s.wrapping_add(add) >> scale) << shift).clamp(low, high) as u8);
+                $body
+            }
+            _ => {
+                let $finish = move |s: i32| ((s.wrapping_add(add) >> scale) << shift).clamp(low, high) as u8;
+                $body
+            }
+        }
+    }};
+}
+use with_finish_u8;
+
+/// [`with_finish_u8`] for a 16-bit output, each value through `$wrap`.
+macro_rules! with_finish_u16 {
+    ($params:expr, $wrap:expr, |$finish:ident| $body:expr) => {{
+        let FormatParams { add, clip_low: low, clip_high: high, scale, shift_bits: shift, .. } = $params;
+        match ($params.bitdepth, scale, shift) {
+            (OutputBitDepth::Bd16, 0, 0) => {
+                let $finish = move |s: i32| $wrap(s.wrapping_add(add).clamp(low, high) as u16);
+                $body
+            }
+            (OutputBitDepth::Bd16, 3, 0) => {
+                let $finish = move |s: i32| $wrap((s.wrapping_add(add) >> 3).clamp(low, high) as u16);
+                $body
+            }
+            (OutputBitDepth::Bd10, _, _) => {
+                let $finish =
+                    move |s: i32| $wrap(widen10(((s.wrapping_add(add) >> scale) << shift).clamp(low, high) as u16));
+                $body
+            }
+            _ => {
+                let $finish = move |s: i32| $wrap(((s.wrapping_add(add) >> scale) << shift).clamp(low, high) as u16);
+                $body
+            }
+        }
+    }};
+}
+use with_finish_u16;
 
 /// [`reconstruct_and_format_window`] on one thread for a soft-tiled image,
 /// reading each macroblock row's coefficients from `parser` just before the
@@ -945,55 +1071,430 @@ pub(crate) fn stream_window(
     window: &Window,
     le16: bool,
 ) -> Result<Formatted> {
-    let ih = &ci.image;
-    let hdr = &ci.primary;
-    let nc = hdr.num_components;
-    if matches!(hdr.internal_clr_fmt, InternalClrFmt::Yuv420 | InternalClrFmt::Yuv422) {
-        return Err(DecodeError::Unsupported(
-            "sample reconstruction for subsampled chroma (YUV420 / YUV422)".into(),
-        ));
-    }
-    if ih.overlap_mode == OverlapMode::Both {
-        return Err(DecodeError::Unsupported(
-            "first-level overlap filtering (OVERLAP_MODE 2)".into(),
-        ));
-    }
-    let params = FormatParams::from_image(ci)?;
-    let (mbw, mbh) = (window.mbx.1 - window.mbx.0, window.mby.1 - window.mby.0);
-    let (plane_w, plane_h) = (mbw * 16, mbh * 16);
-    let out_rect = window.out;
-    let (w, h) = (out_rect.width as usize, out_rect.height as usize);
-    if w == 0 || h == 0 || nc == 0 || plane_w == 0 || plane_h == 0 {
+    let (params, g) = set_up(ci, window)?;
+    if g.is_empty() {
         parser.finish()?;
-        return Ok(Formatted::Samples(match params.bitdepth {
-            OutputBitDepth::Bd16 | OutputBitDepth::Bd10 => Samples::U16(Vec::new()),
-            _ => Samples::U8(Vec::new()),
-        }));
+        return Ok(params.no_samples());
     }
-    let x0 = (out_rect.x + ih.left_margin) as usize - window.mbx.0 * 16;
-    let y0 = (out_rect.y + ih.top_margin) as usize - window.mby.0 * 16;
-    let overlap = ih.overlap_mode != OverlapMode::None;
-    let g = Geometry { plane_w, plane_h, x0, y0, w, h, overlap };
+    let row = g.w * ci.primary.num_components;
+    let band = 0..g.plane_h / 16;
     let coeffs = &mut Coeffs::Parser(&mut parser);
     let out = match params.bitdepth {
         OutputBitDepth::Bd16 | OutputBitDepth::Bd10 if le16 => {
-            let mut out = vec![[0u8; 2]; w * h * nc];
-            stream_band_u16(ci, coeffs, window, g, params, 0..mbh, 0, &mut out, u16::to_le_bytes)?;
+            let mut out = vec![[0u8; 2]; g.h * row];
+            with_finish_u16!(params, u16::to_le_bytes, |finish| {
+                stream_band(
+                    ci,
+                    coeffs,
+                    window,
+                    g,
+                    params.colour,
+                    band,
+                    Sides::EDGES,
+                    None,
+                    out.chunks_exact_mut(row),
+                    finish,
+                )
+            })?;
             Formatted::U16Le(out.into_flattened())
         }
         OutputBitDepth::Bd16 | OutputBitDepth::Bd10 => {
-            let mut out = vec![0u16; w * h * nc];
-            stream_band_u16(ci, coeffs, window, g, params, 0..mbh, 0, &mut out, |v| v)?;
+            let mut out = vec![0u16; g.h * row];
+            with_finish_u16!(params, std::convert::identity::<u16>, |finish| {
+                stream_band(
+                    ci,
+                    coeffs,
+                    window,
+                    g,
+                    params.colour,
+                    band,
+                    Sides::EDGES,
+                    None,
+                    out.chunks_exact_mut(row),
+                    finish,
+                )
+            })?;
             Formatted::Samples(Samples::U16(out))
         }
         _ => {
-            let mut out = petunia_kernels::mem::zeroed(w * h * nc);
-            stream_band_u8(ci, coeffs, window, g, params, 0..mbh, 0, &mut out)?;
+            let mut out = petunia_kernels::mem::zeroed(g.h * row);
+            with_finish_u8!(params, |finish| {
+                stream_band(
+                    ci,
+                    coeffs,
+                    window,
+                    g,
+                    params.colour,
+                    band,
+                    Sides::EDGES,
+                    None,
+                    out.chunks_exact_mut(row),
+                    finish,
+                )
+            })?;
             Formatted::Samples(Samples::U8(out))
         }
     };
     parser.finish()?;
     Ok(out)
+}
+
+/// The samples of one tile within two of each side it shares with another, as the transforms leave them: what the
+/// filter windows across those sides need of the tile once its coefficients and its other samples are gone.
+struct Rim {
+    /// Two samples a row for the left side, then for the right, then two rows for the top and two for the bottom,
+    /// component by component; nothing for a side that is the window's.
+    data: Vec<i32>,
+    w: usize,
+    h: usize,
+    sides: Sides,
+    /// Where the right, the top and the bottom side start in `data`.
+    at: [usize; 3],
+}
+
+impl Rim {
+    fn new(nc: usize, w: usize, h: usize, sides: Sides) -> Self {
+        let side = |edge: bool, len: usize| if edge { 0 } else { 2 * nc * len };
+        let right = side(sides.left, h);
+        let top = right + side(sides.right, h);
+        let bottom = top + side(sides.top, w);
+        Self { data: vec![0; bottom + side(sides.bottom, w)], w, h, sides, at: [right, top, bottom] }
+    }
+
+    /// Keep what the rim has of component `i` in `rows`, whole rows of the tile from its row `y` on.
+    fn keep(&mut self, i: usize, y: usize, rows: &[i32]) {
+        let (w, h, [right, top, bottom]) = (self.w, self.h, self.at);
+        for (y, row) in (y..).zip(rows.chunks_exact(w)) {
+            let at = 2 * (i * h + y);
+            if !self.sides.left {
+                self.data[at..at + 2].copy_from_slice(&row[..2]);
+            }
+            if !self.sides.right {
+                self.data[right + at..right + at + 2].copy_from_slice(&row[w - 2..]);
+            }
+            if !self.sides.top && y < 2 {
+                self.data[top + (2 * i + y) * w..][..w].copy_from_slice(row);
+            }
+            if !self.sides.bottom && y + 2 >= h {
+                self.data[bottom + (2 * i + y + 2 - h) * w..][..w].copy_from_slice(row);
+            }
+        }
+    }
+
+    /// The two samples of row `y` beside the left side.
+    #[inline(always)]
+    fn left(&self, i: usize, y: usize) -> &[i32] {
+        &self.data[2 * (i * self.h + y)..][..2]
+    }
+
+    /// The two samples of row `y` beside the right side.
+    #[inline(always)]
+    fn right(&self, i: usize, y: usize) -> &[i32] {
+        &self.data[self.at[0] + 2 * (i * self.h + y)..][..2]
+    }
+
+    /// Row `y` of the two beside the top side.
+    fn top(&self, i: usize, y: usize) -> &[i32] {
+        &self.data[self.at[1] + (2 * i + y) * self.w..][..self.w]
+    }
+
+    /// Row `y` of the two beside the bottom side.
+    fn bottom(&self, i: usize, y: usize) -> &[i32] {
+        &self.data[self.at[2] + (2 * i + y) * self.w..][..self.w]
+    }
+}
+
+/// The tiles under a window: the macroblocks of the window each column and each row of them holds.
+struct TileGrid {
+    cols: Vec<(usize, usize)>,
+    rows: Vec<(usize, usize)>,
+}
+
+impl TileGrid {
+    fn new(ci: &CodedImage, window: &Window) -> Self {
+        let within = |edges: &[u32], (lo, hi): (usize, usize)| {
+            let spans = edges.windows(2).map(|e| ((e[0] as usize).max(lo), (e[1] as usize).min(hi)));
+            spans.filter(|s| s.0 < s.1).collect()
+        };
+        Self {
+            cols: within(&ci.image.left_mb_index_of_tile, window.mbx),
+            rows: within(&ci.image.top_mb_index_of_tile, window.mby),
+        }
+    }
+}
+
+/// [`stream_window`] on several threads, a tile at a time: each tile is read and reconstructed a few macroblock rows at
+/// a time, as the whole window is there, into its own rectangle of the output. It leaves out the two samples beside
+/// every side it shares, whose filter windows need the neighbour's samples too, and keeps their unfiltered values
+/// ([`Rim`]) for [`filter_seams`] to finish once every tile is done. So a decode holds a few macroblock rows of
+/// coefficients for each tile being read, not every tile's.
+///
+/// `packets` are the window's, those of one tile next to each other and the tiles in raster order. 16-bit samples come
+/// back as little-endian bytes.
+///
+/// # Errors
+///
+/// The error of the first tile, in raster order, that fails to parse.
+pub(crate) fn stream_tiles(
+    ci: &CodedImage,
+    packets: &[crate::tile::BandPacket],
+    codestream: &[u8],
+    window: &Window,
+) -> Result<Formatted> {
+    let (params, g) = set_up(ci, window)?;
+    let deep = matches!(params.bitdepth, OutputBitDepth::Bd16 | OutputBitDepth::Bd10);
+    if g.is_empty() {
+        return Ok(params.no_samples());
+    }
+    let bytes = g.w * ci.primary.num_components * if deep { 2 } else { 1 };
+    let mut out = petunia_kernels::mem::zeroed(g.h * bytes);
+    if deep {
+        with_finish_u16!(params, u16::to_le_bytes, |finish| {
+            fill_tiles(
+                ci,
+                packets,
+                codestream,
+                window,
+                g,
+                params.colour,
+                &mut out,
+                |row| row.as_chunks_mut::<2>().0,
+                finish,
+            )
+        })?;
+        Ok(Formatted::U16Le(out))
+    } else {
+        with_finish_u8!(params, |finish| fill_tiles(
+            ci,
+            packets,
+            codestream,
+            window,
+            g,
+            params.colour,
+            &mut out,
+            |row| row,
+            finish
+        ))?;
+        Ok(Formatted::Samples(Samples::U8(out)))
+    }
+}
+
+/// The two passes of [`stream_tiles`] into `out`, whose bytes `cells` takes as output values.
+#[allow(clippy::too_many_arguments)]
+fn fill_tiles<T: Copy>(
+    ci: &CodedImage,
+    packets: &[crate::tile::BandPacket],
+    codestream: &[u8],
+    window: &Window,
+    g: Geometry,
+    colour: bool,
+    out: &mut [u8],
+    cells: impl for<'r> Fn(&'r mut [u8]) -> &'r mut [T] + Copy + Sync,
+    finish: impl Fn(i32) -> T + Copy + Sync,
+) -> Result<()> {
+    let nc = ci.primary.num_components;
+    let budget = threads();
+    let grid = TileGrid::new(ci, window);
+    let across = grid.cols.len();
+    let own: Vec<&[crate::tile::BandPacket]> = packets.chunk_by(|a, b| a.tile == b.tile).collect();
+    if own.len() != across * grid.rows.len() {
+        return Err(DecodeError::OutOfRange("no coefficients for part of the window".into()));
+    }
+    let (stride, pixel) = (out.len() / g.h, out.len() / g.h / g.w);
+    // Each tile's own samples, and which of them the output shows.
+    let part = |k: usize| {
+        let (col, row) = (grid.cols[k % across], grid.rows[k / across]);
+        let edge = |at: usize, n: usize| (at == 0, at + 1 == n);
+        let ((left, right), (top, bottom)) = (edge(k % across, across), edge(k / across, grid.rows.len()));
+        let seam = |side: bool| if side || !g.overlap { 0 } else { 2 };
+        // The visible run of one axis, from the tile's first sample: its start and length.
+        let run = |mbs: (usize, usize), first: usize, before: bool, after: bool, from: usize, len: usize| {
+            let (lo, hi) = ((mbs.0 - first) * 16, (mbs.1 - first) * 16);
+            let start = (lo + seam(before)).max(from);
+            (start - lo, (hi - seam(after)).min(from + len).saturating_sub(start))
+        };
+        let (x0, w) = run(col, window.mbx.0, left, right, g.x0, g.w);
+        let (y0, h) = run(row, window.mby.0, top, bottom, g.y0, g.h);
+        let (plane_w, plane_h) = ((col.1 - col.0) * 16, (row.1 - row.0) * 16);
+        let shown = Geometry { plane_w, plane_h, x0, y0, w, h: if w == 0 { 0 } else { h }, overlap: g.overlap };
+        (Window { mbx: col, mby: row, out: window.out }, shown, Sides { left, right, top, bottom })
+    };
+    let blocks: Vec<pool::Block> = (0..own.len())
+        .map(|k| {
+            let (tile, shown, _) = part(k);
+            if shown.w == 0 || shown.h == 0 {
+                return pool::Block { at: 0, run: 0, rows: 0 };
+            }
+            let x = (tile.mbx.0 - window.mbx.0) * 16 + shown.x0 - g.x0;
+            let y = (tile.mby.0 - window.mby.0) * 16 + shown.y0 - g.y0;
+            pool::Block { at: y * stride + x * pixel, run: shown.w * pixel, rows: shown.h }
+        })
+        .collect();
+    let rims: Vec<OnceLock<Result<Rim>>> = own.iter().map(|_| OnceLock::new()).collect();
+    let lent = pool::for_units_into_rect_blocks(out, stride, &blocks, false, budget, |k, mut block| {
+        let (tile, shown, sides) = part(k);
+        let mut decode = || {
+            let mut parser = crate::decode::RowParser::new(ci, own[k], codestream, true);
+            let mut rim = Rim::new(if g.overlap { nc } else { 0 }, shown.plane_w, shown.plane_h, sides);
+            let coeffs = &mut Coeffs::Parser(&mut parser);
+            let rows = block.rows_mut().map(cells);
+            let keep = g.overlap.then_some(&mut rim);
+            stream_band(ci, coeffs, &tile, shown, colour, 0..shown.plane_h / 16, sides, keep, rows, finish)?;
+            parser.finish()?;
+            Ok(rim)
+        };
+        let _ = rims[k].set(decode());
+    });
+    let rims: Vec<Rim> = rims
+        .into_iter()
+        .map(|r| r.into_inner().unwrap_or_else(|| Err(DecodeError::OutOfRange("a tile left unread".into()))))
+        .collect::<Result<_>>()?;
+    if !lent {
+        return Err(DecodeError::OutOfRange("tiles that overlap".into()));
+    }
+    if !g.overlap || rims.len() == 1 {
+        return Ok(());
+    }
+    // A row of tiles finishes the sides between its own tiles and the one below it, so the rows of tiles share no output
+    // row.
+    let first = |r: usize| if r == 0 { 0 } else { (grid.rows[r].0 - window.mby.0) * 16 + 2 };
+    let shown = |y: usize| y.clamp(g.y0, g.y0 + g.h) - g.y0;
+    let blocks: Vec<pool::Block> = (0..grid.rows.len())
+        .map(|r| {
+            let end = if r + 1 < grid.rows.len() { shown(first(r + 1)) } else { g.h };
+            pool::Block { at: shown(first(r)) * stride, run: stride, rows: end - shown(first(r)) }
+        })
+        .collect();
+    pool::for_units_into_rect_blocks(out, stride, &blocks, false, budget, |r, mut block| {
+        let below = rims.get((r + 1) * across..(r + 2) * across);
+        filter_seams(
+            &rims[r * across..(r + 1) * across],
+            below,
+            g,
+            first(r),
+            nc,
+            colour,
+            block.rows_mut().map(cells),
+            finish,
+        );
+    });
+    Ok(())
+}
+
+/// Filter and write the samples beside the sides a row of tiles shares, from the rims `row` of its tiles and `below` of
+/// the ones under them: across the sides between two of its tiles, and then the four rows across the side below it.
+/// `rows` are the output rows from the plane's row `y` on, which is the row's first, or its third below another row.
+#[allow(clippy::too_many_arguments)]
+fn filter_seams<'o, T: Copy + 'o>(
+    row: &[Rim],
+    below: Option<&[Rim]>,
+    g: Geometry,
+    mut y: usize,
+    nc: usize,
+    colour: bool,
+    mut rows: impl Iterator<Item = &'o mut [T]>,
+    finish: impl Fn(i32) -> T + Copy,
+) {
+    let (h, sides) = (row[0].h, row[0].sides);
+    let shown = |y: usize| (g.y0..g.y0 + g.h).contains(&y);
+    // The windows across each side, side by side, four rows at a time.
+    let seams = row.len() - 1;
+    let stride = 4 * seams.next_multiple_of(LANES);
+    let mut strip = vec![0i32; nc * 4 * stride.max(if below.is_some() { g.plane_w } else { 0 })];
+    let last = overlap_unit_count(h) - 1;
+    let units = usize::from(!sides.top)..if sides.bottom { last + 1 } else { last };
+    for unit in units {
+        // The tile's rows this unit filters, as in [`overlap_units`].
+        let (from, count) = if unit == 0 { (0, 2) } else { (4 * unit - 2, if unit == last { 2 } else { 4 }) };
+        // One tile alone in its row has no such window, and only the rows to step over.
+        for (i, comp) in strip.chunks_exact_mut((4 * stride).max(1)).take(if seams == 0 { 0 } else { nc }).enumerate() {
+            for (r, line) in comp.chunks_exact_mut(stride).take(count).enumerate() {
+                for (px, pair) in line.as_chunks_mut::<4>().0.iter_mut().zip(row.windows(2)) {
+                    px[..2].copy_from_slice(pair[0].right(i, from + r));
+                    px[2..].copy_from_slice(pair[1].left(i, from + r));
+                }
+            }
+            if count == 2 {
+                for x in 0..2 * seams {
+                    let at = x / seams * stride + x % seams * 4;
+                    overlap_filter_4(comp, [at, at + 1, at + 2, at + 3]);
+                }
+            } else {
+                filter_windows(comp, stride);
+            }
+        }
+        for r in 0..count {
+            if shown(y)
+                && let Some(out) = rows.next()
+            {
+                let mut edge = 0;
+                for (k, tile) in row[..seams].iter().enumerate() {
+                    edge += tile.w;
+                    let (a, b) = ((edge - 2).max(g.x0), (edge + 2).min(g.x0 + g.w));
+                    if a < b {
+                        let out = &mut out[(a - g.x0) * nc..(b - g.x0) * nc];
+                        format_one_row(
+                            &strip,
+                            4 * stride,
+                            nc,
+                            r * stride + 4 * k + a + 2 - edge,
+                            b - a,
+                            colour,
+                            out,
+                            &finish,
+                        );
+                    }
+                }
+            }
+            y += 1;
+        }
+    }
+    let Some(below) = below else { return };
+    // The two rows above the side and the two under it, a whole plane wide: the second unit of a region that starts two
+    // rows higher.
+    let w = g.plane_w;
+    let region = Region { x0: 0, y0: 0, w, h: 8, stride: w };
+    for (i, comp) in strip[..nc * 4 * w].chunks_exact_mut(4 * w).enumerate() {
+        for (r, line) in comp.chunks_exact_mut(w).enumerate() {
+            let mut x = 0;
+            for (above, under) in row.iter().zip(below) {
+                let part = if r < 2 { above.bottom(i, r) } else { under.top(i, r - 2) };
+                line[x..x + part.len()].copy_from_slice(part);
+                x += part.len();
+            }
+        }
+        overlap_units(comp, region, 1..2, 2, Sides::EDGES);
+    }
+    for r in 0..4 {
+        if shown(y)
+            && let Some(out) = rows.next()
+        {
+            format_one_row(&strip, 4 * w, nc, r * w + g.x0, g.w, colour, out, &finish);
+        }
+        y += 1;
+    }
+}
+
+/// Filter four rows of 4x4 windows that touch, `LANES` of them at a time; `stride`, the rows' length, holds whole lanes.
+fn filter_windows(v: &mut [i32], stride: usize) {
+    for at in (0..stride).step_by(4 * LANES) {
+        let mut x = [[0i32; LANES]; 16];
+        for r in 0..4 {
+            for (l, px) in v[at + r * stride..][..4 * LANES].as_chunks::<4>().0.iter().enumerate() {
+                for c in 0..4 {
+                    x[r * 4 + c][l] = px[c];
+                }
+            }
+        }
+        overlap_filter_4x4_lanes(&mut x);
+        for r in 0..4 {
+            for (l, px) in v[at + r * stride..][..4 * LANES].as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                for c in 0..4 {
+                    px[c] = x[r * 4 + c][l];
+                }
+            }
+        }
+    }
 }
 
 /// Macroblock rows a band transforms, filters and writes out at a time.
@@ -1016,6 +1517,13 @@ struct Geometry {
     w: usize,
     h: usize,
     overlap: bool,
+}
+
+impl Geometry {
+    /// Whether the output holds no sample.
+    fn is_empty(&self) -> bool {
+        self.w == 0 || self.h == 0 || self.plane_w == 0 || self.plane_h == 0
+    }
 }
 
 /// How a window's macroblock rows are cut into bands, one per thread of the
@@ -1043,15 +1551,15 @@ impl BandSplit {
     fn stream<T: Send>(
         &self,
         out: &mut [T],
-        band: impl Fn(std::ops::Range<usize>, usize, &mut [T]) -> Result<()> + Sync,
+        band: impl Fn(std::ops::Range<usize>, &mut [T]) -> Result<()> + Sync,
     ) -> Result<()> {
         let budget = threads();
         let n = budget.min(self.mbh).max(1);
         if n == 1 {
-            return band(0..self.mbh, 0, out);
+            return band(0..self.mbh, out);
         }
         let mut rest = out;
-        let mut slices: Vec<(usize, usize, usize, Mutex<&mut [T]>)> = Vec::with_capacity(n);
+        let mut slices: Vec<(usize, usize, Mutex<&mut [T]>)> = Vec::with_capacity(n);
         let mut cursor = 0usize;
         for k in 0..n {
             let (b0, b1, oy0, oy1) = self.bounds(k, n);
@@ -1059,13 +1567,13 @@ impl BandSplit {
             let (head, tail) = rest.split_at_mut((oy1 - oy0) * self.row_elems);
             rest = tail;
             cursor = oy1;
-            slices.push((b0, b1, oy0, Mutex::new(head)));
+            slices.push((b0, b1, Mutex::new(head)));
         }
         let failed = Mutex::new(None);
         pool::for_units(slices.len(), budget, |k| {
-            let (b0, b1, oy0, ref m) = slices[k];
+            let (b0, b1, ref m) = slices[k];
             let mut dst = m.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Err(e) = band(b0..b1, oy0, &mut dst) {
+            if let Err(e) = band(b0..b1, &mut dst) {
                 failed.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert(e);
             }
         });
@@ -1073,102 +1581,22 @@ impl BandSplit {
     }
 }
 
+/// Reconstruct the macroblock rows `band` of `window` and format what `g` shows of them into `rows`, the band's output
+/// rows from the top. Where `sides` has no edge the samples beside the side are kept in `rim` instead, unfiltered.
 #[allow(clippy::too_many_arguments)]
-fn stream_band_u8(
+fn stream_band<'o, T: Copy + 'o, F: Fn(i32) -> T>(
     ci: &CodedImage,
     coeffs: &mut Coeffs<'_, '_, '_>,
     window: &Window,
     g: Geometry,
-    params: FormatParams,
-    band: std::ops::Range<usize>,
-    out_oy0: usize,
-    out: &mut [u8],
-) -> Result<()> {
-    let Geometry { plane_w, plane_h, x0, y0, w, h, overlap } = g;
-    let add = params.add;
-    let low = params.clip_low;
-    let high = params.clip_high;
-    let scale = params.scale;
-    let shift = params.shift_bits;
-    // The closures take the values, not references to them: where the band
-    // loop is not inlined into this frame, the bytes it stores could alias
-    // such a reference, and the loop that formats a row would stay scalar.
-    match (params.bitdepth, scale, shift) {
-        (OutputBitDepth::Bd8, 0, 0) => stream_band(
-            ci, coeffs, window, plane_w, plane_h, x0, y0, w, h, overlap, params.colour, band, out_oy0, out,
-            move |s| s.wrapping_add(add).clamp(low, high) as u8,
-        ),
-        (OutputBitDepth::Bd8, 3, 0) => stream_band(
-            ci, coeffs, window, plane_w, plane_h, x0, y0, w, h, overlap, params.colour, band, out_oy0, out,
-            move |s| (s.wrapping_add(add) >> 3).clamp(low, high) as u8,
-        ),
-        (OutputBitDepth::Bd5, _, _) => stream_band(
-            ci, coeffs, window, plane_w, plane_h, x0, y0, w, h, overlap, params.colour, band, out_oy0, out,
-            move |s| widen5(((s.wrapping_add(add) >> scale) << shift).clamp(low, high) as u8),
-        ),
-        _ => stream_band(
-            ci, coeffs, window, plane_w, plane_h, x0, y0, w, h, overlap, params.colour, band, out_oy0, out,
-            move |s| ((s.wrapping_add(add) >> scale) << shift).clamp(low, high) as u8,
-        ),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn stream_band_u16<T: Copy>(
-    ci: &CodedImage,
-    coeffs: &mut Coeffs<'_, '_, '_>,
-    window: &Window,
-    g: Geometry,
-    params: FormatParams,
-    band: std::ops::Range<usize>,
-    out_oy0: usize,
-    out: &mut [T],
-    wrap: impl Fn(u16) -> T + Copy,
-) -> Result<()> {
-    let Geometry { plane_w, plane_h, x0, y0, w, h, overlap } = g;
-    let add = params.add;
-    let low = params.clip_low;
-    let high = params.clip_high;
-    let scale = params.scale;
-    let shift = params.shift_bits;
-    match (params.bitdepth, scale, shift) {
-        (OutputBitDepth::Bd16, 0, 0) => stream_band(
-            ci, coeffs, window, plane_w, plane_h, x0, y0, w, h, overlap, params.colour, band, out_oy0, out,
-            move |s| wrap(s.wrapping_add(add).clamp(low, high) as u16),
-        ),
-        (OutputBitDepth::Bd16, 3, 0) => stream_band(
-            ci, coeffs, window, plane_w, plane_h, x0, y0, w, h, overlap, params.colour, band, out_oy0, out,
-            move |s| wrap((s.wrapping_add(add) >> 3).clamp(low, high) as u16),
-        ),
-        (OutputBitDepth::Bd10, _, _) => stream_band(
-            ci, coeffs, window, plane_w, plane_h, x0, y0, w, h, overlap, params.colour, band, out_oy0, out,
-            move |s| wrap(widen10(((s.wrapping_add(add) >> scale) << shift).clamp(low, high) as u16)),
-        ),
-        _ => stream_band(
-            ci, coeffs, window, plane_w, plane_h, x0, y0, w, h, overlap, params.colour, band, out_oy0, out,
-            move |s| wrap(((s.wrapping_add(add) >> scale) << shift).clamp(low, high) as u16),
-        ),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn stream_band<T: Copy, F: Fn(i32) -> T>(
-    ci: &CodedImage,
-    coeffs: &mut Coeffs<'_, '_, '_>,
-    window: &Window,
-    plane_w: usize,
-    plane_h: usize,
-    x0: usize,
-    y0: usize,
-    w: usize,
-    h: usize,
-    overlap: bool,
     colour: bool,
     band: std::ops::Range<usize>,
-    out_oy0: usize,
-    out: &mut [T],
+    sides: Sides,
+    mut rim: Option<&mut Rim>,
+    mut rows: impl Iterator<Item = &'o mut [T]>,
     finish: F,
 ) -> Result<()> {
+    let Geometry { plane_w, plane_h, x0, y0, w, h, overlap } = g;
     let nc = ci.primary.num_components;
     let mbh = window.mby.1 - window.mby.0;
     let max_mbs = (band.end - band.start).clamp(1, CHUNK_MBS);
@@ -1186,8 +1614,7 @@ fn stream_band<T: Copy, F: Fn(i32) -> T>(
         }
         for py in vis_start..vis_end {
             let local_r = py - plane_y_start;
-            let oy = py - y0 - out_oy0;
-            let out_row = &mut out[oy * w * nc..(oy + 1) * w * nc];
+            let Some(out_row) = rows.next() else { return };
             format_one_row(strip, comp_stride, nc, local_r * plane_w + x0, w, colour, out_row, &finish);
         }
     };
@@ -1202,7 +1629,7 @@ fn stream_band<T: Copy, F: Fn(i32) -> T>(
                 Coeffs::Planes(c) => c,
                 Coeffs::Parser(r) => {
                     r.read_to(window.mby.0 + c1)?;
-                    built = Cover::new(std::slice::from_ref(r.plane()), window)?;
+                    built = Cover::of(r.plane(), window)?;
                     &built
                 }
             };
@@ -1233,7 +1660,7 @@ fn stream_band<T: Copy, F: Fn(i32) -> T>(
                 Coeffs::Planes(c) => c,
                 Coeffs::Parser(r) => {
                     r.read_to(window.mby.0 + c1)?;
-                    built = Cover::new(std::slice::from_ref(r.plane()), window)?;
+                    built = Cover::of(r.plane(), window)?;
                     &built
                 }
             };
@@ -1243,7 +1670,10 @@ fn stream_band<T: Copy, F: Fn(i32) -> T>(
                 for i in 0..nc {
                     let comp = &mut strip[i * comp_stride..(i + 1) * comp_stride];
                     transform_rows(ci, cover, window, i, 0..c1, &mut comp[..n * 16 * plane_w], plane_w);
-                    overlap_units(&mut comp[..ready * plane_w], region, 0..n * 4, 0);
+                    if let Some(rim) = rim.as_deref_mut() {
+                        rim.keep(i, 0, &comp[..n * 16 * plane_w]);
+                    }
+                    overlap_units(&mut comp[..ready * plane_w], region, usize::from(!sides.top)..n * 4, 0, sides);
                 }
                 emit_rows(&strip, 0, ready);
                 for i in 0..nc {
@@ -1265,7 +1695,10 @@ fn stream_band<T: Copy, F: Fn(i32) -> T>(
                         &mut comp[2 * plane_w..(ready + 2) * plane_w],
                         plane_w,
                     );
-                    overlap_units(&mut comp[..ready * plane_w], region, u0..u0 + n * 4, top);
+                    if let Some(rim) = rim.as_deref_mut() {
+                        rim.keep(i, c0 * 16, &comp[2 * plane_w..(ready + 2) * plane_w]);
+                    }
+                    overlap_units(&mut comp[..ready * plane_w], region, u0..u0 + n * 4, top, sides);
                 }
                 emit_rows(&strip, top, ready);
                 for i in 0..nc {
@@ -1275,12 +1708,12 @@ fn stream_band<T: Copy, F: Fn(i32) -> T>(
             }
             c0 = c1;
         }
-        if band.end == mbh {
+        if band.end == mbh && sides.bottom {
             let last = overlap_unit_count(plane_h) - 1;
             let top = plane_h - 2;
             for i in 0..nc {
                 let comp = &mut strip[i * comp_stride..i * comp_stride + 2 * plane_w];
-                overlap_units(comp, region, last..last + 1, top);
+                overlap_units(comp, region, last..last + 1, top, sides);
             }
             emit_rows(&strip, top, 2);
         }
@@ -1532,9 +1965,89 @@ mod tests {
                 let mut banded = plane.clone();
                 let top = 4 * cut - 2;
                 let (above, below) = banded.split_at_mut(top * w);
-                overlap_units(below, r, cut..n, top);
-                overlap_units(above, r, 0..cut, 0);
+                overlap_units(below, r, cut..n, top, Sides::EDGES);
+                overlap_units(above, r, 0..cut, 0, Sides::EDGES);
                 assert_eq!(banded, whole, "{w}x{h} cut at unit {cut}");
+            }
+        }
+    }
+
+    #[test]
+    fn tiles_and_their_seams_filter_as_the_whole_plane() {
+        // Each tile filtered with its shared sides open, and the seams from the rims after, against the plane filtered
+        // whole: every sample shown, for tiles down to one macroblock and windows that cut into the outer ones.
+        for (cols, rows) in [
+            (vec![16, 48, 32], vec![32, 16, 16]),
+            (vec![64], vec![16, 32]),
+            (vec![16; 9], vec![48]),
+            (vec![16], vec![16]),
+        ] {
+            let (w, h, nc) = (cols.iter().sum::<usize>(), rows.iter().sum::<usize>(), 3);
+            let raw: Vec<i32> =
+                (0..nc * w * h).map(|k| ((k as u64 * 2_654_435_761) >> 7) as i32 % 1021 - 510).collect();
+            let mut whole = raw.clone();
+            for plane in whole.chunks_exact_mut(w * h) {
+                overlap_region(plane, Region { x0: 0, y0: 0, w, h, stride: w });
+            }
+            for (x0, y0, dw, dh) in [(0, 0, 0, 0), (3, 1, 7, 2), (0, 5, 5, 11)] {
+                let g = Geometry { plane_w: w, plane_h: h, x0, y0, w: w - dw, h: h - dh, overlap: true };
+                let mut got = vec![0i32; g.w * g.h * nc];
+                let mut rims = Vec::new();
+                let mut top = 0;
+                for (r, &th) in rows.iter().enumerate() {
+                    let mut left = 0;
+                    for (c, &tw) in cols.iter().enumerate() {
+                        let sides = Sides {
+                            left: c == 0,
+                            right: c + 1 == cols.len(),
+                            top: r == 0,
+                            bottom: r + 1 == rows.len(),
+                        };
+                        let mut rim = Rim::new(nc, tw, th, sides);
+                        for i in 0..nc {
+                            let tile: Vec<i32> =
+                                (0..th).flat_map(|y| &raw[(i * h + top + y) * w + left..][..tw]).copied().collect();
+                            for (k, rows) in tile.chunks(16 * tw).enumerate() {
+                                rim.keep(i, 16 * k, rows);
+                            }
+                            let mut tile = tile;
+                            let units = usize::from(!sides.top)..overlap_unit_count(th) - usize::from(!sides.bottom);
+                            let from = if sides.top { 0 } else { 2 };
+                            overlap_units(
+                                &mut tile[from * tw..],
+                                Region { x0: 0, y0: 0, w: tw, h: th, stride: tw },
+                                units,
+                                from,
+                                sides,
+                            );
+                            for y in from..th - if sides.bottom { 0 } else { 2 } {
+                                for x in if sides.left { 0 } else { 2 }..tw - if sides.right { 0 } else { 2 } {
+                                    let (px, py) = (left + x, top + y);
+                                    if (x0..x0 + g.w).contains(&px) && (y0..y0 + g.h).contains(&py) {
+                                        got[((py - y0) * g.w + px - x0) * nc + i] = tile[y * tw + x];
+                                    }
+                                }
+                            }
+                        }
+                        rims.push(rim);
+                        left += tw;
+                    }
+                    top += th;
+                }
+                let mut top = 0;
+                for (r, &th) in rows.iter().enumerate() {
+                    let first = if r == 0 { 0 } else { top + 2 };
+                    let below = rims.get((r + 1) * cols.len()..(r + 2) * cols.len());
+                    let from = first.clamp(y0, y0 + g.h) - y0;
+                    let shown = got[from * g.w * nc..].chunks_exact_mut(g.w * nc);
+                    filter_seams(&rims[r * cols.len()..(r + 1) * cols.len()], below, g, first, nc, false, shown, |s| s);
+                    top += th;
+                }
+                let want: Vec<i32> = (0..g.h)
+                    .flat_map(|y| (0..g.w).flat_map(move |x| (0..nc).map(move |i| (i * h + y + y0) * w + x + x0)))
+                    .map(|k| whole[k])
+                    .collect();
+                assert!(got == want, "tiles {cols:?} by {rows:?}, window {x0},{y0}");
             }
         }
     }

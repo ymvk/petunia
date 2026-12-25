@@ -143,7 +143,8 @@ pub fn inflate_raw_sized(input: &[u8], len: usize) -> Result<Vec<u8>> {
 }
 
 /// Inflate a zlib-wrapped DEFLATE stream into `out`, verifying its Adler-32
-/// checksum, and return the bytes written.
+/// checksum, and return the bytes written. What lies in `out` past them may be
+/// overwritten.
 ///
 /// # Errors
 ///
@@ -154,7 +155,7 @@ pub fn inflate_zlib_into(input: &[u8], out: &mut [u8]) -> Result<usize> {
 }
 
 /// Inflate a raw, headerless DEFLATE stream into `out` and return the bytes
-/// written.
+/// written. What lies in `out` past them may be overwritten.
 ///
 /// # Errors
 ///

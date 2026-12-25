@@ -505,11 +505,21 @@ fn jp2_channel_order(bytes: &[u8]) -> Option<[usize; 3]> {
 /// reader in this workspace wants from a J2K tile. A caller that needs 16-bit
 /// output or per-component i32 samples should use [`decode_any`] directly.
 pub fn decode_tile_u8(bytes: &[u8]) -> Result<TileU8> {
+    decode_tile_u8_as(bytes, false)
+}
+
+/// [`decode_tile_u8`] of a codestream whose container calls its three components YCbCr: the tile in RGB, as
+/// [`color::ict_inverse_rgb8_inplace`] makes it.
+pub fn decode_tile_u8_ycc(bytes: &[u8]) -> Result<TileU8> {
+    decode_tile_u8_as(bytes, true)
+}
+
+fn decode_tile_u8_as(bytes: &[u8], ycc: bool) -> Result<TileU8> {
     // Bands decoded as the output reaches them meet a broken block late and
     // in their own order: a decode with such bands that fails runs again with
     // every block decoded first, so that it fails as that decode does.
-    match tile_u8_deferring(bytes, crate::recycle::lazy_bands()) {
-        Err((e, true)) => retry(e, || tile_u8_deferring(bytes, false).map_err(|(e, _)| e)),
+    match tile_u8_deferring(bytes, crate::recycle::lazy_bands(), ycc) {
+        Err((e, true)) => retry(e, || tile_u8_deferring(bytes, false, ycc).map_err(|(e, _)| e)),
         other => other.map_err(|(e, _)| e),
     }
 }
@@ -530,21 +540,32 @@ fn retry<T>(e: DecodeError, eager: impl FnOnce() -> Result<T>) -> Result<T> {
 /// [`decode_tile_u8`] with its last steps deferred into the output, and with
 /// `lazy` its bands decoded as the output reaches them. An error comes with
 /// whether lazy bands were in play.
-fn tile_u8_deferring(bytes: &[u8], lazy: bool) -> std::result::Result<TileU8, (DecodeError, bool)> {
+fn tile_u8_deferring(bytes: &[u8], lazy: bool, ycc: bool) -> std::result::Result<TileU8, (DecodeError, bool)> {
     let plain = plain_codestream(bytes).map_err(|e| (e, false))?;
     if let Some(cs) = by_tiles(plain, lazy)
         && let Some(tile) = tiles_u8(cs)
     {
-        return tile.map_err(|e| (e, true));
+        return tile.map(|t| in_rgb(t, ycc)).map_err(|e| (e, true));
     }
     let (mut img, mut deferred) = decode_any_deferring(bytes, plain, lazy, true).map_err(|e| (e, false))?;
     let lazy = deferred.last.iter().any(|l| l.is_lazy());
-    let tile = match planes_u8(&img, &mut deferred).or_else(|| fused_u8(&img, &mut deferred)) {
+    let tile = match planes_u8(&img, &mut deferred, ycc) {
         Some(tile) => tile,
-        None => finish(&mut img, deferred).and_then(|()| tile_u8(&img)),
+        None => match fused_u8(&img, &mut deferred) {
+            Some(tile) => tile,
+            None => finish(&mut img, deferred).and_then(|()| tile_u8(&img)),
+        }
+        .map(|t| in_rgb(t, ycc)),
     };
     recycle_samples(img);
     tile.map_err(|e| (e, lazy))
+}
+
+fn in_rgb(mut t: TileU8, ycc: bool) -> TileU8 {
+    if ycc && t.components == 3 {
+        color::ict_inverse_rgb8_inplace(&mut t.data);
+    }
+    t
 }
 
 /// Where a fused output reads a component's rows: its samples, or a cursor
@@ -736,7 +757,7 @@ fn fused_u8(img: &Image, deferred: &mut Deferred) -> Option<Result<TileU8>> {
 /// [`tile_u8`] from the unrounded samples [`decode_with`] left, rounding,
 /// level shifting, clamping, upsampling and interleaving a row at a time, for
 /// one or three components; `None` otherwise.
-fn planes_u8(img: &Image, deferred: &mut Deferred) -> Option<Result<TileU8>> {
+fn planes_u8(img: &Image, deferred: &mut Deferred, ycc: bool) -> Option<Result<TileU8>> {
     let w = img.width as usize;
     let h = img.height as usize;
     let ncomp = img.components.len();
@@ -752,7 +773,7 @@ fn planes_u8(img: &Image, deferred: &mut Deferred) -> Option<Result<TileU8>> {
     let planes = std::mem::take(&mut deferred.planes);
     let mut data = vec![0u8; w * h * ncomp];
     let made = by_strips(&mut data, w * ncomp, h, |from, out| {
-        plane_rows_u8(&planes, &maps, &level, w, from, out.chunks_exact_mut(w * ncomp));
+        plane_rows_u8(&planes, &maps, &level, w, from, ycc && ncomp == 3, out.chunks_exact_mut(w * ncomp));
         Ok(())
     });
     for p in planes {
@@ -772,6 +793,7 @@ fn plane_rows_u8<'o>(
     level: &[Level],
     w: usize,
     from: usize,
+    ycc: bool,
     rows: impl Iterator<Item = &'o mut [u8]>,
 ) {
     let widest = maps.iter().map(|m| m.cw).max().unwrap_or(0);
@@ -779,7 +801,25 @@ fn plane_rows_u8<'o>(
     let mut narrow = vec![0u8; widest];
     let mut wide = vec![0u8; 3 * w];
     let halves: Vec<bool> = maps.iter().map(|m| m.cols.iter().enumerate().all(|(x, &s)| s == x / 2)).collect();
+    let fused = ycc
+        && maps[0].cw == w
+        && halves[1]
+        && halves[2]
+        && maps[1].cw == w.div_ceil(2)
+        && maps[2].cw == w.div_ceil(2)
+        && level.iter().all(|k| (k.offset, k.lo, k.hi) == (128, 0, 255));
     for (y, out) in (from..).zip(rows) {
+        if fused {
+            let at = |c: usize| {
+                let (m, p) = (&maps[c], &planes[c]);
+                m.rows.get(y).map(|&sy| &p[sy * m.cw..(sy + 1) * m.cw])
+            };
+            if let (Some(a), Some(b), Some(c)) = (at(0), at(1), at(2))
+                && petunia_kernels::ycc::halves_to_rgb8(a, b, c, out)
+            {
+                continue;
+            }
+        }
         for (c, (map, plane)) in maps.iter().zip(planes).enumerate() {
             let Some(&sy) = map.rows.get(y) else { continue };
             let src = &plane[sy * map.cw..(sy + 1) * map.cw];
@@ -815,6 +855,9 @@ fn plane_rows_u8<'o>(
             let (p0, rest) = wide.split_at(w);
             let (p1, p2) = rest.split_at(w);
             petunia_kernels::planar::interleave_u8_3(p0, p1, p2, out);
+            if ycc {
+                color::ict_inverse_rgb8_inplace(out);
+            }
         }
     }
 }
@@ -1098,9 +1141,19 @@ fn wide_rows_u16<'o>(
 ) -> Result<()> {
     if let [c0] = sources {
         let (l, k) = (level[0], wide[0]);
+        // At 16 bits the level step and the stretch are one clamp: an unsigned sample moves up before it, a signed one
+        // after it, when it can no longer overflow.
+        let (rise, lo) = (l.offset, l.lo);
         for (y, out) in (from..).zip(rows) {
-            for (px, &s) in out.as_chunks_mut::<2>().0.iter_mut().zip(c0.row(y, w)?) {
-                *px = k.apply(l.apply(s)).to_le_bytes();
+            let pixels = out.as_chunks_mut::<2>().0.iter_mut().zip(c0.row(y, w)?);
+            if lo == 0 {
+                for (px, &s) in pixels {
+                    *px = (s.wrapping_add(rise).clamp(0, 65535) as u16).to_le_bytes();
+                }
+            } else {
+                for (px, &s) in pixels {
+                    *px = k.apply(s).to_le_bytes();
+                }
             }
         }
     } else if let [c0, c1, c2] = sources {
@@ -4676,7 +4729,7 @@ mod tests {
                         let deferred = |planes: Vec<Vec<f32>>| Deferred { level: true, planes, ..Deferred::default() };
                         let img = image();
                         let mut fused = deferred(planes.clone());
-                        let got = crate::with_threads(threads, || planes_u8(&img, &mut fused)).unwrap().unwrap();
+                        let got = crate::with_threads(threads, || planes_u8(&img, &mut fused, false)).unwrap().unwrap();
                         let mut img = image();
                         finish(&mut img, deferred(planes)).unwrap();
                         let want = tile_u8(&img).unwrap();

@@ -704,7 +704,8 @@ pub(crate) fn exponent(mu: u64) -> u32 {
     if mu == 0 {
         0
     } else {
-        64 - (2 * mu - 1).leading_zeros()
+        // One bit more than `mu - 1`, which holds for every `mu`.
+        65 - (mu - 1).leading_zeros()
     }
 }
 
@@ -1661,6 +1662,7 @@ mod tests {
         assert_eq!(exponent(9), 5);
         assert_eq!(exponent(16), 5);
         assert_eq!(exponent(17), 6);
+        assert_eq!(exponent(u64::MAX), 65);
     }
 
     #[test]

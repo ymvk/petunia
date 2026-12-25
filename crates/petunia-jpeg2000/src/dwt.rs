@@ -105,7 +105,8 @@ pub fn inverse_1d_53_cas(buf: &mut [i32], cas: u32) {
             let i_idx = clamp_s(i, dn);
             let dm = d(buf, i_minus_one);
             let dp = d(buf, i_idx);
-            buf[(i * 2) as usize] -= (dm + dp + 2) >> 2;
+            let v = &mut buf[(i * 2) as usize];
+            *v = low_step_32(*v, dm, dp);
         }
         // Undo predict on D (=HL):
         //   D(i) += (S_(i) + S_(i+1)) >> 1
@@ -114,7 +115,8 @@ pub fn inverse_1d_53_cas(buf: &mut [i32], cas: u32) {
             let i_plus_one = clamp_s(i + 1, sn);
             let sm = s(buf, i_idx);
             let sp = s(buf, i_plus_one);
-            buf[(1 + i * 2) as usize] += (sm + sp) >> 1;
+            let v = &mut buf[(1 + i * 2) as usize];
+            *v = high_step_32(*v, sm, sp);
         }
     } else {
         // cas == 1: S holds HL, D holds LL.
@@ -126,7 +128,8 @@ pub fn inverse_1d_53_cas(buf: &mut [i32], cas: u32) {
             let i_plus_one = clamp_s(i + 1, dn);
             let sm = s(buf, i_idx);
             let sp = s(buf, i_plus_one);
-            buf[(1 + i * 2) as usize] -= (sm + sp + 2) >> 2;
+            let v = &mut buf[(1 + i * 2) as usize];
+            *v = low_step_32(*v, sm, sp);
         }
         // Undo predict on S (=HL). For each HL sample i in [0, dn):
         //   S(i) += (DD_(i) + DD_(i-1)) >> 1
@@ -136,7 +139,8 @@ pub fn inverse_1d_53_cas(buf: &mut [i32], cas: u32) {
             let i_minus_one = clamp_s(i - 1, sn);
             let dm = d(buf, i_idx);
             let dp = d(buf, i_minus_one);
-            buf[(i * 2) as usize] += (dm + dp) >> 1;
+            let v = &mut buf[(i * 2) as usize];
+            *v = high_step_32(*v, dm, dp);
         }
     }
 }
@@ -1117,23 +1121,25 @@ fn lift_row_32(lo: &[i32], hi: &[i32], cas: usize, out: &mut [i32], lifted: &mut
         }
         return;
     }
-    let low = |v: i32, p: i32, q: i32| v - ((p + q + 2) >> 2);
-    let high = |v: i32, p: i32, q: i32| v + ((p + q) >> 1);
+    let (low, high) = (low_step_32, high_step_32);
     let h = |k: usize| hi[k.min(nh - 1)];
-    lifted.clear();
+    if lifted.len() < nl {
+        lifted.resize(nl, 0);
+    }
+    let lifted = &mut lifted[..nl];
     if cas == 0 {
         // Low `k` reads high `k - 1` and `k`.
-        lifted.push(low(lo[0], hi[0], hi[0]));
+        lifted[0] = low(lo[0], hi[0], hi[0]);
         let inner = nh.min(nl);
-        lifted.extend(lo[1..inner].iter().zip(hi.iter().zip(&hi[1..])).map(|(&v, (&p, &q))| low(v, p, q)));
-        lifted.extend((inner.max(1)..nl).map(|k| low(lo[k], h(k - 1), h(k))));
+        lift_low(&lo[1..inner], &hi[..inner], &mut lifted[1..inner]);
+        for k in inner.max(1)..nl {
+            lifted[k] = low(lo[k], h(k - 1), h(k));
+        }
         // High `m` reads low `m` and `m + 1`; past the low half, its last.
         let l = &lifted[..];
         let pairs = &mut out[..2 * nh].as_chunks_mut::<2>().0[..nh];
         let inner = nh.min(nl - 1);
-        for (pair, ((&a, &b), &v)) in pairs[..inner].iter_mut().zip(l.iter().zip(&l[1..]).zip(hi)) {
-            *pair = [a, high(v, a, b)];
-        }
+        lift_high::<true>(&hi[..inner], &l[..inner + 1], &mut pairs[..inner]);
         for m in inner..nh {
             let a = l[m];
             pairs[m] = [a, high(hi[m], a, l[(m + 1).min(nl - 1)])];
@@ -1144,18 +1150,91 @@ fn lift_row_32(lo: &[i32], hi: &[i32], cas: usize, out: &mut [i32], lifted: &mut
     } else {
         // Low `k` reads high `k` and `k + 1`.
         let inner = (nh - 1).min(nl);
-        lifted.extend(lo[..inner].iter().zip(hi.iter().zip(&hi[1..])).map(|(&v, (&p, &q))| low(v, p, q)));
-        lifted.extend((inner..nl).map(|k| low(lo[k], h(k), h(k + 1))));
+        lift_low(&lo[..inner], &hi[..inner + 1], &mut lifted[..inner]);
+        for k in inner..nl {
+            lifted[k] = low(lo[k], h(k), h(k + 1));
+        }
         // High `m` reads low `m - 1` and `m`; past the low half, its last.
         let l = &lifted[..];
         let pairs = &mut out[..2 * nl].as_chunks_mut::<2>().0[..nl];
         pairs[0] = [high(hi[0], l[0], l[0]), l[0]];
-        for (pair, ((&a, &b), &v)) in pairs[1..].iter_mut().zip(l.iter().zip(&l[1..]).zip(&hi[1..])) {
-            *pair = [high(v, a, b), b];
-        }
+        lift_high::<false>(&hi[1..nl], l, &mut pairs[1..]);
         if nh > nl {
             out[2 * nl] = high(hi[nl], l[nl - 1], l[nl - 1]);
         }
+    }
+}
+
+/// The low-pass lifting step of the 5-3 transform. A damaged stream may hold any samples, so it wraps, as the vector
+/// steps do.
+#[inline(always)]
+fn low_step_32(v: i32, p: i32, q: i32) -> i32 {
+    v.wrapping_sub(p.wrapping_add(q).wrapping_add(2) >> 2)
+}
+
+/// The high-pass lifting step of the 5-3 transform, wrapping as [`low_step_32`] does.
+#[inline(always)]
+fn high_step_32(v: i32, p: i32, q: i32) -> i32 {
+    v.wrapping_add(p.wrapping_add(q) >> 1)
+}
+
+/// Lanes a chunk of [`lift_low`] and [`lift_high`].
+const LIFT: usize = 8;
+
+/// The low-pass step over samples whose neighbours are `hi[k]` and `hi[k + 1]`. The last chunk ends with the row and may
+/// overlap the one before it, so only a row under a chunk goes a sample at a time.
+#[inline(always)]
+fn lift_low(lo: &[i32], hi: &[i32], out: &mut [i32]) {
+    let n = lo.len();
+    assert!(hi.len() == n + 1 && out.len() == n);
+    let step = low_step_32;
+    if n < LIFT {
+        for k in 0..n {
+            out[k] = step(lo[k], hi[k], hi[k + 1]);
+        }
+        return;
+    }
+    let mut at = 0;
+    loop {
+        let (v, p) = (lo[at..].first_chunk::<LIFT>().unwrap(), hi[at..].first_chunk::<{ LIFT + 1 }>().unwrap());
+        let o = out[at..].first_chunk_mut::<LIFT>().unwrap();
+        for i in 0..LIFT {
+            o[i] = step(v[i], p[i], p[i + 1]);
+        }
+        if at + LIFT == n {
+            return;
+        }
+        at = (at + LIFT).min(n - LIFT);
+    }
+}
+
+/// The high-pass step over samples whose neighbours are `low[k]` and `low[k + 1]`, each written beside one of them: after
+/// the first with `AFTER`, else before the second. Chunks as [`lift_low`]'s.
+#[inline(always)]
+fn lift_high<const AFTER: bool>(hi: &[i32], low: &[i32], out: &mut [[i32; 2]]) {
+    let n = hi.len();
+    assert!(low.len() == n + 1 && out.len() == n);
+    let pair = |v: i32, a: i32, b: i32| {
+        let h = high_step_32(v, a, b);
+        if AFTER { [a, h] } else { [h, b] }
+    };
+    if n < LIFT {
+        for k in 0..n {
+            out[k] = pair(hi[k], low[k], low[k + 1]);
+        }
+        return;
+    }
+    let mut at = 0;
+    loop {
+        let (v, l) = (hi[at..].first_chunk::<LIFT>().unwrap(), low[at..].first_chunk::<{ LIFT + 1 }>().unwrap());
+        let o = out[at..].first_chunk_mut::<LIFT>().unwrap();
+        for i in 0..LIFT {
+            o[i] = pair(v[i], l[i], l[i + 1]);
+        }
+        if at + LIFT == n {
+            return;
+        }
+        at = (at + LIFT).min(n - LIFT);
     }
 }
 
@@ -1582,6 +1661,24 @@ fn ring_rows_16(ring: &mut [i16], w: usize, i: usize, a: usize, b: usize) -> (&m
 /// [`vertical_steps_53`] over a ring of four rows, row `k` in slot `k % 4`.
 fn ring_steps_53(ring: &mut [i32], w: usize, n: usize, t: usize, py: usize) {
     let low = |k: usize| k & 1 == py;
+    if t >= 3 && t < n && low(t - 1) {
+        // Low row `t - 1` from high rows `t - 2` and `t`, then high row `t - 2` from low rows `t - 3` and `t - 1`, each
+        // column of both at once.
+        let (a, b) = ring[..4 * w].split_at_mut(2 * w);
+        let ((r0, r1), (r2, r3)) = (a.split_at_mut(w), b.split_at_mut(w));
+        let (above, high, now, below) = match t & 3 {
+            0 => (r1, r2, r3, r0),
+            1 => (r2, r3, r0, r1),
+            2 => (r3, r0, r1, r2),
+            _ => (r0, r1, r2, r3),
+        };
+        for (((v, h), &p), &q) in now.iter_mut().zip(high).zip(&*above).zip(&*below) {
+            let l = v.wrapping_sub(h.wrapping_add(q).wrapping_add(2) >> 2);
+            *v = l;
+            *h = h.wrapping_add(p.wrapping_add(l) >> 1);
+        }
+        return;
+    }
     for s in [1, 2] {
         let Some(k) = t.checked_sub(s).filter(|&k| k < n) else { continue };
         if low(k) != (s == 1) {
@@ -1675,8 +1772,8 @@ fn row_53(lo: &mut [i32], hi: &mut [i32], cas: usize, out: &mut [i32]) {
         return;
     }
     let low_back = cas == 0;
-    pair_halves(lo, hi, low_back, |v, p, q| *v -= (p + q + 2) >> 2);
-    pair_halves(hi, lo, !low_back, |v, p, q| *v += (p + q) >> 1);
+    pair_halves(lo, hi, low_back, |v, p, q| *v = low_step_32(*v, p, q));
+    pair_halves(hi, lo, !low_back, |v, p, q| *v = high_step_32(*v, p, q));
     let (even, odd) = if cas == 0 { (&*lo, &*hi) } else { (&*hi, &*lo) };
     let (pairs, rest) = out.as_chunks_mut::<2>();
     for (pair, (&e, &o)) in pairs.iter_mut().zip(even.iter().zip(odd)) {
@@ -1916,9 +2013,12 @@ mod tests {
                         assert_eq!(got, want, "n {n} cas {cas}");
                         assert_eq!(peaks, (super::max_abs(&lo), super::max_abs(&hi)), "n {n} cas {cas}");
                         // In 32 bits, against the in-place lifting, the samples
-                        // spread over 28 bits.
-                        let spread = |v: &i16| i32::from(*v) << 12 | (i32::from(*v) & 0xFFF);
-                        let (lo, hi): (Vec<i32>, Vec<i32>) = (lo.iter().map(spread).collect(), hi.iter().map(spread).collect());
+                        // spread over 28 bits, and over all 32, where the sums
+                        // of a damaged stream's wrap.
+                        let up = if wide { 16 } else { 12 };
+                        let spread = |v: &i16| i32::from(*v) << up | (i32::from(*v) & 0xFFF);
+                        let (lo, hi): (Vec<i32>, Vec<i32>) =
+                            (lo.iter().map(spread).collect(), hi.iter().map(spread).collect());
                         let mut want = vec![0i32; n];
                         let (mut l, mut h) = (lo.clone(), hi.clone());
                         super::row_53(&mut l, &mut h, cas, &mut want);

@@ -23,7 +23,7 @@ pub(crate) struct Cell {
 /// A normalised distribution, being `probs[..symbols]` on a scale of
 /// `1 << log`, with -1 for a "less than 1" probability.
 pub(crate) struct Distribution {
-    pub probs: [i16; 256],
+    pub probs: [i16; 64],
     pub symbols: usize,
     pub log: u8,
 }
@@ -39,32 +39,33 @@ pub(crate) fn read_distribution(src: &[u8], max_log: u8, max_symbol: usize) -> R
     if log > max_log {
         return Err(Error::Corrupt("FSE accuracy log over the context's limit"));
     }
-    let mut d = Distribution { probs: [0; 256], symbols: 0, log };
-    let size = 1i32 << log;
-    // The probability points still to hand out, plus one; a value from 0 to
-    // `remaining` is readable, in `bits - 1` or `bits` bits.
-    let mut remaining = size + 1;
-    let mut threshold = size;
-    let mut bits = u32::from(log) + 1;
+    let mut d = Distribution { probs: [0; 64], symbols: 0, log };
+    // The points still to hand out. A field holds a probability plus one, so
+    // one of `points + 2` values.
+    let mut points = 1i32 << log;
     let mut sym = 0usize;
-    while remaining > 1 {
+    while points > 0 {
         if sym > max_symbol {
             return Err(Error::Corrupt("FSE distribution has too many symbols"));
         }
-        let small = (2 * threshold - 1) - remaining;
-        let low = br.peek(bits - 1) as i32;
-        let value = if low < small {
-            br.skip(bits - 1);
-            low
-        } else {
-            let v = br.peek(bits) as i32;
-            br.skip(bits);
-            if v >= threshold { v - small } else { v }
-        };
+        // `bits` bits tell more values apart than there are. As many of the
+        // lowest as that is too many do without the top bit, and the values
+        // whose top bit is set come after a gap as wide.
+        let bits = (points + 1).ilog2() + 1;
+        let top = 1i32 << (bits - 1);
+        let gap = (1i32 << bits) - (points + 2);
+        let word = br.word();
+        let v = word as i32 & ((1i32 << bits) - 1);
+        let low = v & (top - 1);
+        let short = low < gap;
+        let long = v - if v >= top { gap } else { 0 };
+        let value = core::hint::select_unpredictable(short, low, long);
+        let taken = bits - u32::from(short);
+        br.skip(taken);
         let prob = value - 1;
-        d.probs[sym] = prob as i16;
+        d.probs[sym & 63] = prob as i16;
         sym += 1;
-        remaining -= prob.abs();
+        points -= prob.abs();
         if prob == 0 {
             // Each 2-bit flag adds that many zero probabilities; 3 means
             // another flag follows.
@@ -79,16 +80,9 @@ pub(crate) fn read_distribution(src: &[u8], max_log: u8, max_symbol: usize) -> R
                 }
             }
         }
-        if remaining < 1 {
+        if points < 0 {
             return Err(Error::Corrupt("FSE probabilities exceed the table"));
         }
-        while remaining < threshold {
-            bits -= 1;
-            threshold >>= 1;
-        }
-    }
-    if remaining != 1 {
-        return Err(Error::Corrupt("FSE probabilities do not fill the table"));
     }
     let used = br.bytes_used();
     if used > src.len() {
@@ -183,9 +177,9 @@ pub(crate) mod tests {
 
     #[test]
     fn predefined_tables_match_appendix_a() {
-        check(&crate::sequences::LL_DEFAULT, 6, &LL_APPENDIX);
-        check(&crate::sequences::ML_DEFAULT, 6, &ML_APPENDIX);
-        check(&crate::sequences::OF_DEFAULT, 5, &OF_APPENDIX);
+        check(&crate::tables::LL_DEFAULT, 6, &LL_APPENDIX);
+        check(&crate::tables::ML_DEFAULT, 6, &ML_APPENDIX);
+        check(&crate::tables::OF_DEFAULT, 5, &OF_APPENDIX);
     }
 
     #[test]

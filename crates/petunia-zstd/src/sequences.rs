@@ -9,160 +9,54 @@
 //! The sequences section of a compressed block and its execution (RFC 8878
 //! sections 3.1.1.3.2 to 3.1.1.5).
 //!
-//! Each decoding table stores, per state, the FSE transition together with
-//! what the state's code means (a baseline and a count of extra bits), so a
-//! sequence takes no separate code lookup. Sequences are executed as soon as
-//! they are decoded, straight into the output.
+//! Sequences are executed as soon as they are decoded, straight into the
+//! output. The tables they are decoded through are those of [`crate::tables`].
 
 use crate::Error;
 use crate::bits::Backward;
 use crate::copy::{self, Output};
-use crate::fse::{self, Cell};
-
-/// The literal length distribution of predefined mode, at accuracy log 6.
-pub(crate) const LL_DEFAULT: [i16; 36] = [
-    4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1, -1, -1, -1, -1,
-];
-
-/// The match length distribution of predefined mode, at accuracy log 6.
-pub(crate) const ML_DEFAULT: [i16; 53] = [
-    1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1,
-];
-
-/// The offset code distribution of predefined mode, at accuracy log 5.
-pub(crate) const OF_DEFAULT: [i16; 29] = [
-    1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1,
-];
-
-/// Literal length codes 16 to 35, as (baseline, extra bits).
-const LL_CODES: [(u32, u8); 20] = [
-    (16, 1), (18, 1), (20, 1), (22, 1), (24, 2), (28, 2), (32, 3), (40, 3), (48, 4), (64, 6),
-    (128, 7), (256, 8), (512, 9), (1024, 10), (2048, 11), (4096, 12), (8192, 13), (16384, 14), (32768, 15),
-    (65536, 16),
-];
-
-/// Match length codes 32 to 52, as (baseline, extra bits).
-const ML_CODES: [(u32, u8); 21] = [
-    (35, 1), (37, 1), (39, 1), (41, 1), (43, 2), (47, 2), (51, 3), (59, 3), (67, 4), (83, 4),
-    (99, 5), (131, 7), (259, 8), (515, 9), (1027, 10), (2051, 11), (4099, 12), (8195, 13), (16387, 14),
-    (32771, 15), (65539, 16),
-];
-
-fn ll_code(c: u8) -> (u32, u8) {
-    if c < 16 { (u32::from(c), 0) } else { LL_CODES[usize::from(c) - 16] }
-}
-
-fn ml_code(c: u8) -> (u32, u8) {
-    if c < 32 { (u32::from(c) + 3, 0) } else { ML_CODES[usize::from(c) - 32] }
-}
-
-/// An offset code is `1 << code` plus `code` extra bits.
-fn of_code(c: u8) -> (u32, u8) {
-    (1u32 << c, c)
-}
-
-/// One of the three symbol types.
-#[derive(Clone, Copy)]
-struct Kind {
-    max_log: u8,
-    max_symbol: usize,
-    code: fn(u8) -> (u32, u8),
-}
-
-const LL: Kind = Kind { max_log: 9, max_symbol: 35, code: ll_code };
-// The format allows offset codes up to 31, which the reference decoder takes.
-const OF: Kind = Kind { max_log: 8, max_symbol: 31, code: of_code };
-const ML: Kind = Kind { max_log: 9, max_symbol: 52, code: ml_code };
-
-/// One state, holding the transition (`next` plus `nb` bits gives the next
-/// state) and the meaning (`base` plus `add` extra bits gives the value).
-#[derive(Clone, Copy, Default, Debug)]
-pub(crate) struct Entry {
-    base: u32,
-    next: u16,
-    nb: u8,
-    add: u8,
-}
-
-/// The most states a table has, at accuracy log 9.
-const STATES: usize = 512;
-
-/// The mask that bounds a state number to the arrays.
-const MASK: usize = STATES - 1;
-
-/// The literal length, offset and match length tables, in that order, in one
-/// allocation, so the decode loop reaches all three from one base address.
-///
-/// Where the tables are [`WHOLE`], a table of `1 << log` states is repeated
-/// through its whole array, so a state number masked to the array reads what
-/// masking it to the table would. An RLE table is one state that repeats its
-/// code and reads no bits.
-type Tables = [[Entry; STATES]; 3];
-
-/// Whether a table is repeated through its whole array and its states are
-/// looked up checked, as everywhere but x86-64, which writes a table's own
-/// `1 << log` states alone and looks them up unchecked. Each form measured
-/// the faster where it is used: by 3 to 13% on an Arm core, and by 2 to 8%
-/// on x86-64. `--cfg petunia_force_scalar` takes the whole form there too, so
-/// both run on one machine.
-const WHOLE: bool = cfg!(any(not(target_arch = "x86_64"), petunia_force_scalar));
-
-/// Fill `t` from the FSE cells of a table of `1 << log` states.
-fn build(t: &mut [Entry; STATES], cells: &[Cell], log: u8, code: fn(u8) -> (u32, u8)) {
-    for (e, c) in t.iter_mut().zip(cells) {
-        let (base, add) = code(c.symbol);
-        *e = Entry { base, next: c.base, nb: c.nb, add };
-    }
-    if WHOLE {
-        repeat(t, log);
-    }
-}
-
-/// Repeat the first `1 << log` states through the whole array.
-fn repeat(t: &mut [Entry; STATES], log: u8) {
-    let mut done = 1usize << log;
-    while done < STATES {
-        t.copy_within(..done, done);
-        done *= 2;
-    }
-}
+use crate::fse;
+use crate::tables::{
+    self, Aligned, FIRST_LONG, LL, LL_DEFAULT, ML, ML_DEFAULT, OF, OF_DEFAULT, ROWS, Row, START, Tables,
+};
 
 /// The sequence decoding state a frame carries from block to block.
 pub(crate) struct Sequences {
-    tables: Box<Tables>,
+    tables: Box<Aligned<Tables>>,
     logs: [u8; 3],
+    /// Which tables have few codes from [`FIRST_LONG`] on: a table of lengths
+    /// is then better plain, and few matches reach far back.
+    few: [bool; 3],
+    /// Which tables of lengths are plain, as [`tables::build`] says.
+    plain: [bool; 3],
+    /// Whether an offset may take 31 extra bits.
+    huge: bool,
     defined: [bool; 3],
-    cells: Vec<Cell>,
     /// The three most recent offsets, most recent first.
     pub rep: [usize; 3],
 }
 
-/// The predefined distributions' accuracy logs.
-const PREDEFINED_LOGS: [u8; 3] = [6, 5, 6];
-
-/// The predefined sequence tables, built once per process.
-fn predefined_tables() -> &'static Tables {
-    static PREDEFINED: std::sync::OnceLock<Box<Tables>> = std::sync::OnceLock::new();
-    PREDEFINED.get_or_init(|| {
-        let mut cells = Vec::new();
-        let mut predefined = Box::new([[Entry::default(); STATES]; 3]);
-        let sources = [(&LL_DEFAULT[..], LL), (&OF_DEFAULT[..], OF), (&ML_DEFAULT[..], ML)];
-        for ((t, (probs, kind)), log) in predefined.iter_mut().zip(sources).zip(PREDEFINED_LOGS) {
-            fse::build(probs, log, &mut cells).expect("the predefined distributions are valid");
-            build(t, &cells, log, kind.code);
-        }
-        predefined
-    })
+/// How a block describes a table.
+enum Table {
+    Predefined,
+    One(u8),
+    Read(fse::Distribution),
+    Kept,
 }
+
+/// The predefined distributions, and their accuracy logs.
+const PREDEFINED: [&[i16]; 3] = [&LL_DEFAULT, &OF_DEFAULT, &ML_DEFAULT];
+const PREDEFINED_LOGS: [u8; 3] = [6, 5, 6];
 
 impl Sequences {
     pub(crate) fn new() -> Self {
         Sequences {
-            tables: Box::new([[Entry::default(); STATES]; 3]),
+            tables: Box::new(Aligned([0; ROWS])),
             logs: [0; 3],
+            few: [false; 3],
+            plain: [false; 3],
+            huge: false,
             defined: [false; 3],
-            cells: Vec::new(),
             rep: [1, 4, 8],
         }
     }
@@ -173,50 +67,74 @@ impl Sequences {
         self.rep = [1, 4, 8];
     }
 
-    /// Update one table for its mode from the start of `src`, returning the
-    /// bytes its description took.
-    fn update(&mut self, which: usize, mode: u8, src: &[u8]) -> Result<usize, Error> {
+    /// Read one table's description from the start of `src`, and the bytes it
+    /// took.
+    fn describe(&self, which: usize, mode: u8, src: &[u8]) -> Result<(Table, usize), Error> {
         let kind = [LL, OF, ML][which];
-        let table = &mut self.tables[which];
-        let used = match mode {
-            0 => {
-                let log = PREDEFINED_LOGS[which];
-                // The states the table has: all of the array where it is
-                // repeated.
-                let n = if WHOLE { STATES } else { 1usize << log };
-                table[..n].copy_from_slice(&predefined_tables()[which][..n]);
-                self.logs[which] = log;
-                0
-            }
+        Ok(match mode {
+            0 => (Table::Predefined, 0),
             1 => {
-                let &s = src.first().ok_or(Error::Truncated("RLE sequence table"))?;
-                if usize::from(s) > kind.max_symbol {
+                let &code = src.first().ok_or(Error::Truncated("RLE sequence table"))?;
+                if usize::from(code) > kind.max_symbol {
                     return Err(Error::Corrupt("RLE sequence code out of range"));
                 }
-                let (base, add) = (kind.code)(s);
-                table[0] = Entry { base, add, ..Entry::default() };
-                if WHOLE {
-                    repeat(table, 0);
-                }
-                self.logs[which] = 0;
-                1
+                (Table::One(code), 1)
             }
             2 => {
                 let (dist, used) = fse::read_distribution(src, kind.max_log, kind.max_symbol)?;
-                fse::build(&dist.probs[..dist.symbols], dist.log, &mut self.cells)?;
-                build(table, &self.cells, dist.log, kind.code);
-                self.logs[which] = dist.log;
-                used
+                (Table::Read(dist), used)
             }
             _ => {
                 if !self.defined[which] {
                     return Err(Error::Corrupt("repeat mode with no earlier sequence table in the frame"));
                 }
-                0
+                (Table::Kept, 0)
             }
-        };
+        })
+    }
+
+    /// Whether few states of a table have codes from [`FIRST_LONG`] on.
+    fn few(&self, which: usize, table: &Table) -> bool {
+        match table {
+            Table::Predefined => tables::few_long(which, PREDEFINED[which], PREDEFINED_LOGS[which]),
+            &Table::One(code) => usize::from(code) < FIRST_LONG[which],
+            Table::Read(d) => tables::few_long(which, &d.probs[..d.symbols], d.log),
+            Table::Kept => self.few[which],
+        }
+    }
+
+    /// Fill one table as described.
+    fn set(&mut self, which: usize, table: &Table, plain: bool) -> Result<(), Error> {
+        let t = &mut self.tables.0;
+        match table {
+            Table::Predefined => {
+                tables::build(t, which, PREDEFINED[which], PREDEFINED_LOGS[which], plain)?;
+                self.logs[which] = PREDEFINED_LOGS[which];
+                self.huge = self.huge && which != 1;
+            }
+            &Table::One(code) => {
+                t[START[which]] = tables::single(which, plain, code);
+                self.logs[which] = 0;
+                if which == 1 {
+                    self.huge = code == 31;
+                }
+            }
+            Table::Read(d) => {
+                tables::build(t, which, &d.probs[..d.symbols], d.log, plain)?;
+                self.logs[which] = d.log;
+                if which == 1 {
+                    self.huge = d.symbols == 32;
+                }
+            }
+            Table::Kept => {
+                if self.plain[which] != plain {
+                    tables::recast(&mut t[START[which]..][..1 << self.logs[which]], which, plain);
+                }
+            }
+        }
+        self.plain[which] = plain;
         self.defined[which] = true;
-        Ok(used)
+        Ok(())
     }
 
     /// Decode the sequences section in `src` and execute it, writing the block
@@ -257,9 +175,19 @@ impl Sequences {
             return Err(Error::Corrupt("reserved sequence mode bits set"));
         }
         let mut at = head + 1;
-        for (which, shift) in [(0, 6), (1, 4), (2, 2)] {
-            at += self.update(which, (modes >> shift) & 3, &src[at..])?;
-        }
+        let (ll, used) = self.describe(0, modes >> 6, &src[at..])?;
+        at += used;
+        let (of, used) = self.describe(1, modes >> 4 & 3, &src[at..])?;
+        at += used;
+        let (ml, used) = self.describe(2, modes >> 2 & 3, &src[at..])?;
+        at += used;
+        self.few = [self.few(0, &ll), self.few(1, &of), self.few(2, &ml)];
+        let both = self.few[0] && self.few[2];
+        let plain = |few: bool| if tables::TOGETHER { both } else { few };
+        let (plain_ll, plain_ml) = (plain(self.few[0]), plain(self.few[2]));
+        self.set(1, &of, false)?;
+        self.set(0, &ll, plain_ll)?;
+        self.set(2, &ml, plain_ml)?;
         let stream = src.get(at..).ok_or(Error::Truncated("sequence bitstream"))?;
         let mut pad = [0u8; 8];
         let mut br = Backward::new(stream, &mut pad)?;
@@ -288,9 +216,15 @@ impl Sequences {
         if std::is_x86_feature_detected!("bmi1") && std::is_x86_feature_detected!("bmi2") {
             // SAFETY: the CPU has BMI1 and BMI2, checked above.
             #[allow(unsafe_code)]
-            return unsafe { self.run_bmi(br, count, lits, lit_len, out, pos) };
+            return unsafe {
+                if std::is_x86_feature_detected!("avx2") {
+                    self.run_body::<T, true>(br, count, lits, lit_len, out, pos)
+                } else {
+                    self.run_bmi(br, count, lits, lit_len, out, pos)
+                }
+            };
         }
-        self.run_body(br, count, lits, lit_len, out, pos)
+        self.run_body::<T, false>(br, count, lits, lit_len, out, pos)
     }
 
     /// [`Sequences::run`] compiled for BMI1 and BMI2, whose shifts take their
@@ -315,11 +249,11 @@ impl Sequences {
     where
         [T]: Output,
     {
-        self.run_body(br, count, lits, lit_len, out, pos)
+        self.run_body::<T, false>(br, count, lits, lit_len, out, pos)
     }
 
     #[inline(always)]
-    fn run_body<T: Copy>(
+    fn run_body<T: Copy, const KERNEL: bool>(
         &mut self,
         br: &mut Backward<'_>,
         count: usize,
@@ -331,109 +265,274 @@ impl Sequences {
     where
         [T]: Output,
     {
-        let t: &Tables = &self.tables;
-        let [ll_log, of_log, ml_log] = self.logs;
-        // The reader and the recent offsets live in locals for the loop, so
-        // they stay in registers rather than going back to memory every
-        // sequence; they are written back once at the end.
+        let t: &Tables = &self.tables.0;
+        assert!(lit_len + copy::LITERAL_ROOM <= lits.len(), "the literal buffer has its slack");
+        let mut l = Loop {
+            i: [0; 3],
+            left: count,
+            rep: self.rep,
+            lit_pos: 0,
+            at: *pos,
+            // A sequence that ends this far before the end of `out` copies in
+            // whole words.
+            fast_end: out.len().saturating_sub(copy::ROOM),
+        };
         let mut reader = *br;
         let br = &mut reader;
-        let mut rep = self.rep;
-        // Each state is carried as its number, and its entry loaded where it
-        // is used: three entries kept whole would hold twelve values across
-        // the copies.
-        let mut ll_state = br.read(u32::from(ll_log)) as usize & MASK;
-        let mut of_state = br.read(u32::from(of_log)) as usize & MASK;
-        let mut ml_state = br.read(u32::from(ml_log)) as usize & MASK;
-        let mut lit_pos = 0usize;
-        let mut at = *pos;
-        // A sequence that ends this far before the end of `out` copies in
-        // whole words.
-        let fast_end = out.len().saturating_sub(copy::ROOM);
-        assert!(lit_len + copy::LITERAL_ROOM <= lits.len(), "the literal buffer has its slack");
-        for left in (0..count).rev() {
-            // A reload leaves at least 57 bits: enough for the offset (up to
-            // 31 extra bits) and the match length (up to 16).
-            br.reload();
-            let (ll_e, of_e, ml_e) = if WHOLE {
-                (t[0][ll_state], t[1][of_state], t[2][ml_state])
-            } else {
-                // SAFETY: every state starts from `br.read(log)`, below
-                // `1 << log` and so `STATES`, and `step` gives
-                // `e.next + br.read(e.nb)`, below `1 << log` too by
-                // `fse::build` (and 0 in an RLE table).
+        for ((row, start), &log) in l.i.iter_mut().zip(START).zip(&self.logs) {
+            *row = start + br.read(u32::from(log)) as usize;
+        }
+        br.reload();
+        let plain = self.plain[0] && self.plain[2];
+        while l.left != 0 {
+            #[cfg(all(target_arch = "x86_64", not(petunia_force_scalar)))]
+            if KERNEL && crate::kernel::fours(br, &l, out.as_ptr().cast(), out.len(), plain) != 0 {
+                let far = !self.few[1] && l.at >> FIRST_LONG[1] != 0;
+                // SAFETY: the CPU has what the kernel needs, and `fours` is not
+                // 0. The reader is reloaded here and by everything in this loop,
+                // the literals have their room by the assert above, and the
+                // tables' rows and `l` are as [`rows`] wants.
+                #[allow(unsafe_code)]
+                let more = unsafe { crate::kernel::run(t, br, &mut l, lits, lit_len, out, plain, far)? };
+                if !more {
+                    one(t, plain, br, &mut l, lits, lit_len, out)?;
+                }
+                continue;
+            }
+            #[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
+            if !self.huge && crate::kernel::fours(br, &l, out.as_ptr().cast(), out.len(), plain) != 0 {
+                // SAFETY: `fours` is not 0, and no offset takes 31 extra bits.
+                // The reader is reloaded here and by everything in this loop,
+                // the literals have their room by the assert above, and the
+                // tables' rows and `l` are as [`rows`] wants.
+                #[allow(unsafe_code)]
+                if let Some(cold) = unsafe { crate::kernel::run(t, br, &mut l, lits, lit_len, out, plain)? } {
+                    one_of(cold, plain, br, &mut l, lits, lit_len, out)?;
+                }
+                continue;
+            }
+            if l.left > 1 && br.pos >= 7 && br.consumed != 0 {
+                // SAFETY: [`rows`]'s contract is what this loop keeps.
                 #[allow(unsafe_code)]
                 unsafe {
-                    (*t[0].get_unchecked(ll_state), *t[1].get_unchecked(of_state), *t[2].get_unchecked(ml_state))
+                    if plain {
+                        rows::<T, true>(t, br, &mut l, lits, lit_len, out)?;
+                    } else {
+                        rows::<T, false>(t, br, &mut l, lits, lit_len, out)?;
+                    }
                 }
-            };
-            let ov = of_e.base as usize + br.read(u32::from(of_e.add)) as usize;
-            let mut mlen = ml_e.base as usize;
-            if ml_e.add != 0 {
-                mlen += br.read(u32::from(ml_e.add)) as usize;
             }
-            // The literal length (up to 16) and the three state steps (at most
-            // 26) still fit unless the extra bits so far were long.
-            if u32::from(of_e.add) + u32::from(ml_e.add) + u32::from(ll_e.add) >= 31 {
-                br.reload();
-            }
-            let mut llen = ll_e.base as usize;
-            if ll_e.add != 0 {
-                llen += br.read(u32::from(ll_e.add)) as usize;
-            }
-            if left != 0 {
-                ll_state = step(br, ll_e);
-                ml_state = step(br, ml_e);
-                of_state = step(br, of_e);
-            }
-            #[cfg(not(target_arch = "x86_64"))]
-            let offset = resolve(&mut rep, ov, llen);
-            #[cfg(target_arch = "x86_64")]
-            let offset = resolve_in_memory(&mut rep, ov, llen);
-
-            let lit_end = lit_pos + llen;
-            let mat = at + llen;
-            let end = mat + mlen;
-            if lit_end > lit_len {
-                return Err(Error::Corrupt("sequence takes more literals than the block holds"));
-            }
-            if offset.wrapping_sub(1) >= mat {
-                return Err(Error::Corrupt("match offset before the start of the frame"));
-            }
-            if end <= fast_end {
-                // SAFETY: `end` leaves ROOM before the end of `out`, the
-                // literals end LITERAL_ROOM before the end of `lits`, the
-                // offset reaches no further back than the frame's start, a
-                // match length is at least 3, and the frame has written
-                // everything before `at`.
-                #[allow(unsafe_code)]
-                unsafe {
-                    copy::sequence(out, at, lits, lit_pos, llen, offset, mlen);
-                }
-            } else {
-                if end > out.len() {
-                    return Err(Error::TargetTooSmall);
-                }
-                out[at..mat].put(&lits[lit_pos..lit_end]);
-                copy::matched_exact(out, mat, offset, mlen);
-            }
-            lit_pos = lit_end;
-            at = end;
+            one(t, plain, br, &mut l, lits, lit_len, out)?;
         }
         if br.bits_left() != 0 {
             return Err(Error::Corrupt("sequence bitstream not consumed exactly"));
         }
-        self.rep = rep;
-        *pos = at;
-        put_rest(out, pos, lits, lit_pos, lit_len)
+        self.rep = l.rep;
+        *pos = l.at;
+        put_rest(out, pos, lits, l.lit_pos, lit_len)
     }
 }
 
-/// The number of the state after `e`, below the table's size since the
-/// tables are built from valid distributions.
+/// What the sequence loop carries: the states' rows, the sequences left, the
+/// recent offsets, and the positions in the literals and the output.
+pub(crate) struct Loop {
+    pub i: [usize; 3],
+    pub left: usize,
+    pub rep: [usize; 3],
+    pub lit_pos: usize,
+    pub at: usize,
+    fast_end: usize,
+}
+
+/// The low `n` bits of `v`, `n` taken modulo 64.
 #[inline(always)]
-fn step(br: &mut Backward<'_>, e: Entry) -> usize {
-    usize::from(e.next) + br.read(u32::from(e.nb)) as usize
+fn low(v: u64, n: u64) -> u64 {
+    v & !(u64::MAX.wrapping_shl(n as u32))
+}
+
+/// Decode and execute sequences while the stream has 8 bytes to load behind
+/// it, all but the last, stopping before one with a cold row or more bits
+/// than the window holds.
+///
+/// A sequence's bits end with its three state steps, so the window shifted
+/// down by what stays unread has the offset's next state at its low end, then
+/// the match length's and the literal length's, then the extra bits. `PLAIN`
+/// says no length outside a cold row has extra bits.
+///
+/// # Safety
+///
+/// `l.i` are rows of their tables, `br.pos >= 7`, `br.consumed` is 1 to 8.
+#[allow(unsafe_code)]
+#[inline(always)]
+unsafe fn rows<T: Copy, const PLAIN: bool>(
+    t: &Tables,
+    br: &mut Backward<'_>,
+    l: &mut Loop,
+    lits: &[u8],
+    lit_len: usize,
+    out: &mut [T],
+) -> Result<(), Error>
+where
+    [T]: Output,
+{
+    let base = br.src().as_ptr();
+    let mut sp = br.pos;
+    let mut w = br.container();
+    let mut unread = 64 - u64::from(br.consumed);
+    let [mut ll, mut of, mut ml] = l.i;
+    let (mut left, mut rep, mut lit_pos, mut at) = (l.left, l.rep, l.lit_pos, l.at);
+    let fast_end = l.fast_end;
+    let done = loop {
+        // SAFETY: a row's next states are rows of its table, as
+        // [`tables::build`] makes them.
+        let (rl, ro, rm) = unsafe { (*t.get_unchecked(ll), *t.get_unchecked(of), *t.get_unchecked(ml)) };
+        let taken = tables::taken(rl, ro, rm, PLAIN);
+        if taken > unread {
+            break Ok(());
+        }
+        let rem = unread - taken;
+        let v = w >> (rem & 63);
+        sp = sp - 7 + (rem >> 3) as usize;
+        // SAFETY: `sp` was at least 7, so it stays within the stream, and it
+        // only falls.
+        w = unsafe { crate::bits::le64_unchecked(base.add(sp)) };
+        unread = rem | 56;
+        let bits = |r, which| tables::state_bits(r, which, PLAIN);
+        let (bo, bm, bl) = (bits(ro, 1), bits(rm, 2), bits(rl, 0));
+        of = tables::next(ro, 1) + low(v, bo) as usize;
+        let v = v.wrapping_shr(bo as u32);
+        ml = tables::next(rm, 2) + low(v, bm) as usize;
+        let v = v.wrapping_shr(bm as u32);
+        ll = tables::next(rl, 0) + low(v, bl) as usize;
+        let mut v = v.wrapping_shr(bl as u32);
+        let mut llen = tables::length(rl, 0, PLAIN);
+        let mut mlen = tables::length(rm, 2, PLAIN);
+        if !PLAIN {
+            let (el, em) = (tables::extra_bits(rl, 0), tables::extra_bits(rm, 2));
+            llen += low(v, el) as usize;
+            v = v.wrapping_shr(el as u32);
+            mlen += low(v, em) as usize;
+            v = v.wrapping_shr(em as u32);
+        }
+        let eo = tables::extra_bits(ro, 1);
+        let ov = (low(v, eo) | 1u64.wrapping_shl(eo as u32)) as usize;
+        #[cfg(not(target_arch = "x86_64"))]
+        let offset = resolve(&mut rep, ov, llen);
+        #[cfg(target_arch = "x86_64")]
+        let offset = resolve_in_memory(&mut rep, ov, llen);
+        if let Err(e) = place::<T, PLAIN>(out, &mut at, lits, &mut lit_pos, lit_len, fast_end, llen, mlen, offset) {
+            break Err(e);
+        }
+        left -= 1;
+        if left == 1 || sp < 7 {
+            break Ok(());
+        }
+    };
+    br.restore(sp, w, 64 - unread as u32);
+    *l = Loop { i: [ll, of, ml], left, rep, lit_pos, at, fast_end };
+    done
+}
+
+/// Decode and execute one sequence of any shape, a field at a time.
+#[inline(never)]
+fn one<T: Copy>(
+    t: &Tables,
+    plain: bool,
+    br: &mut Backward<'_>,
+    l: &mut Loop,
+    lits: &[u8],
+    lit_len: usize,
+    out: &mut [T],
+) -> Result<(), Error>
+where
+    [T]: Output,
+{
+    one_of(l.i.map(|i| t[i]), plain, br, l, lits, lit_len, out)
+}
+
+/// [`one`] on its literal length, offset and match length rows.
+fn one_of<T: Copy>(
+    [rl, ro, rm]: [Row; 3],
+    plain: bool,
+    br: &mut Backward<'_>,
+    l: &mut Loop,
+    lits: &[u8],
+    lit_len: usize,
+    out: &mut [T],
+) -> Result<(), Error>
+where
+    [T]: Output,
+{
+    let length = |r: Row, which: usize, br: &mut Backward<'_>| {
+        let (base, extra) = tables::any_length(r, which, plain);
+        base + br.read(extra) as usize
+    };
+    br.reload();
+    let eo = tables::extra_bits(ro, 1) as u32 & 63;
+    let ov = (1usize << eo) + br.read(eo) as usize;
+    let mlen = length(rm, 2, br);
+    br.reload();
+    let llen = length(rl, 0, br);
+    l.left -= 1;
+    if l.left != 0 {
+        let mut step = |r: Row, which: usize| {
+            tables::next(r, which) + br.read(tables::state_bits(r, which, plain) as u32 & 63) as usize
+        };
+        l.i[0] = step(rl, 0);
+        l.i[2] = step(rm, 2);
+        l.i[1] = step(ro, 1);
+        br.reload();
+    }
+    let offset = resolve_in_memory(&mut l.rep, ov, llen);
+    place::<T, false>(out, &mut l.at, lits, &mut l.lit_pos, lit_len, l.fast_end, llen, mlen, offset)
+}
+
+/// Check one sequence against the literals and the output, and write it.
+/// `SHORT` says it has at most 16 literals.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn place<T: Copy, const SHORT: bool>(
+    out: &mut [T],
+    at: &mut usize,
+    lits: &[u8],
+    lit_pos: &mut usize,
+    lit_len: usize,
+    fast_end: usize,
+    llen: usize,
+    mlen: usize,
+    offset: usize,
+) -> Result<(), Error>
+where
+    [T]: Output,
+{
+    let lit_end = *lit_pos + llen;
+    let mat = *at + llen;
+    let end = mat + mlen;
+    if lit_end > lit_len {
+        return Err(Error::Corrupt("sequence takes more literals than the block holds"));
+    }
+    if offset.wrapping_sub(1) >= mat {
+        return Err(Error::Corrupt("match offset before the start of the frame"));
+    }
+    if end <= fast_end {
+        // SAFETY: `end` leaves ROOM before the end of `out`, the literals end
+        // LITERAL_ROOM before the end of `lits`, the offset reaches no further
+        // back than the frame's start, a match length is at least 3, and the
+        // frame has written everything before `at`.
+        #[allow(unsafe_code)]
+        unsafe {
+            copy::sequence::<T, SHORT>(out, *at, lits, *lit_pos, llen, offset, mlen);
+        }
+    } else {
+        if end > out.len() {
+            return Err(Error::TargetTooSmall);
+        }
+        out[*at..mat].put(&lits[*lit_pos..lit_end]);
+        copy::matched_exact(out, mat, offset, mlen);
+    }
+    *lit_pos = lit_end;
+    *at = end;
+    Ok(())
 }
 
 /// The offset of a sequence, updating the recent offsets.
@@ -463,7 +562,6 @@ fn resolve(rep: &mut [usize; 3], ov: usize, llen: usize) -> usize {
 
 /// [`resolve`] for x86-64, whose registers the decode loop needs for more
 /// than the recent offsets. Picking one by its index keeps them in memory.
-#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn resolve_in_memory(rep: &mut [usize; 3], ov: usize, llen: usize) -> usize {
     if ov > 3 {
@@ -534,12 +632,115 @@ mod tests {
         }
     }
 
+    /// Sequences drawn over every length code, in blocks of a frame, decode to
+    /// what the format says they make, byte for byte, and nothing past the
+    /// output is written.
+    ///
+    /// Most lengths are short ones without extra bits, and some are of any
+    /// code, so that the tables come in every kind and the long codes in every
+    /// place of a round, also shortly before the end of the output.
     #[test]
-    fn code_tables_reach_the_documented_ranges() {
-        assert_eq!(ll_code(35), (65536, 16));
-        assert_eq!(ml_code(0), (3, 0));
-        assert_eq!(ml_code(52), (65539, 16));
-        assert_eq!(of_code(0), (1, 0));
-        assert_eq!(of_code(22), (1 << 22, 22));
+    fn sequences_of_every_length_make_what_they_say() {
+        use crate::encode::{block::compress, matcher::Seq};
+
+        /// More than the longest match, so a wrong one shows here.
+        const PAST: usize = 140_000;
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut below = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 24) as usize % n
+        };
+        let mut decoder = crate::Decoder::new();
+        let mut buffer = Vec::new();
+        let mut long = [[0usize; 4]; 2];
+        for round in 0..if cfg!(miri) { 2 } else { 250 } {
+            let mut frame = vec![0x28, 0xB5, 0x2F, 0xFD, 0xA0, 0, 0, 0, 0];
+            let mut want: Vec<u8> = Vec::new();
+            let mut rep = [1usize, 4, 8];
+            let blocks = 1 + below(3);
+            for block in 0..blocks {
+                let any = [4, 12, 40, 300][below(4)];
+                let reach = [20, 300, 5000, 1 << 30][below(4)];
+                let symbols = [1, 5, 40, 256][below(4)];
+                let count = 1 + below(if cfg!(miri) { 40 } else { 900 });
+                let end = want.len() + (128 << 10) - 64;
+                let (mut seqs, mut lits) = (Vec::new(), Vec::new());
+                for _ in 0..count {
+                    // A code's lengths start at a baseline and have extra bits.
+                    let ll = if below(any) != 0 {
+                        below(16)
+                    } else {
+                        let extra = below(17);
+                        (1 << extra) + below(1 << extra)
+                    };
+                    let ml = if below(any) != 0 {
+                        3 + below(32)
+                    } else {
+                        let extra = below(17);
+                        let last = (1usize << extra) - 1;
+                        3 + (1 << extra) + [0, last, below(last + 1)][below(3)]
+                    };
+                    if want.len() + ll + ml > end || lits.len() + ll > 100_000 {
+                        continue;
+                    }
+                    long[0][seqs.len() % 4] += usize::from(ll >= 1 << 16);
+                    long[1][seqs.len() % 4] += usize::from(ml >= 65_539);
+                    for _ in 0..ll {
+                        let byte = below(symbols) as u8;
+                        want.push(byte);
+                        lits.push(byte);
+                    }
+                    // A recent offset, where that is one, or a new one.
+                    let mut value = 1 + below(3);
+                    let mut recent = rep;
+                    let mut offset = resolve(&mut recent, value, ll);
+                    if below(4) != 0 || offset == 0 || offset > want.len() {
+                        if want.is_empty() {
+                            want.push(7);
+                            lits.push(7);
+                            seqs.push(Seq { lit_len: 1, match_len: 3, off_value: 4 });
+                            want.extend([7; 3]);
+                            rep = [1, 1, 4];
+                            continue;
+                        }
+                        offset = 1 + below(reach.min(want.len()));
+                        value = offset + 3;
+                        recent = [offset, rep[0], rep[1]];
+                    }
+                    rep = recent;
+                    seqs.push(Seq { lit_len: ll as u32, match_len: ml as u32, off_value: value as u32 });
+                    for _ in 0..ml {
+                        want.push(want[want.len() - offset]);
+                    }
+                }
+                for _ in 0..below(40) {
+                    want.push(9);
+                    lits.push(9);
+                }
+                let at = frame.len();
+                frame.extend([0; 3]);
+                let header = if compress(&seqs, &lits, &mut frame) {
+                    2 << 1 | (frame.len() - at - 3) << 3
+                } else {
+                    frame.extend(&lits);
+                    lits.len() << 3
+                };
+                let last = usize::from(block + 1 == blocks);
+                frame[at..at + 3].copy_from_slice(&((header | last) as u32).to_le_bytes()[..3]);
+            }
+            let size = want.len();
+            frame[5..9].copy_from_slice(&(size as u32).to_le_bytes());
+            buffer.clear();
+            buffer.resize(size + PAST, 0xA5);
+            let (out, past) = buffer.split_at_mut(size);
+            let got = decoder.decode_frame(&frame, out).unwrap_or_else(|e| panic!("frame {round}: {e}"));
+            assert_eq!((got.consumed, got.written), (frame.len(), size), "frame {round}");
+            let wrong = out.iter().zip(&want).position(|(a, b)| a != b);
+            assert_eq!(wrong, None, "frame {round} of {size} bytes, the first wrong one");
+            assert!(past.iter().all(|&b| b == 0xA5), "frame {round} writes past the output");
+        }
+        assert!(cfg!(miri) || long.as_flattened().iter().all(|&n| n > 0), "the longest codes by place: {long:?}");
     }
 }

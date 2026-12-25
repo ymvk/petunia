@@ -32,17 +32,23 @@ use std::cell::Cell;
 /// of the 56 bits a reload leaves above the mark.
 const PER_RELOAD: usize = 5;
 
-/// Rounds of a leg through the one-symbol table.
-const ROUNDS: usize = 128;
+/// The most rounds of a leg through the one-symbol table.
+const ROUNDS: usize = if cfg!(target_arch = "aarch64") { 128 } else { 192 };
 
-/// Rounds of a leg through the two-symbol table, whose lookups give up to
-/// two symbols each.
+/// The fewest rounds of a leg that gain on the four-lane rounds.
+const ROUNDS_LEAST: usize = 24;
+
+/// The most rounds of a leg through the two-symbol table, whose lookups give
+/// up to two symbols each.
 const ROUNDS_TWO: usize = 64;
 
 /// How many symbols before the stream lane's expected stop the front lane
 /// starts, so that it has locked onto the code boundaries by the time the
 /// two join.
 const MARGIN: usize = 24;
+
+/// [`MARGIN`] of a leg through the two-symbol table.
+const MARGIN_TWO: usize = 56;
 
 /// Symbols the stream lane may decode past its leg to reach a boundary of
 /// the front lane.
@@ -56,14 +62,15 @@ const LEG_MOST: usize = max(ROUNDS * PER_RELOAD, 3 * ROUNDS_TWO * PER_RELOAD);
 /// lookup writes past its last symbol.
 const TRAY: usize = LEG_MOST + REACH + 2;
 
+/// Whether the stream lanes of a leg write straight to their segments, and
+/// only the front lanes to trays.
+const DIRECT: bool = cfg!(all(target_arch = "aarch64", not(petunia_force_scalar)));
+
+/// The trays a leg needs, the front lanes' last.
+const TRAYS: usize = if DIRECT { 4 } else { 8 };
+
 const fn max(a: usize, b: usize) -> usize {
     if a > b { a } else { b }
-}
-
-/// A stream takes another leg while it has this many symbols left, so the
-/// two legs and the reach it may keep stay inside its segment.
-const fn enough(two: bool) -> usize {
-    2 * if two { 3 * ROUNDS_TWO * PER_RELOAD } else { ROUNDS * PER_RELOAD } + REACH
 }
 
 /// Whether segments of `seg` symbols take legs, through the two-symbol table
@@ -71,7 +78,7 @@ const fn enough(two: bool) -> usize {
 /// eight pointers spill out of the 16 registers, and its legs measured
 /// slower than the four-lane rounds; there only one-symbol trees take them.
 pub(crate) fn pays(seg: usize, two: bool) -> bool {
-    !(two && cfg!(target_arch = "x86_64")) && seg >= enough(two) + ROUNDS * PER_RELOAD
+    !(two && cfg!(target_arch = "x86_64")) && seg >= 2 * ROUNDS_LEAST * PER_RELOAD + REACH
 }
 
 /// A lane: the unused bits of its word at the top, above a mark bit whose
@@ -112,12 +119,21 @@ impl Lane {
 /// symbols left for a leg. Leaves each reader where its stream goes on and returns the
 /// symbols each segment received. Every segment is as long as [`pays`] asks.
 #[inline(always)]
-pub(crate) fn run(huf: &Huffman, two: bool, s: &mut [Backward<'_>; 4], out: &mut [&mut [u8]; 4]) -> [usize; 4] {
-    if two { legs::<true>(huf, s, out) } else { legs::<false>(huf, s, out) }
+pub(crate) fn run<const KERNEL: bool>(
+    huf: &Huffman,
+    two: bool,
+    s: &mut [Backward<'_>; 4],
+    out: &mut [&mut [u8]; 4],
+) -> [usize; 4] {
+    if two { legs::<true, KERNEL>(huf, s, out) } else { legs::<false, KERNEL>(huf, s, out) }
 }
 
 #[inline(always)]
-fn legs<const TWO: bool>(huf: &Huffman, s: &mut [Backward<'_>; 4], out: &mut [&mut [u8]; 4]) -> [usize; 4] {
+fn legs<const TWO: bool, const KERNEL: bool>(
+    huf: &Huffman,
+    s: &mut [Backward<'_>; 4],
+    out: &mut [&mut [u8]; 4],
+) -> [usize; 4] {
     let srcs = [0, 1, 2, 3].map(|k| s[k].src());
     let mut done = [0usize; 4];
     let lanes = [0, 1, 2, 3].map(|k| match usize::try_from(s[k].bits_left()) {
@@ -128,21 +144,37 @@ fn legs<const TWO: bool>(huf: &Huffman, s: &mut [Backward<'_>; 4], out: &mut [&m
         return done;
     }
     let mut lanes = lanes.map(Option::unwrap);
-    let rounds = if TWO { ROUNDS_TWO } else { ROUNDS };
     // The symbols a leg is expected to give, in 1/TABLE: each of a table's
     // entries stands for an equally likely pattern, so a two-symbol lookup
     // gives `1 + doubles / TABLE` symbols on average.
     let per_lookup = if TWO { TABLE + huf.doubles } else { TABLE };
-    let expected = rounds * PER_RELOAD * per_lookup;
-    let mut trays = [[0u8; TRAY]; 8];
-    while (0..4).all(|k| out[k].len() - done[k] >= enough(TWO)) {
+    let mut trays = [[0u8; TRAY]; TRAYS];
+    loop {
+        // A leg gives a stream the symbols of its two lanes, which should
+        // stop short of the segment's end; its own lane's always do. And the
+        // front lane has the input for the most that its rounds can use, past
+        // what the stream's lane is expected to.
+        let mut rounds = if TWO { ROUNDS_TWO } else { ROUNDS };
+        for k in 0..4 {
+            let (rest, left) = (out[k].len() - done[k], lanes[k].left());
+            if rest < 2 * ROUNDS_LEAST * PER_RELOAD {
+                return finish(s, &lanes, done);
+            }
+            let room = (rest - REACH) * TABLE / (2 * PER_RELOAD * per_lookup);
+            let input = left.saturating_sub(128) / (56 + PER_RELOAD * per_lookup * left / (TABLE * rest));
+            rounds = rounds.min(room).min(input);
+        }
+        if rounds < ROUNDS_LEAST {
+            return finish(s, &lanes, done);
+        }
+        let expected = rounds * PER_RELOAD * per_lookup;
         // Each front lane starts where its stream is expected to be a leg
         // on, less the margin, by the stream's bits per symbol still to read.
         let mut eight = [lanes[0], lanes[1], lanes[2], lanes[3], lanes[0], lanes[1], lanes[2], lanes[3]];
         let mut starts = [0usize; 4];
         for k in 0..4 {
             let left = lanes[k].left();
-            let symbols = (expected / TABLE).saturating_sub(MARGIN);
+            let symbols = (expected / TABLE).saturating_sub(if TWO { MARGIN_TWO } else { MARGIN });
             let span = symbols * left / (out[k].len() - done[k]);
             if left < span + 64 {
                 return finish(s, &lanes, done);
@@ -166,19 +198,44 @@ fn legs<const TWO: bool>(huf: &Huffman, s: &mut [Backward<'_>; 4], out: &mut [&m
         // stream, and a tray holds a leg.
         #[allow(unsafe_code)]
         let counts = unsafe {
-            if TWO { leg_two(&huf.pair, &mut eight, words, &mut trays) } else { leg(&huf.table, &mut eight, words, &mut trays) }
+            let mut to = [core::ptr::null_mut::<u8>(); 8];
+            let tray = trays.as_mut_ptr();
+            for k in 0..4 {
+                to[k] = if DIRECT { out[k][done[k]..].as_mut_ptr() } else { tray.add(k).cast() };
+                to[4 + k] = tray.add(TRAYS - 4 + k).cast();
+            }
+            if TWO {
+                leg_two(&huf.pair, &mut eight, words, to, rounds)
+            } else {
+                leg::<KERNEL>(&huf.table, &mut eight, words, to, rounds)
+            }
+        };
+        let met = if TWO {
+            let at = [0, 1, 2, 3].map(|k| eight[k].left());
+            let least = counts[4..].iter().fold(usize::MAX, |least, &n| least.min(n));
+            meet(huf, &trays[TRAYS - 4..], at, starts, least)
+        } else {
+            [None; 4]
         };
         for k in 0..4 {
-            let (own, front) = trays.split_at_mut(4);
-            let (a, b) = ((eight[k], &mut own[k], counts[k]), (eight[4 + k], &front[k][..counts[4 + k]], starts[k]));
-            let (lane, kept, from) = join(&huf.table, &huf.code_len, srcs[k], a, b);
+            let (own, front) = trays.split_at_mut(TRAYS - 4);
+            let own = if DIRECT { &mut out[k][done[k]..] } else { &mut own[k][..] };
+            let (a, b) = ((eight[k], own, counts[k]), (eight[4 + k], &front[k][..counts[4 + k]], starts[k]));
+            let (own_lane, kept, from) =
+                if met[k].is_some() { (a.0, a.2, met[k]) } else { join::<TWO>(huf, srcs[k], a, b) };
+            // A front lane that went past the segment's end is dropped with
+            // one that never joined.
+            let from = from.filter(|from| kept + counts[4 + k] - from <= out[k].len() - done[k]);
+            let lane = if from.is_some() { eight[4 + k] } else { own_lane };
             #[cfg(test)]
             tests::JOINED.with(|joined| joined.set(joined.get() + [1 << 32, 1][usize::from(from.is_some())]));
-            out[k][done[k]..done[k] + kept].copy_from_slice(&own[k][..kept]);
+            if !DIRECT {
+                out[k][done[k]..done[k] + kept].copy_from_slice(&trays[k][..kept]);
+            }
             done[k] += kept;
             if let Some(from) = from {
                 let n = counts[4 + k] - from;
-                out[k][done[k]..done[k] + n].copy_from_slice(&front[k][from..counts[4 + k]]);
+                out[k][done[k]..done[k] + n].copy_from_slice(&trays[TRAYS - 4 + k][from..counts[4 + k]]);
                 done[k] += n;
             }
             // A leg starts from a word with at most 7 bits used, which the
@@ -207,31 +264,61 @@ fn finish(s: &mut [Backward<'_>; 4], lanes: &[Lane; 4], done: [usize; 4]) -> [us
 /// # Safety
 ///
 /// `words[l]` is the start of lane `l`'s stream, and each lane's word is at
-/// least `7 * ROUNDS` bytes into it.
+/// least `7 * rounds` bytes into it. Each of `to` may write
+/// `PER_RELOAD * rounds` bytes, and with `KERNEL` on x86-64 they lie `TRAY`
+/// bytes apart. `rounds` is not 0.
 #[allow(unsafe_code)]
 #[inline(always)]
-unsafe fn leg(table: &[u16; TABLE], lanes: &mut [Lane; 8], words: [*const u8; 8], trays: &mut [[u8; TRAY]; 8]) -> [usize; 8] {
-    let mut bits = lanes.map(|lane| lane.bits);
+unsafe fn leg<const KERNEL: bool>(
+    table: &[u16; TABLE],
+    lanes: &mut [Lane; 8],
+    words: [*const u8; 8],
+    to: [*mut u8; 8],
+    rounds: usize,
+) -> [usize; 8] {
+    let bits = lanes.map(|lane| lane.bits);
     // SAFETY: each word is in its stream.
-    let mut at = [0, 1, 2, 3, 4, 5, 6, 7].map(|l| unsafe { words[l].add(lanes[l].at) });
-    let to = trays.as_mut_ptr().cast::<u8>();
-    for round in 0..ROUNDS {
-        for step in 0..PER_RELOAD {
-            for l in 0..8 {
-                let e = table[(bits[l] >> (64 - PEEK)) as usize];
-                bits[l] <<= e & 63;
-                // SAFETY: `round * PER_RELOAD + step` is below a leg, so the
-                // byte is in lane `l`'s tray.
-                unsafe { *to.add(l * TRAY + round * PER_RELOAD + step) = (e >> 8) as u8 };
-            }
+    let at = [0, 1, 2, 3, 4, 5, 6, 7].map(|l| unsafe { words[l].add(lanes[l].at) });
+    let mut put_back = |bits: [u64; 8], at: [*const u8; 8]| {
+        for l in 0..8 {
+            lanes[l] = Lane { bits: bits[l], at: at[l].addr() - words[l].addr() };
         }
+        [rounds * PER_RELOAD; 8]
+    };
+    #[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
+    {
+        let mut c = crate::legs::Eight::new(bits, at, to);
         // SAFETY: the caller's.
-        unsafe { reload(&mut bits, &mut at) };
+        unsafe { crate::legs::one(&mut c, table, rounds) };
+        put_back(c.bits, c.at)
     }
-    for l in 0..8 {
-        lanes[l] = Lane { bits: bits[l], at: at[l].addr() - words[l].addr() };
+    #[cfg(not(all(target_arch = "aarch64", not(petunia_force_scalar))))]
+    {
+        #[cfg(all(target_arch = "x86_64", not(petunia_force_scalar)))]
+        if KERNEL {
+            // SAFETY: a tray holds a leg.
+            let end = unsafe { to[0].add(rounds * PER_RELOAD) };
+            let mut c = crate::lanes::One { bits, at, table, to: to[0], end };
+            // SAFETY: the caller's, and the trays lie one after another.
+            unsafe { crate::lanes::one::<TRAY>(&mut c) };
+            return put_back(c.bits, c.at);
+        }
+        let (mut bits, mut at) = (bits, at);
+        for round in 0..rounds {
+            for step in 0..PER_RELOAD {
+                for l in 0..8 {
+                    let e = table[(bits[l] >> (64 - PEEK)) as usize];
+                    bits[l] <<= e & 63;
+                    // SAFETY: `round * PER_RELOAD + step` is below a leg, so
+                    // the byte is in lane `l`'s tray.
+                    unsafe { *to[l].add(round * PER_RELOAD + step) = (e >> 8) as u8 };
+                }
+            }
+            // SAFETY: the caller's.
+            unsafe { reload(&mut bits, &mut at) };
+        }
+        put_back(bits, at)
     }
-    [ROUNDS * PER_RELOAD; 8]
 }
 
 /// [`leg`] through the two-symbol table: a lookup writes two bytes at its
@@ -240,37 +327,54 @@ unsafe fn leg(table: &[u16; TABLE], lanes: &mut [Lane; 8], words: [*const u8; 8]
 ///
 /// # Safety
 ///
-/// As for [`leg`], with `7 * ROUNDS_TWO` bytes.
+/// As for [`leg`], with twice the bytes to write.
 #[allow(unsafe_code)]
 #[inline(always)]
-unsafe fn leg_two(pair: &[[u8; 4]; TABLE], lanes: &mut [Lane; 8], words: [*const u8; 8], trays: &mut [[u8; TRAY]; 8]) -> [usize; 8] {
-    let mut bits = lanes.map(|lane| lane.bits);
+unsafe fn leg_two(
+    pair: &[[u8; 4]; TABLE],
+    lanes: &mut [Lane; 8],
+    words: [*const u8; 8],
+    to: [*mut u8; 8],
+    rounds: usize,
+) -> [usize; 8] {
+    let bits = lanes.map(|lane| lane.bits);
     // SAFETY: each word is in its stream.
-    let mut at = [0, 1, 2, 3, 4, 5, 6, 7].map(|l| unsafe { words[l].add(lanes[l].at) });
-    let base = trays.as_mut_ptr().cast::<u8>();
-    // SAFETY: each place starts its lane's tray.
-    let mut to = [0, 1, 2, 3, 4, 5, 6, 7].map(|l| unsafe { base.add(l * TRAY) });
-    for _ in 0..ROUNDS_TWO {
-        for _ in 0..PER_RELOAD {
-            for l in 0..8 {
-                let e = u32::from_le_bytes(pair[(bits[l] >> (64 - PEEK)) as usize]);
-                // SAFETY: a lookup moves its place on at most 3 and writes 2
-                // bytes there, so a leg's `3 * ROUNDS_TWO * PER_RELOAD` and
-                // the two bytes after stay in the tray.
-                unsafe {
-                    to[l].cast::<[u8; 2]>().write_unaligned((e as u16).to_le_bytes());
-                    to[l] = to[l].add((e >> 24 & 3) as usize);
-                }
-                bits[l] <<= (e >> 16) & 63;
-            }
+    let at = [0, 1, 2, 3, 4, 5, 6, 7].map(|l| unsafe { words[l].add(lanes[l].at) });
+    let mut put_back = |bits: [u64; 8], at: [*const u8; 8], end: [*mut u8; 8]| {
+        for l in 0..8 {
+            lanes[l] = Lane { bits: bits[l], at: at[l].addr() - words[l].addr() };
         }
+        [0, 1, 2, 3, 4, 5, 6, 7].map(|l| end[l].addr() - to[l].addr())
+    };
+    #[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
+    {
+        let mut c = crate::legs::Eight::new(bits, at, to);
         // SAFETY: the caller's.
-        unsafe { reload(&mut bits, &mut at) };
+        unsafe { crate::legs::two(&mut c, pair, rounds) };
+        put_back(c.bits, c.at, c.to)
     }
-    for l in 0..8 {
-        lanes[l] = Lane { bits: bits[l], at: at[l].addr() - words[l].addr() };
+    #[cfg(not(all(target_arch = "aarch64", not(petunia_force_scalar))))]
+    {
+        let (mut bits, mut at, mut place) = (bits, at, to);
+        for _ in 0..rounds {
+            for _ in 0..PER_RELOAD {
+                for l in 0..8 {
+                    let e = u32::from_le_bytes(pair[(bits[l] >> (64 - PEEK)) as usize]);
+                    // SAFETY: a lookup moves its place on at most 3 and writes
+                    // 2 bytes there, so a leg's `3 * ROUNDS_TWO * PER_RELOAD`
+                    // and the two bytes after stay in the tray.
+                    unsafe {
+                        place[l].cast::<[u8; 2]>().write_unaligned(crate::huffman::symbols(e));
+                        place[l] = place[l].add(crate::huffman::holds(e));
+                    }
+                    bits[l] <<= e & 63;
+                }
+            }
+            // SAFETY: the caller's.
+            unsafe { reload(&mut bits, &mut at) };
+        }
+        put_back(bits, at, place)
     }
-    [0, 1, 2, 3, 4, 5, 6, 7].map(|l| to[l].addr() - base.addr() - l * TRAY)
 }
 
 /// Move each lane's word back over the whole bytes it used.
@@ -279,6 +383,7 @@ unsafe fn leg_two(pair: &[[u8; 4]; TABLE], lanes: &mut [Lane; 8], words: [*const
 ///
 /// A round uses at most 62 bits of a word, so a word moves back at most 7
 /// bytes; each must stay in its stream.
+#[cfg(not(all(target_arch = "aarch64", not(petunia_force_scalar))))]
 #[allow(unsafe_code)]
 #[inline(always)]
 unsafe fn reload(bits: &mut [u64; 8], at: &mut [*const u8; 8]) {
@@ -292,6 +397,40 @@ unsafe fn reload(bits: &mut [u64; 8], at: &mut [*const u8; 8]) {
     }
 }
 
+/// Where each front lane's symbols go on from its stream lane's stop, for the
+/// streams whose two lanes meet there: the front lane's boundaries down to
+/// the stop, of all four side by side, with no branch on any of them. `at` is
+/// the bits each stream lane has left and `starts` those each front lane
+/// started with; every front tray holds `least` symbols.
+#[inline(always)]
+fn meet(huf: &Huffman, fronts: &[[u8; TRAY]], at: [usize; 4], starts: [usize; 4], least: usize) -> [Option<usize>; 4] {
+    const STEP: usize = 8;
+    let [f0, f1, f2, f3] = fronts else { return [None; 4] };
+    let (mut left, mut next) = (starts.map(|s| s as i64), [0usize; 4]);
+    let at = at.map(|a| a as i64);
+    let steps = f0
+        .as_chunks::<STEP>()
+        .0
+        .iter()
+        .zip(f1.as_chunks::<STEP>().0)
+        .zip(f2.as_chunks::<STEP>().0)
+        .zip(f3.as_chunks::<STEP>().0);
+    for (((a, b), c), d) in steps.take(least.min(2 * REACH) / STEP) {
+        for i in 0..STEP {
+            for (k, f) in [a, b, c, d].into_iter().enumerate() {
+                let len = i64::from(huf.code_len[usize::from(f[i])]);
+                let more = left[k] > at[k];
+                left[k] -= if more { len } else { 0 };
+                next[k] += usize::from(more);
+            }
+        }
+        if (0..4).all(|k| left[k] <= at[k]) {
+            break;
+        }
+    }
+    [0, 1, 2, 3].map(|k| (left[k] == at[k]).then_some(next[k]))
+}
+
 /// Where a stream lane joins its front lane. The first tuple is the stream
 /// lane, its tray, and the symbols in it; the second is the front lane, its
 /// symbols, and the bits it started with left. Returns the lane the stream
@@ -300,21 +439,20 @@ unsafe fn reload(bits: &mut [u64; 8], at: &mut [*const u8; 8]) {
 /// into its tray while the front lane's boundaries lie beyond it, up to
 /// [`REACH`] symbols.
 #[inline(always)]
-fn join(
-    table: &[u16; TABLE],
-    code_len: &[u8; 256],
+fn join<const TWO: bool>(
+    huf: &Huffman,
     src: &[u8],
-    (mut a, own, mut kept): (Lane, &mut [u8; TRAY], usize),
-    (b, front, start): (Lane, &[u8], usize),
+    (mut a, own, mut kept): (Lane, &mut [u8], usize),
+    (_, front, start): (Lane, &[u8], usize),
 ) -> (Lane, usize, Option<usize>) {
     let (limit, mut at, mut boundary, mut next) = (kept + REACH, a.left(), start, 0);
     loop {
         while boundary > at && next < front.len() {
-            boundary -= usize::from(code_len[usize::from(front[next])]);
+            boundary -= usize::from(huf.code_len[usize::from(front[next])]);
             next += 1;
         }
         if boundary == at {
-            return (b, kept, Some(next));
+            return (a, kept, Some(next));
         }
         if boundary > at || kept == limit {
             return (a, kept, None);
@@ -330,7 +468,13 @@ fn join(
             a.at -= back;
             a.bits = (crate::bits::le64(src, a.at) | 1) << (used & 7);
         }
-        own[kept] = a.symbol(table);
+        own[kept] = if TWO {
+            let s = crate::huffman::symbols(u32::from_le_bytes(huf.pair[(a.bits >> (64 - PEEK)) as usize]))[0];
+            a.bits <<= huf.code_len[usize::from(s)] & 63;
+            s
+        } else {
+            a.symbol(&huf.table)
+        };
         kept += 1;
         at = a.left();
     }

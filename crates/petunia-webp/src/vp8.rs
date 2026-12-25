@@ -24,13 +24,13 @@
 //! the end of the frame.
 
 x86_v3_items! {
+use petunia_kernels::vp8::{Edge, Residuals, predict_subblocks, residuals_of_blocks, residuals_of_square};
+
 use crate::Target;
 use crate::error::{Error, Result};
 use crate::vp8_bool::BoolReader;
 use crate::vp8_dsp as dsp;
-use petunia_kernels::vp8::Edge;
 use crate::vp8_tables::{AC_STEP, DC_STEP, KEY_FRAME_TOKEN_PROBS, SUBBLOCK_MODE_PROBS, TOKEN_UPDATE_ODDS};
-use crate::vp8_yuv;
 
 /// The band of each coefficient position, which picks its probabilities.
 const BANDS: [usize; 16] = [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7];
@@ -453,12 +453,11 @@ fn with_bit(flags: u16, bit: usize, on: bool) -> u16 {
 }
 
 /// Decode a macroblock's tokens into `coeffs`, with the reader in locals
-/// throughout, and set each block's kind and
-/// flag. `above` and `left` hold the flags of the blocks beside the
+/// throughout, and set each block's bit in
+/// `coded` and its flag. `above` and `left` hold the flags of the blocks beside the
 /// macroblock, which give each block's context. A second-order block comes
 /// first: its inverse transform lays the luma DCs out, and the luma blocks
-/// start at their second position. Returns whether any block has
-/// coefficients.
+/// start at their second position.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn residual_blocks(
@@ -467,17 +466,17 @@ fn residual_blocks(
     quant: Quant,
     tokens: Tokens,
     coeffs: &mut [i16; 384],
-    kinds: &mut [u8; 24],
+    coded: &mut u32,
     above: &mut u16,
     left: &mut u16,
-) -> bool {
+) {
     if let Tokens::Skipped { second_order } = tokens {
         // Every flag the macroblock owns goes to zero.
         let owned = 0xff | u16::from(second_order) << SECOND_ORDER_BIT;
         *above &= !owned;
         *left &= !owned;
-        *kinds = [RESIDUAL_NONE; 24];
-        return false;
+        *coded = 0;
+        return;
     }
     let (mut top, mut side) = (*above, *left);
     let (luma_start, luma_probs) = if tokens == Tokens::SecondOrder {
@@ -490,7 +489,7 @@ fn residual_blocks(
         (0, &probs[TYPE_Y_WITH_DC])
     };
     let mut r = *reader;
-    let mut any = false;
+    let mut some = 0;
     for b in 0..24 {
         let (from, block_probs, steps) =
             if b < 16 { (luma_start, luma_probs, quant.y) } else { (0, &probs[TYPE_CHROMA], quant.uv) };
@@ -500,14 +499,12 @@ fn residual_blocks(
         let end = block_tokens(&mut r, block, block_probs, steps, from, ctx);
         top = with_bit(top, t, end > from);
         side = with_bit(side, l, end > from);
-        let k = kind(end, block[0]);
-        kinds[b] = k;
-        any |= k != 0;
+        some |= u32::from(end > 1 || block[0] != 0) << b;
     }
     *above = top;
     *left = side;
     *reader = r;
-    any
+    *coded = some;
 }
 
 /// Decode a second-order block with the reader in locals, and lay its
@@ -524,28 +521,15 @@ fn second_order_block(reader: &mut BoolReader<'_>, probs: &PositionProbs, steps:
     coded
 }
 
-/// What a block's coefficients ask of reconstruction: nothing, a flat
-/// offset from the DC alone, or the whole inverse transform.
-const RESIDUAL_NONE: u8 = 0;
-const RESIDUAL_DC: u8 = 1;
-const RESIDUAL_FULL: u8 = 2;
-
-#[inline(always)]
-fn kind(end: usize, dc: i16) -> u8 {
-    match (end > 1, dc != 0) {
-        (true, _) => RESIDUAL_FULL,
-        (false, true) => RESIDUAL_DC,
-        (false, false) => RESIDUAL_NONE,
-    }
-}
+/// The pixels left of the frame.
+const LEFT_OF_FRAME: u8 = 129;
 
 /// The pixels around a macroblock that its prediction reads: for luma the
-/// corner, the 16 above with the 4 above-right after them, and the 16 to the
-/// left; for each chroma plane the corner, the 8 above and the 8 to the left.
+/// corner and the 16 above with the 4 above-right after them (the 16 to the
+/// left are [`Decoder::luma_left`]); for each chroma plane the corner, the 8 above and the 8 to the left.
 struct Around {
     luma_corner: u8,
     luma_above: [u8; 20],
-    luma_left: [u8; 16],
     chroma_corner: [u8; 2],
     chroma_above: [[u8; 8]; 2],
     chroma_left: [[u8; 8]; 2],
@@ -573,13 +557,16 @@ struct Decoder {
     /// The macroblock being reconstructed: 16x16 luma, then 8x8 U and V.
     luma: [u8; 256],
     chroma: [[u8; 64]; 2],
+    /// The previous macroblock's last luma column, left of the frame's edge for
+    /// a row's first.
+    luma_left: [u8; 16],
     /// The last pixels of the previous macroblock's row above (luma, U, V):
     /// the next macroblock's corner, kept before that row is overwritten.
     corners: [u8; 3],
     /// One macroblock's coefficients: 16 luma, 4 U and 4 V blocks.
     coeffs: [i16; 384],
-    /// What each block's coefficients need (see [`kind`]).
-    block_kinds: [u8; 24],
+    /// Which of its blocks have coefficients, a bit each.
+    coded: u32,
     /// The macroblock row's modes, parsed ahead of its tokens.
     modes: Vec<Modes>,
     /// Subblock modes along the bottom of the row above, four a macroblock.
@@ -601,11 +588,6 @@ struct Decoder {
     band_y: Vec<u8>,
     band_u: Vec<u8>,
     band_v: Vec<u8>,
-    /// An output row's chroma, upsampled to full width, and the chroma
-    /// columns blended down on the way.
-    full_u: Vec<u8>,
-    full_v: Vec<u8>,
-    columns: Vec<u16>,
 }
 
 impl Decoder {
@@ -630,9 +612,10 @@ impl Decoder {
             emitted: 0,
             luma: [0; 256],
             chroma: [[0; 64]; 2],
+            luma_left: [LEFT_OF_FRAME; 16],
             corners: [0; 3],
             coeffs: [0; 384],
-            block_kinds: [0; 24],
+            coded: 0,
             modes: vec![Modes::default(); mbw],
             above_subblock_modes: vec![dsp::B_DC_PRED; 4 * mbw],
             above_flags: vec![0; mbw],
@@ -643,9 +626,6 @@ impl Decoder {
             band_y: vec![0; (band_above + 16) * 16 * mbw],
             band_u: vec![0; (band_above / 2 + 8) * 8 * mbw],
             band_v: vec![0; (band_above / 2 + 8) * 8 * mbw],
-            full_u: vec![0; width],
-            full_v: vec![0; width],
-            columns: vec![0; width.div_ceil(2)],
         }
     }
 
@@ -664,14 +644,15 @@ impl Decoder {
             let tokens = &mut readers[mby & mask];
             let mut left = 0u16;
             for mbx in 0..self.mbw {
-                let nonzero = self.parse_tokens(tokens, mbx, &mut left);
+                self.parse_tokens(tokens, mbx, &mut left);
                 self.reconstruct(mbx, mby);
                 if filtered {
                     let m = self.modes[mbx];
                     let split = matches!(m.luma, Luma::Split(_));
                     // Inner edges are filtered after subblock prediction or
                     // any coefficient.
-                    self.filters[mbx] = self.frame.filter_levels.thresholds(m.segment, split).map(|st| (st, split || nonzero));
+                    self.filters[mbx] =
+                        self.frame.filter_levels.thresholds(m.segment, split).map(|st| (st, split || self.coded != 0));
                 }
             }
             if filtered {
@@ -725,8 +706,8 @@ impl Decoder {
 
     /// Decode a macroblock's tokens into `coeffs`, keeping the non-zero
     /// contexts (`left` holds the flags down the left and the second-order
-    /// flag), and return whether any block has coefficients.
-    fn parse_tokens(&mut self, br: &mut BoolReader<'_>, mbx: usize, left: &mut u16) -> bool {
+    /// flag).
+    fn parse_tokens(&mut self, br: &mut BoolReader<'_>, mbx: usize, left: &mut u16) {
         let m = self.modes[mbx];
         let second_order = !matches!(m.luma, Luma::Split(_));
         self.coeffs = [0; 384];
@@ -737,7 +718,7 @@ impl Decoder {
         };
         let quant = self.frame.quant[usize::from(m.segment)];
         let above = &mut self.above_flags[mbx];
-        residual_blocks(br, &self.frame.probs, quant, tokens, &mut self.coeffs, &mut self.block_kinds, above, left)
+        residual_blocks(br, &self.frame.probs, quant, tokens, &mut self.coeffs, &mut self.coded, above, left);
     }
 
     /// The pixels around macroblock `mbx`. Above the frame they are 127 and
@@ -749,7 +730,6 @@ impl Decoder {
     /// previous macroblock, still unfiltered in the macroblock buffers.
     fn around(&self, mbx: usize, mby: usize) -> Around {
         const ABOVE_FRAME: u8 = 127;
-        const LEFT_OF_FRAME: u8 = 129;
         let corner = |k: usize| match (mby, mbx) {
             (0, _) => ABOVE_FRAME,
             (_, 0) => LEFT_OF_FRAME,
@@ -766,65 +746,60 @@ impl Decoder {
         }
         // The column to the left is the previous macroblock's last, still
         // unfiltered in the macroblock's own buffers.
-        let (luma_left, chroma_left) = if mbx == 0 {
-            ([LEFT_OF_FRAME; 16], [[LEFT_OF_FRAME; 8]; 2])
+        let chroma_left = if mbx == 0 {
+            [[LEFT_OF_FRAME; 8]; 2]
         } else {
-            (
-                std::array::from_fn(|r| self.luma[16 * r + 15]),
-                std::array::from_fn(|k| std::array::from_fn(|r| self.chroma[k][8 * r + 7])),
-            )
+            std::array::from_fn(|k| std::array::from_fn(|r| self.chroma[k][8 * r + 7]))
         };
-        Around { luma_corner: corner(0), luma_above, luma_left, chroma_corner: [corner(1), corner(2)], chroma_above, chroma_left }
+        Around { luma_corner: corner(0), luma_above, chroma_corner: [corner(1), corner(2)], chroma_above, chroma_left }
     }
 
     /// Predict and reconstruct macroblock `mbx`, keep its bottom rows for
     /// the row below and copy it into the band.
     fn reconstruct(&mut self, mbx: usize, mby: usize) {
         let around = self.around(mbx, mby);
+        if mbx == 0 {
+            self.luma_left = [LEFT_OF_FRAME; 16];
+        }
         let m = self.modes[mbx];
         let (top, left) = (mby > 0, mbx > 0);
         let y = &mut self.luma;
+        // The coefficients become residuals, four blocks at a time: a row of
+        // luma blocks or a chroma plane.
+        let (mut more, mut less) = ([[0; 64]; 6], [[0; 64]; 6]);
+        for (four, blocks) in self.coeffs.as_chunks::<64>().0.iter().enumerate() {
+            if self.coded >> (4 * four) & 15 == 0 {
+                continue;
+            }
+            if four < 4 {
+                residuals_of_blocks(blocks, &mut more[four], &mut less[four]);
+            } else {
+                residuals_of_square(blocks, &mut more[four], &mut less[four]);
+            }
+        }
+        let luma = Residuals { more: more.first_chunk().unwrap(), less: less.first_chunk().unwrap() };
         match m.luma {
             Luma::Split(modes) => {
-                // The pixels above the subblock row being predicted: the
-                // corner, sixteen across, then the macroblock's own four
-                // above-right, which every row's last subblock reads.
-                let mut line = [0u8; 21];
-                line[0] = around.luma_corner;
-                line[1..].copy_from_slice(&around.luma_above);
-                for r in 0..4 {
-                    for c in 0..4 {
-                        let n = 4 * r + c;
-                        let at = 64 * r + 4 * c;
-                        let side = |k: usize| if c == 0 { around.luma_left[4 * r + k] } else { y[at + 16 * k - 1] };
-                        let mut edge = [0u8; 14];
-                        edge[..4].copy_from_slice(&[side(3), side(2), side(1), side(0)]);
-                        edge[4..13].copy_from_slice(&line[4 * c..4 * c + 9]);
-                        edge[13] = edge[12];
-                        dsp::predict_subblock(&edge, y, at, 16, modes[n]);
-                        add_residual(self.block_kinds[n], &self.coeffs[16 * n..16 * n + 16], y, at, 16);
-                    }
-                    // The next row reads this one's bottom pixels, its corner
-                    // from the column to the left.
-                    line[0] = around.luma_left[4 * r + 3];
-                    line[1..17].copy_from_slice(&y[64 * r + 48..64 * r + 64]);
-                }
+                predict_subblocks(around.luma_corner, &around.luma_above, &mut self.luma_left, &modes, luma, y);
             }
             Luma::Whole(mode) => {
                 let above: &[u8; 16] = around.luma_above[..16].try_into().unwrap();
-                dsp::predict_luma(y, above, &around.luma_left, around.luma_corner, mode, top, left);
-                for n in 0..16 {
-                    let at = 64 * (n / 4) + 4 * (n % 4);
-                    add_residual(self.block_kinds[n], &self.coeffs[16 * n..16 * n + 16], y, at, 16);
-                }
+                dsp::predict_luma(y, above, &self.luma_left, around.luma_corner, mode, top, left);
+                dsp::add_blocks(y, luma);
+                self.luma_left = std::array::from_fn(|r| y[16 * r + 15]);
             }
         }
         for (k, plane) in self.chroma.iter_mut().enumerate() {
-            dsp::predict_chroma(plane, &around.chroma_above[k], &around.chroma_left[k], around.chroma_corner[k], m.chroma, top, left);
-            for b in 0..4 {
-                let n = 16 + 4 * k + b;
-                add_residual(self.block_kinds[n], &self.coeffs[16 * n..16 * n + 16], plane, 32 * (b / 2) + 4 * (b % 2), 8);
-            }
+            dsp::predict_chroma(
+                plane,
+                &around.chroma_above[k],
+                &around.chroma_left[k],
+                around.chroma_corner[k],
+                m.chroma,
+                top,
+                left,
+            );
+            dsp::add(plane, &more[4 + k], &less[4 + k]);
         }
         // The next macroblock's corners come from this one's row above.
         self.corners = [self.bottom_y[16 * mbx + 15], self.bottom_u[8 * mbx + 7], self.bottom_v[8 * mbx + 7]];
@@ -912,20 +887,18 @@ impl Decoder {
         }
         let (kept, half) = (self.band_above, self.band_above / 2);
         let (yc, uc, vc) = (&self.band_y, &self.band_u, &self.band_v);
-        let (full_u, full_v, columns) = (&mut self.full_u, &mut self.full_v, &mut self.columns);
         let stride = w * N;
         for r in first..stop {
             let near = r / 2;
             let far = if r % 2 == 1 { (near + 1).min(chroma_rows - 1) } else { near.saturating_sub(1) };
             let (near, far) = (near + half - 8 * mby, far + half - 8 * mby);
-            vp8_yuv::upsample(line(uc, near, uvs, uvw), line(uc, far, uvs, uvw), columns, full_u);
-            vp8_yuv::upsample(line(vc, near, uvs, uvw), line(vc, far, uvs, uvw), columns, full_v);
+            let [u, v] = [uc, vc].map(|c| [near, far].map(|row| line(c, row, uvs, uvw)));
             let y = line(yc, r + kept - 16 * mby, ys, w);
             let line = &mut out[r * stride..][..stride];
             if N == 3 {
-                petunia_kernels::vp8::yuv_to_rgb(y, full_u, full_v, line);
+                petunia_kernels::vp8::halves_to_rgb(y, u, v, line);
             } else {
-                petunia_kernels::vp8::yuv_to_rgba(y, full_u, full_v, line, opaque);
+                petunia_kernels::vp8::halves_to_rgba(y, u, v, line, opaque);
             }
         }
         if !last {
@@ -934,16 +907,6 @@ impl Decoder {
             self.band_u.copy_within(8 * uvs..(8 + half) * uvs, 0);
             self.band_v.copy_within(8 * uvs..(8 + half) * uvs, 0);
         }
-    }
-}
-
-/// Add a block's residual as its kind needs.
-#[inline]
-fn add_residual(kind: u8, coeffs: &[i16], out: &mut [u8], at: usize, stride: usize) {
-    match kind {
-        RESIDUAL_FULL => petunia_kernels::vp8::idct_add(coeffs.try_into().unwrap(), out, at, stride),
-        RESIDUAL_DC => dsp::dc_add(coeffs[0], out, at, stride),
-        _ => {}
     }
 }
 

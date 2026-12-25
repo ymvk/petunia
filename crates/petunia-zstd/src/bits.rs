@@ -35,12 +35,21 @@ impl<'a> Forward<'a> {
         (u32::from_le_bytes(w) >> (self.bit & 7)) & ((1u32 << n) - 1)
     }
 
+    /// The next 25 bits or more, with whatever follows them above.
+    #[inline(always)]
+    pub(crate) fn word(&self) -> u32 {
+        match self.src.get(self.bit >> 3..).and_then(|rest| rest.first_chunk::<4>()) {
+            Some(w) => u32::from_le_bytes(*w) >> (self.bit & 7),
+            None => self.peek(25),
+        }
+    }
+
     pub(crate) fn skip(&mut self, n: u32) {
         self.bit += n as usize;
     }
 
     pub(crate) fn read(&mut self, n: u32) -> u32 {
-        let v = self.peek(n);
+        let v = self.word() & ((1 << n) - 1);
         self.skip(n);
         v
     }
@@ -142,6 +151,19 @@ impl<'a> Backward<'a> {
         self.src
     }
 
+    /// The container as loaded, its bits still counted from the top.
+    pub(crate) fn container(&self) -> u64 {
+        self.container
+    }
+
+    /// Put back a position, container and count a caller took apart, the
+    /// container being the 8 bytes at `pos`.
+    pub(crate) fn restore(&mut self, pos: usize, container: u64, consumed: u32) {
+        self.pos = pos;
+        self.container = container;
+        self.consumed = consumed;
+    }
+
     /// The container's unused bits, moved to its top.
     pub(crate) fn left_aligned(&self) -> u64 {
         self.container << (self.consumed & 63)
@@ -172,7 +194,6 @@ pub(crate) fn le64(b: &[u8], at: usize) -> u64 {
 /// # Safety
 ///
 /// `p` must point to at least 8 readable bytes.
-#[cfg(not(all(target_arch = "x86_64", petunia_force_scalar)))]
 #[allow(unsafe_code)]
 #[inline(always)]
 pub(crate) unsafe fn le64_unchecked(p: *const u8) -> u64 {

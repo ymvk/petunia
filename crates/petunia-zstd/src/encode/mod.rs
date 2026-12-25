@@ -16,10 +16,10 @@
 //! blocks, up to the window.
 
 mod bits;
-mod block;
+pub(crate) mod block;
 mod fse;
 mod huffman;
-mod matcher;
+pub(crate) mod matcher;
 mod xxh64;
 
 use matcher::{Matcher, Params, Seq};

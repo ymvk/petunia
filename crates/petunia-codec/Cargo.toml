@@ -9,10 +9,9 @@ description = "Shared, stateless image-codec primitives (JPEG, JPEG 2000, LZW, D
 
 [dependencies]
 petunia-core = { path = "../petunia-core", version = "0.1.2" }
-# Platform kernels (Adler-32) behind safe functions.
+# Platform kernels (Adler-32, the bodies of DEFLATE blocks) behind safe
+# functions.
 petunia-kernels = { path = "../petunia-kernels", version = "0.1.2" }
-# Runtime-dispatched copies of the inflate loop for x86-64 processors with BMI2.
-multiversion = "0.8.0"
 
 # JPEG (feature `jpeg`): the in-house decoder shared with the readers, incl.
 # the column window the NDPI/VMS partial paths need.

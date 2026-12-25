@@ -47,6 +47,21 @@ pub struct Tile {
 /// and [`Error::InvalidFormat`] for a codestream that does not decode or whose
 /// size is not the container's.
 pub fn decode_tile(bytes: &[u8], wide: bool, width: u32, height: u32) -> Result<Tile> {
+    decode_tile_as(bytes, wide, false, width, height)
+}
+
+/// [`decode_tile`] with 8-bit samples for a codestream whose container calls
+/// its components YCbCr. A tile of three comes back in RGB, as
+/// [`color::ict_inverse_rgb8_inplace`] makes it; any other is left as it is.
+///
+/// # Errors
+///
+/// As [`decode_tile`].
+pub fn decode_tile_ycc(bytes: &[u8], width: u32, height: u32) -> Result<Tile> {
+    decode_tile_as(bytes, false, true, width, height)
+}
+
+fn decode_tile_as(bytes: &[u8], wide: bool, ycc: bool, width: u32, height: u32) -> Result<Tile> {
     // A codestream that declares another size than the tile it is stored as
     // is refused before the decoder makes buffers of that size: a damaged
     // header may claim an image of gigabytes.
@@ -67,7 +82,8 @@ pub fn decode_tile(bytes: &[u8], wide: bool, width: u32, height: u32) -> Result<
         let t = petunia_jpeg2000::with_threads(threads, || petunia_jpeg2000::decode_tile_u16(bytes)).map_err(failed)?;
         ((t.width, t.height), Tile { data: t.data, components: t.components, mct_applied: t.mct_applied })
     } else {
-        let t = petunia_jpeg2000::with_threads(threads, || petunia_jpeg2000::decode_tile_u8(bytes)).map_err(failed)?;
+        let decode = if ycc { petunia_jpeg2000::decode_tile_u8_ycc } else { petunia_jpeg2000::decode_tile_u8 };
+        let t = petunia_jpeg2000::with_threads(threads, || decode(bytes)).map_err(failed)?;
         ((t.width, t.height), Tile { data: t.data, components: t.components, mct_applied: t.mct_applied })
     };
     if got != (width, height) {

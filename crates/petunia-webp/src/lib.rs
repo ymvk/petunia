@@ -63,14 +63,13 @@ mod vp8;
 mod vp8_bool;
 mod vp8_dsp;
 mod vp8_tables;
-mod vp8_yuv;
 mod vp8l;
 mod vp8l_bits;
 mod vp8l_huffman;
 mod vp8l_transform;
 
 petunia_macros::x86_v3_copy! {
-    mod v3 = [vp8, vp8_bool, vp8_dsp, vp8_yuv, vp8l, vp8l_bits, vp8l_huffman, vp8l_transform];
+    mod v3 = [vp8, vp8_bool, vp8_dsp, vp8l, vp8l_bits, vp8l_huffman, vp8l_transform];
     /// Decode a `VP8L` chunk's stream into `out`.
     fn decode_lossless = vp8l::decode;
     /// Decode a headerless lossless stream of a known size into `out`.

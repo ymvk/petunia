@@ -213,14 +213,7 @@ pub(crate) fn decode_block_header_in_place(
         return Ok(());
     }
     if !was_included {
-        let mut z: u32 = 0;
-        loop {
-            if zero_bp_tree.decode(br, bx, by, z + 1)? {
-                break;
-            }
-            z += 1;
-        }
-        cb.zero_bit_planes = z;
+        cb.zero_bit_planes = zero_bp_tree.value(br, bx, by)?;
         cb.first_layer_included = Some(layer);
     }
     let mut remaining_new = read_pass_count(br)?;

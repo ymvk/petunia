@@ -13,7 +13,7 @@ use crate::huffman::{self, Huffman};
 
 /// Zero bytes kept after a block's literals, so a wide literal copy may read
 /// past the last one.
-pub(crate) const SLACK: usize = 32;
+pub(crate) const SLACK: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -101,6 +101,13 @@ pub(crate) fn decode<'a>(
         Kind::Compressed | Kind::Treeless => {
             let comp = comp as usize;
             let mut data = body.get(..comp).ok_or(Error::Truncated("compressed literals"))?;
+            #[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
+            {
+                if data.len() <= 1 << 15 {
+                    crate::legs::soon(data);
+                }
+                crate::legs::soon(&body[(body.len() - 1024.min(body.len()))..]);
+            }
             if kind == Kind::Compressed {
                 let used = huf.read_tree(data)?;
                 data = &data[used..];

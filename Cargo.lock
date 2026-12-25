@@ -3642,7 +3642,6 @@ version = "0.1.2"
 dependencies = [
  "image-webp",
  "miniz_oxide 0.9.1",
- "multiversion",
  "petunia-core",
  "petunia-jpeg",
  "petunia-jpeg2000",

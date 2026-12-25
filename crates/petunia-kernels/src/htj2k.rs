@@ -390,6 +390,7 @@ mod dispatch {
 mod neon {
     use super::{window, Sample, WIDEST};
     use std::arch::aarch64::*;
+    use std::mem::MaybeUninit;
 
     /// One quad: its coefficients in sample order, their `2t + 1` (0 where the
     /// count is 0), its bound, and its total count, or `None` when a count
@@ -608,15 +609,20 @@ mod neon {
     /// count, its implicit bit, and the quad's first byte, counted from bit
     /// `at`'s byte.
     struct Prepared {
-        rel: [u32; CHUNK],
-        counts: [u32; CHUNK],
-        implicit: [u32; CHUNK],
-        byte: [u32; CHUNK],
+        rel: Words,
+        counts: Words,
+        implicit: Words,
+        byte: Words,
     }
+
+    /// A word a quad, written by the first pass before the second reads it: clearing them for every block costs more than a
+    /// narrow block's samples.
+    type Words = [MaybeUninit<u32>; CHUNK];
 
     impl Prepared {
         fn new() -> Self {
-            Prepared { rel: [0; CHUNK], counts: [0; CHUNK], implicit: [0; CHUNK], byte: [0; CHUNK] }
+            let words = [const { MaybeUninit::uninit() }; CHUNK];
+            Prepared { rel: words, counts: words, implicit: words, byte: words }
         }
     }
 
@@ -695,10 +701,10 @@ mod neon {
                 let start = vaddq_u32(vsubq_u32(s, total), carry);
                 carry = vaddq_u32(carry, vdupq_laneq_u32::<3>(s));
                 let rel = vaddq_u32(within, vmulq_u32(vandq_u32(start, vdupq_n_u32(7)), bytes));
-                vst1q_u32(out.rel.as_mut_ptr().add(g), rel);
-                vst1q_u32(out.counts.as_mut_ptr().add(g), counts);
-                vst1q_u32(out.implicit.as_mut_ptr().add(g), implicit);
-                vst1q_u32(out.byte.as_mut_ptr().add(g), vshrq_n_u32::<3>(start));
+                vst1q_u32(out.rel.as_mut_ptr().add(g).cast(), rel);
+                vst1q_u32(out.counts.as_mut_ptr().add(g).cast(), counts);
+                vst1q_u32(out.implicit.as_mut_ptr().add(g).cast(), implicit);
+                vst1q_u32(out.byte.as_mut_ptr().add(g).cast(), vshrq_n_u32::<3>(start));
                 g += 4;
             }
             (vgetq_lane_u32::<0>(carry), vmaxvq_u32(widest), true)
@@ -806,18 +812,21 @@ mod neon {
             // Pairs whose two windows lie within `bits`: the windows' starts
             // rise from quad to quad.
             let base = usize::try_from(at >> 3).unwrap_or(usize::MAX);
-            let fits = |q: usize| base.checked_add(prepared.byte[q] as usize + 16).is_some_and(|e| e <= bits.len());
+            // SAFETY: the first pass wrote every word of the first `size` quads, and all the reads below are of those.
+            let word = |a: &Words, q: usize| unsafe { a[..size][q].assume_init() };
+            let fits =
+                |q: usize| base.checked_add(word(&prepared.byte, q) as usize + 16).is_some_and(|e| e <= bits.len());
             let mut pairs = size / 2;
             while pairs > 0 && !fits(2 * pairs - 1) {
                 pairs -= 1;
             }
             let window = |q: usize| -> &[u8; 16] {
-                let from = base + prepared.byte[q] as usize;
+                let from = base + word(&prepared.byte, q) as usize;
                 bits[from..from + 16].try_into().unwrap()
             };
             for p in 0..pairs {
                 let (q, col) = (2 * p, 2 * (done + 2 * p));
-                let pick = |a: &[u32; CHUNK]| (u64::from(a[q + 1]) << 32) | u64::from(a[q]);
+                let pick = |a: &Words| (u64::from(word(a, q + 1)) << 32) | u64::from(word(a, q));
                 // SAFETY: NEON is part of every aarch64 target; each store
                 // writes four elements at `col`, within the line's `2n`.
                 unsafe {
@@ -851,7 +860,7 @@ mod neon {
                 // The next quad's first bit, from its byte and its first
                 // sample's place in it.
                 let q = taken;
-                at = (at & !7) + 8 * u64::from(prepared.byte[q]) + u64::from(prepared.rel[q] & 0xFF);
+                at = (at & !7) + 8 * u64::from(word(&prepared.byte, q)) + u64::from(word(&prepared.rel, q) & 0xFF);
                 done += taken;
                 break;
             }

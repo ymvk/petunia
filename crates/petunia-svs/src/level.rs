@@ -362,12 +362,13 @@ impl Level {
         // this format but valid.
         let wide = self.info.sample_type == SampleType::U16;
         let (tw, th) = (self.info.tile_width, self.info.tile_height);
-        let mut tile = petunia_codec::jpeg2000::decode_tile(tile_bytes, wide, tw, th)?;
         // The YCbCr code stores its components transformed and leaves the
         // transform to the reader. It is an 8-bit brightfield path.
-        if !wide && self.compression == tags::COMP_APERIO_J2K_YCBCR && tile.components == 3 {
-            petunia_codec::jpeg2000::color::ict_inverse_rgb8_inplace(&mut tile.data);
-        }
+        let tile = if !wide && self.compression == tags::COMP_APERIO_J2K_YCBCR {
+            petunia_codec::jpeg2000::decode_tile_ycc(tile_bytes, tw, th)?
+        } else {
+            petunia_codec::jpeg2000::decode_tile(tile_bytes, wide, tw, th)?
+        };
         if u32::from(tile.components) != self.info.axes.c.size {
             return Err(Error::UnsupportedFormat(format!(
                 "SVS JPEG2000 tile has {} component(s) but the level declares {}",

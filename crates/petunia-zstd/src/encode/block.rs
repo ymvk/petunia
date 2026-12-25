@@ -17,7 +17,7 @@ use super::bits::Packed;
 use super::fse::{self, Normalized, Table};
 use super::huffman::Code;
 use super::matcher::Seq;
-use crate::sequences::{LL_DEFAULT, ML_DEFAULT, OF_DEFAULT};
+use crate::tables::{LL_DEFAULT, ML_DEFAULT, OF_DEFAULT};
 
 /// The literal length code of `ll` and its extra bits.
 #[inline]

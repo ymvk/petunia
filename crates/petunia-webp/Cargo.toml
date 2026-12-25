@@ -10,5 +10,5 @@ description = "Pure-Rust WebP decoder for still images (lossless VP8L, lossy VP8
 [dependencies]
 # Compiles the decoding modules a second time for x86-64-v3.
 petunia-macros = { path = "../petunia-macros", version = "0.1.2" }
-# The inverse transform's vector kernel.
+# The vector kernels of the transforms, the loop filter and the colours.
 petunia-kernels = { path = "../petunia-kernels", version = "0.1.2" }

@@ -98,6 +98,24 @@ impl TagTree {
         }
     }
 
+    /// The value of leaf `(x, y)`: the first `v` for which [`Self::decode`] at `v + 1` says yes when asked with 1, 2 and so
+    /// on, with the same bits read in the same order.
+    pub fn value(&mut self, br: &mut BitReader, x: u32, y: u32) -> Result<u32> {
+        debug_assert!(x < self.leaf_w && y < self.leaf_h);
+        let depth = self.depth as usize;
+        let mut low = 0;
+        for (lvl, &(offset, w)) in self.levels[..depth].iter().enumerate() {
+            let shift = depth - 1 - lvl;
+            let node = &mut self.nodes[offset + ((y >> shift) * w + (x >> shift)) as usize];
+            low = (*node & VALUE_MASK).max(low);
+            if *node & COMPLETED == 0 {
+                low += br.zeros_before_one()?;
+            }
+            *node = low | COMPLETED;
+        }
+        Ok(low)
+    }
+
     /// Decode the tree for leaf `(x, y)` against threshold `t`.
     ///
     /// Returns `true` iff the leaf's value is <= `t - 1` (i.e. `< t`),

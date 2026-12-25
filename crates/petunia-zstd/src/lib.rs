@@ -49,16 +49,27 @@
 #![warn(missing_docs)]
 
 mod bits;
+mod close;
 mod copy;
 mod encode;
 mod error;
 mod frame;
 mod fse;
 mod huffman;
+#[cfg(all(target_arch = "x86_64", not(petunia_force_scalar)))]
+mod kernel;
+#[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
+#[path = "kernel_a64.rs"]
+mod kernel;
+#[cfg(all(target_arch = "x86_64", not(petunia_force_scalar)))]
+mod lanes;
 mod literals;
+#[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
+mod legs;
 mod relay;
 mod sequences;
 mod spare;
+mod tables;
 
 pub use encode::{LEVELS, encode, encode_into};
 pub use error::Error;
@@ -109,8 +120,8 @@ impl Decoder {
     ///
     /// Bytes after the frame in `input` are left alone. A skippable frame
     /// decodes to nothing. When the frame declares its content size, `out`
-    /// past that size is left alone; without one, up to 15 bytes of `out` past
-    /// the content may be overwritten, since copies move whole 16-byte words.
+    /// past that size is left alone; without one, up to 63 bytes of `out` past
+    /// the content may be overwritten, since copies move whole words.
     ///
     /// # Errors
     ///
@@ -203,12 +214,19 @@ impl Decoder {
     }
 
     /// The blocks of a frame without a declared size, growing `out`'s spare
-    /// capacity so each block finds room for the block maximum plus copy slack
-    /// without zero-filling first.
-    fn frame_growing(&mut self, h: &FrameHeader, input: &[u8], out: &mut Vec<u8>, start: usize, limit: usize) -> Result<usize, Error> {
+    /// capacity so each block finds room for the block maximum, and past it for
+    /// the sequence loops to run to its end, without zero-filling first.
+    fn frame_growing(
+        &mut self,
+        h: &FrameHeader,
+        input: &[u8],
+        out: &mut Vec<u8>,
+        start: usize,
+        limit: usize,
+    ) -> Result<usize, Error> {
         let mut ip = h.len;
         let mut pos = 0;
-        let room = h.block_max() + 16;
+        let room = h.block_max() + 4096;
         loop {
             let want = (pos + room).min(limit);
             match spare::block_growing(self, h, input, &mut ip, out, start, want, &mut pos) {
@@ -433,6 +451,26 @@ mod tests {
 
     fn fnv1a(b: &[u8]) -> u64 {
         b.iter().fold(0xCBF2_9CE4_8422_2325, |h, &x| (h ^ u64::from(x)).wrapping_mul(0x0100_0000_01B3))
+    }
+
+    #[test]
+    fn literals_that_run_out_take_nothing_from_after_the_frame() {
+        // A block of no literals, whose sequences ask for 15 each, the fourth
+        // with a match length that a kernel's quick step does not take. What
+        // lies after the frame must not reach the output.
+        #[rustfmt::skip]
+        let frame: [u8; 75] = [
+            0x28, 0xB5, 0x2F, 0xFD, 0x60, 0x00, 0x0F, 0x0D, 0x02, 0x00, 0x00, 0x64, 0x58, 0x0F, 0x02, 0xD0,
+            0xFB, 0xFF, 0x7F, 0x0E, 0x5F, 0xF5, 0x11, 0x17, 0x62, 0xB6, 0xBB, 0xB5, 0xBF, 0xAF, 0x3D, 0x5E,
+            0xC0, 0x10, 0x8A, 0x6B, 0x1F, 0x7E, 0x9B, 0xA7, 0xCE, 0x7D, 0xB8, 0x19, 0x76, 0x94, 0x03, 0x64,
+            0x31, 0x45, 0x72, 0xBC, 0x88, 0x48, 0x53, 0x74, 0x26, 0x9F, 0xDD, 0xE0, 0xF3, 0x5D, 0xB6, 0x64,
+            0xDD, 0x25, 0x8D, 0x69, 0x75, 0x48, 0x44, 0x6A, 0x0A, 0x53, 0x7D,
+        ];
+        let mut input = frame.to_vec();
+        input.resize(frame.len() + 256, 0xEE);
+        let mut out = [0u8; 4096];
+        assert!(Decoder::new().decode_frame(&input[..frame.len()], &mut out).is_err());
+        assert!(!out.windows(8).any(|w| w == [0xEE; 8]));
     }
 
     #[test]
