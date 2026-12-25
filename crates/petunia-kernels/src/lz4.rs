@@ -21,18 +21,42 @@
 //! room lasts, literals and matches move in whole words, which may write past
 //! the end of the copy; what follows overwrites those bytes before anything
 //! reads them.
+//!
+//! Whether a literal run goes on past its token can be a coin toss, as in the
+//! high bytes of shuffled 16-bit pixels, where a branch on it is wrong at every
+//! third sequence. Where runs are short, the branch is right nearly always and
+//! costs less than doing without. The sequences are therefore decoded in legs
+//! by one of two loops: a short leg with the branch counts the long runs, and
+//! where they are many a long leg without it follows.
 
 #![allow(unsafe_code)]
+
+use std::hint::select_unpredictable;
 
 /// The input bytes at least that a sequence must start before the end. A
 /// literal run under 15 then moves in one 16-byte word from inside the input
 /// with its match distance after it, and a longer one in 32-byte words.
 const IN_ROOM: usize = 32;
 
+/// [`IN_ROOM`] for the loop that moves 64 bytes of literals at every sequence:
+/// the token, a length byte, the 64 bytes, and a match distance after them.
+const WIDE_IN_ROOM: usize = 68;
+
 /// The output bytes at least that a sequence must start before the end, and
-/// end before it, so that its words, up to 32 bytes past either copy's end,
-/// stay inside the output.
+/// end before it, so that its words, up to 64 bytes past where the sequence or
+/// its literals start and 63 past where they end, stay inside the output.
 const OUT_ROOM: usize = 64;
+
+/// The input bytes a leg with the branch takes, about. The tests take short
+/// legs, for many changes from one loop to the other.
+const LEG: usize = if cfg!(test) { 64 } else { 2048 };
+
+/// The input bytes a leg without the branch takes, about.
+const WIDE_LEG: usize = if cfg!(test) { 300 } else { 65536 };
+
+/// The runs of 15 literals and up in a leg with the branch from which the next
+/// leg does without it.
+const MANY_LONG: usize = if cfg!(test) { 1 } else { 12 };
 
 /// For each distance `d` below 8, the mask of a period's `d` bytes in a
 /// little-endian word, the multiplier that repeats them across the word, with
@@ -70,83 +94,143 @@ pub fn decode_body(src: &[u8], dst: &mut [u8]) -> (usize, usize) {
     }
     let begin = src.as_ptr();
     let out = dst.as_mut_ptr();
-    // SAFETY: the sequence loop below moves `ip` through `src` and `op`
-    // through `dst`, and each step says why its reads and writes stay inside
-    // them. Every pointer it forms is inside its buffer or one past the end.
+    // SAFETY: `ip` and `op` start at the buffers' starts and then are what a
+    // leg returned, so they are in the buffers and `op <= olimit`. Each leg's
+    // `ilimit` and `stop` are its room before the input's end at least, and
+    // `ip` is no further when it starts.
     unsafe {
         let iend = begin.add(src.len());
-        // A sequence starts no later than `ilimit` in the input and ends no
-        // later than `olimit` in the output.
-        let ilimit = iend.sub(IN_ROOM);
         let olimit = out.add(dst.len() - OUT_ROOM);
-        let mut ip = begin;
-        let mut op = out;
-        // Here `ip <= ilimit` is checked and `op <= olimit` holds, from the
-        // start or the last sequence's check.
-        while ip <= ilimit {
-            let token = *ip;
-            let mut lit = usize::from(token >> 4);
-            let mut p = ip.add(1);
-            if lit < 15 {
-                // `p + 16 <= ip + 17 <= iend` and `op + 16 <= olimit + 16`.
-                copy::<16>(p, op);
-            } else {
-                // Each length byte is read only below `iend`.
-                loop {
-                    if p >= iend {
-                        return position(begin, ip, out, op);
-                    }
-                    let b = *p;
-                    p = p.add(1);
-                    lit = lit.saturating_add(usize::from(b));
-                    if b != 255 {
-                        break;
-                    }
-                }
-                // Then the run and 32 bytes after it lie inside the input,
-                // and it ends inside `olimit`. The 32-byte words stop within
-                // 31 bytes of the run's end.
-                if lit > room(p, ilimit) || lit > room(op, olimit) {
-                    return position(begin, ip, out, op);
-                }
-                let (mut s, mut d) = (p, op);
-                let end = op.add(lit);
-                while d < end {
-                    copy::<32>(s, d);
-                    s = s.add(32);
-                    d = d.add(32);
-                }
+        let (mut ip, mut op) = (begin, out);
+        loop {
+            let ilimit = iend.sub(IN_ROOM);
+            let stop = ip.add(LEG.min(room(ip, ilimit)));
+            let long;
+            (ip, op, long) = leg::<false>(ip, op, stop, out, olimit, &Input { iend, ilimit });
+            // The leg stopped short, at a sequence for the checked decoder.
+            if ip <= stop || ip > ilimit {
+                return (ip.addr() - begin.addr(), op.addr() - out.addr());
             }
-            // The literals end at least 17 bytes before `iend` (15 or 32
-            // above), so the distance is inside the input, and this is no
-            // block's last sequence.
-            p = p.add(lit);
-            let at = op.add(lit);
+            if long >= MANY_LONG && room(ip, iend) >= WIDE_IN_ROOM {
+                let ilimit = iend.sub(WIDE_IN_ROOM);
+                let stop = ip.add(WIDE_LEG.min(room(ip, ilimit)));
+                // Where this one stops at a fault, the next leg does too.
+                (ip, op, _) = leg::<true>(ip, op, stop, out, olimit, &Input { iend, ilimit });
+            }
+            if ip > iend.sub(IN_ROOM) {
+                return (ip.addr() - begin.addr(), op.addr() - out.addr());
+            }
+        }
+    }
+}
+
+/// Where a block's input ends, and the last place a sequence of a leg may
+/// start. Only the longer runs and matches ask for these, so they stay out of
+/// the registers the loop has for the rest.
+struct Input {
+    iend: *const u8,
+    ilimit: *const u8,
+}
+
+/// Decode the sequences that start from `ip` up to `stop` into `op`, and
+/// return the input and output positions of the first not decoded, with the
+/// runs of 15 literals and up when not `WIDE`. That sequence starts past
+/// `stop`, or it does not check out or lacks the room.
+///
+/// `WIDE` copies 64 bytes of literals at every sequence and finds the end of
+/// a run of up to 64 without a branch on its length; else a run under 15 is
+/// copied by one 16-byte word and a longer one takes a branch.
+///
+/// # Safety
+///
+/// `ip` and `input` point into one live buffer or to its end, `iend`, and
+/// `ip <= stop <= ilimit`, with `ilimit` at least [`WIDE_IN_ROOM`] bytes before
+/// `iend` when `WIDE` and [`IN_ROOM`] when not. `out`, `op` and `olimit` point
+/// into another, writable one, `out <= op <= olimit`, with `olimit` at least
+/// [`OUT_ROOM`] bytes before its end, and the bytes from `out` to `op` are
+/// written.
+#[inline(never)]
+unsafe fn leg<const WIDE: bool>(
+    mut ip: *const u8,
+    mut op: *mut u8,
+    stop: *const u8,
+    out: *mut u8,
+    olimit: *mut u8,
+    input: &Input,
+) -> (*const u8, *mut u8, usize) {
+    let mut long_runs = 0usize;
+    // SAFETY: the loop moves `ip` through the input and `op` through the
+    // output, and each step says why its reads and writes stay inside them.
+    // Every pointer it forms is inside its buffer or one past the end, but for
+    // those formed with `wrapping_add`, which are used only where they are.
+    unsafe {
+        // Here `ip <= stop` is checked and `op <= olimit` holds, from the
+        // caller or the last sequence's check.
+        while ip <= stop {
+            let token = *ip;
+            let short = usize::from(token >> 4);
+            // Find where the literals end, `p` in the input and `at` in the
+            // output, and copy them.
+            let (mut p, at) = if WIDE {
+                // A count of 15 goes on in the next byte. Both ends the run
+                // may have are reckoned, and one is taken.
+                let long = token >= 0xF0;
+                let next = usize::from(*ip.add(1));
+                let lit = select_unpredictable(long, 15 + next, short);
+                let from = ip.add(1 + usize::from(long));
+                if lit <= 64 {
+                    // `from + 64 <= ip + 66 <= iend`, and `op + 64` is at most
+                    // `olimit + 64`. The run ends no later than either.
+                    copy::<64>(from, op);
+                    let end = select_unpredictable(long, ip.wrapping_add(17 + next), ip.add(1 + short));
+                    (end, op.add(lit))
+                } else {
+                    // `from` is past the one length byte there is, or the
+                    // first of several.
+                    let Some((p, lit)) = (if next == 255 { length(from, lit, input.iend) } else { Some((from, lit)) }) else {
+                        return (ip, op, long_runs);
+                    };
+                    if !copy_run::<64>(p, op, lit, input.ilimit, olimit) {
+                        return (ip, op, long_runs);
+                    }
+                    (p.add(lit), op.add(lit))
+                }
+            } else if short < 15 {
+                // `ip + 17 <= iend` and `op + 16 <= olimit + 16`.
+                copy::<16>(ip.add(1), op);
+                (ip.add(1 + short), op.add(short))
+            } else {
+                long_runs += 1;
+                let Some((p, lit)) = length(ip.add(1), short, input.iend) else {
+                    return (ip, op, long_runs);
+                };
+                if !copy_run::<32>(p, op, lit, input.ilimit, olimit) {
+                    return (ip, op, long_runs);
+                }
+                (p.add(lit), op.add(lit))
+            };
+            // The literals end at least 2 bytes before `iend`: 17 or 32 when
+            // not `WIDE`, 2 or 68 when it is. The distance is inside the
+            // input, and this is no block's last sequence.
             let dist = usize::from(u16::from_le(p.cast::<u16>().read_unaligned()));
             p = p.add(2);
             // The match ends inside `olimit`, so its words, which write at
-            // most 15 bytes past its end, stay inside the output. `at` is at
-            // most 14 bytes past `olimit`, so a length from the token alone,
-            // at most 18, adds to it without overflow.
+            // most 24 bytes from its start or 15 past its end, stay inside the
+            // output. `at` is at most 64 bytes past `olimit`, in the output or
+            // at its end, so a length from the token alone, at most 18, adds
+            // to it without overflow.
             let mut len = usize::from(token & 15) + 4;
             if len < 19 {
                 if at.addr() + len > olimit.addr() {
-                    return position(begin, ip, out, op);
+                    return (ip, op, long_runs);
                 }
             } else {
-                loop {
-                    if p >= iend {
-                        return position(begin, ip, out, op);
-                    }
-                    let b = *p;
-                    p = p.add(1);
-                    len = len.saturating_add(usize::from(b));
-                    if b != 255 {
-                        break;
-                    }
+                match length(p, len, input.iend) {
+                    Some(l) => (p, len) = l,
+                    None => return (ip, op, long_runs),
                 }
                 if len > room(at, olimit) {
-                    return position(begin, ip, out, op);
+                    return (ip, op, long_runs);
                 }
             }
             // The match starts in what is decoded: `dist` is 1 or more and at
@@ -154,7 +238,7 @@ pub fn decode_body(src: &[u8], dst: &mut [u8]) -> (usize, usize) {
             // the ones it writes, or, for a period under 8, a word from the
             // match start of which it keeps the period.
             if dist.wrapping_sub(1) >= at.addr() - out.addr() {
-                return position(begin, ip, out, op);
+                return (ip, op, long_runs);
             }
             let from = at.sub(dist);
             if dist >= 8 {
@@ -190,20 +274,63 @@ pub fn decode_body(src: &[u8], dst: &mut [u8]) -> (usize, usize) {
             ip = p;
             op = at.add(len);
         }
-        position(begin, ip, out, op)
+        (ip, op, long_runs)
     }
+}
+
+/// `count` and the length bytes from `p` on, up to and with the first below
+/// 255, and the position after it. `None` where the input ends first.
+///
+/// # Safety
+///
+/// `p` points into a live buffer that ends at `iend`, or to its end.
+#[inline(always)]
+unsafe fn length(mut p: *const u8, mut count: usize, iend: *const u8) -> Option<(*const u8, usize)> {
+    loop {
+        if p >= iend {
+            return None;
+        }
+        // SAFETY: `p` is before the end, and at most at the end after.
+        let b = unsafe {
+            let b = *p;
+            p = p.add(1);
+            b
+        };
+        count = count.saturating_add(usize::from(b));
+        if b != 255 {
+            return Some((p, count));
+        }
+    }
+}
+
+/// Copy the run of `lit` literals at `from` to `to` in words of `N` bytes, up
+/// to `N - 1` past its end. False where the run ends past `ilimit` in the
+/// input or `olimit` in the output, and nothing is copied.
+///
+/// # Safety
+///
+/// `from` and `ilimit` point into one live buffer or to its end, `to` and
+/// `olimit` into another, writable one, and `N - 1` bytes at least follow
+/// each limit in its buffer.
+#[inline(always)]
+unsafe fn copy_run<const N: usize>(from: *const u8, to: *mut u8, lit: usize, ilimit: *const u8, olimit: *const u8) -> bool {
+    if lit > room(from, ilimit) || lit > room(to, olimit) {
+        return false;
+    }
+    let mut k = 0;
+    while k < lit {
+        // SAFETY: a word starts before the run's end, which is inside both
+        // limits, and stops within `N - 1` bytes of it.
+        unsafe { copy::<N>(from.add(k), to.add(k)) };
+        k += N;
+    }
+    true
 }
 
 /// The bytes from `from` up to `to`, none when `to` is before it.
 #[inline(always)]
 fn room(from: *const u8, to: *const u8) -> usize {
     to.addr().saturating_sub(from.addr())
-}
-
-/// The positions of `ip` and `op` in their buffers.
-#[inline(always)]
-fn position(begin: *const u8, ip: *const u8, out: *mut u8, op: *mut u8) -> (usize, usize) {
-    (ip.addr() - begin.addr(), op.addr() - out.addr())
 }
 
 /// Copy the `N` bytes at `from` to `to`.
@@ -315,10 +442,12 @@ mod tests {
         loop {
             let pick = next();
             // The first sequence needs a literal for its match to reach.
-            let lit = match pick % 4 {
+            let lit = match pick % 5 {
                 0 => 0,
                 1 => next() % 15,
                 2 => next() % 40,
+                // Up to and over the 64 literals a wide leg copies at once.
+                3 => 13 + next() % 56,
                 _ => next() * 3,
             }
             .max(usize::from(o == 0));

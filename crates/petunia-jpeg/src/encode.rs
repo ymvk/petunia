@@ -83,14 +83,14 @@ pub(crate) const AC_CHROMA_VALS: [u8; 162] = [
 ];
 
 /// A Huffman table as codes and code lengths, indexed by symbol.
-struct Codes {
+pub(crate) struct Codes {
     code: [u16; 256],
     size: [u8; 256],
 }
 
 impl Codes {
     /// The canonical codes T.81 C.2 assigns a table's code-length counts.
-    fn new(bits: &[u8; 16], vals: &[u8]) -> Codes {
+    pub(crate) fn new(bits: &[u8; 16], vals: &[u8]) -> Codes {
         let mut out = Codes { code: [0; 256], size: [0; 256] };
         let (mut code, mut k) = (0u16, 0usize);
         for (len, &count) in bits.iter().enumerate() {
@@ -107,14 +107,15 @@ impl Codes {
 }
 
 /// Entropy-coded output, with a 0x00 stuffed after every 0xFF byte.
-struct Bits {
+#[derive(Default)]
+pub(crate) struct Bits {
     out: Vec<u8>,
     acc: u64,
     n: u32,
 }
 
 impl Bits {
-    fn put(&mut self, value: u32, size: u32) {
+    pub(crate) fn put(&mut self, value: u32, size: u32) {
         self.acc = (self.acc << size) | u64::from(value & ((1u32 << size) - 1));
         self.n += size;
         while self.n >= 8 {
@@ -127,12 +128,12 @@ impl Bits {
         }
     }
 
-    fn symbol(&mut self, codes: &Codes, symbol: u8) {
+    pub(crate) fn symbol(&mut self, codes: &Codes, symbol: u8) {
         self.put(u32::from(codes.code[symbol as usize]), u32::from(codes.size[symbol as usize]));
     }
 
     /// Pad the last byte with 1 bits, as T.81 F.1.2.3 has it.
-    fn finish(mut self) -> Vec<u8> {
+    pub(crate) fn finish(mut self) -> Vec<u8> {
         if self.n > 0 {
             let pad = 8 - self.n;
             self.put((1 << pad) - 1, pad);

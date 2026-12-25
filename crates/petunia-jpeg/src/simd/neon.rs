@@ -342,19 +342,52 @@ fn coded<const ROWS: usize, const WIDE: bool>(c: &[i16; 64], q: &[int16x8_t; 8],
     }
 }
 
+/// A quantisation table's rows as [`coded`] takes them.
+pub(crate) struct Coded([int16x8_t; 8]);
+
+impl Coded {
+    /// `None` for a table with an entry past 16 bits.
+    pub(crate) fn new(q: &super::Quantiser) -> Option<Coded> {
+        let q = &q.ac;
+        if q.iter().any(|&m| !(0..=i32::from(i16::MAX)).contains(&m)) {
+            return None;
+        }
+        // SAFETY: each load reads eight `i32` of a row of `q`.
+        Some(Coded(std::array::from_fn(|k| unsafe {
+            vcombine_s16(vmovn_s32(vld1q_s32(q.as_ptr().add(8 * k))), vmovn_s32(vld1q_s32(q.as_ptr().add(8 * k + 4))))
+        })))
+    }
+}
+
+/// [`idct`] of block `c`, all its coefficients as coded, dequantised by `q`,
+/// through the [`coded`] kernel its own shape allows.
+#[inline(always)]
+pub(crate) fn idct_coded(c: &[i16; 64], q: &Coded, out: &mut [u8], stride: usize) {
+    // SAFETY: the loads read the eight rows of `c`; the rest are register
+    // operations.
+    let (lower, right) = unsafe {
+        let r: [uint16x8_t; 8] = std::array::from_fn(|k| vreinterpretq_u16_s16(vld1q_s16(c.as_ptr().add(8 * k))));
+        let or = |a: usize| vorrq_u16(vorrq_u16(r[a], r[a + 1]), vorrq_u16(r[a + 2], r[a + 3]));
+        let (top, low) = (or(0), or(4));
+        let low = vreinterpretq_u64_u16(low);
+        let all = vorrq_u64(low, vreinterpretq_u64_u16(top));
+        (vgetq_lane_u64::<0>(low) | vgetq_lane_u64::<1>(low), vgetq_lane_u64::<1>(all))
+    };
+    match (lower != 0, right != 0) {
+        (false, false) => coded::<4, false>(c, &q.0, out, stride),
+        (false, true) => coded::<4, true>(c, &q.0, out, stride),
+        (true, false) => coded::<8, false>(c, &q.0, out, stride),
+        (true, true) => coded::<8, true>(c, &q.0, out, stride),
+    }
+}
+
 /// [`super::idct_row_coded`], per block a flat fill or the [`coded`] kernel
 /// its fill's shape allows (rows 4 to 7 and columns 4 to 7 each in or out),
 /// the full one for a block that is not `sparse`. `false`, leaving the row to
 /// the scalar path, for a table with an entry past 16 bits.
 pub(crate) fn idct_row_coded(blocks: &[[i16; 64]], fills: &[u64], q: &super::Quantiser, sparse: bool, out: &mut [u8], stride: usize) -> bool {
+    let Some(Coded(q16)) = Coded::new(q) else { return false };
     let q = &q.ac;
-    if q.iter().any(|&m| !(0..=i32::from(i16::MAX)).contains(&m)) {
-        return false;
-    }
-    // SAFETY: each load reads eight `i32` of a row of `q`.
-    let q16: [int16x8_t; 8] = std::array::from_fn(|k| unsafe {
-        vcombine_s16(vmovn_s32(vld1q_s32(q.as_ptr().add(8 * k))), vmovn_s32(vld1q_s32(q.as_ptr().add(8 * k + 4))))
-    });
     for (k, (c, &fill)) in blocks.iter().zip(fills).enumerate() {
         let at = &mut out[8 * k..];
         if fill == 0 {
@@ -569,7 +602,7 @@ pub(crate) fn settle(blk: &mut [i16; 64], c: &super::Corrections) -> bool {
         let bits = vreinterpretq_u8_u64(vdupq_n_u64(c.bits));
         let bit_of = vcombine_u8(vcreate_u8(0x0102_0408_1020_4080), vdup_n_u8(0));
         let (low3, step) = (vdupq_n_u8(7), vdupq_n_s16(c.bit));
-        for sixteenth in 0..4 {
+        for sixteenth in 0..c.sixteenths() {
             let at = 16 * sixteenth;
             let byte = vld1q_u8(t.byte.as_ptr().add(at));
             let k = vqtbl1q_u8(prior, byte);

@@ -68,11 +68,22 @@ pub(crate) const NATURAL: [u8; 512] = {
 
 /// How an interval's coded data ended.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum End {
+pub(crate) enum End {
     /// At a marker with this code, its last byte just before the index.
     Marker(u8, usize),
     /// With the data, no marker following.
     Data,
+}
+
+impl End {
+    /// Where the next restart interval starts, when a restart marker ends this
+    /// one.
+    pub(crate) fn next_interval(self) -> Option<usize> {
+        match self {
+            End::Marker(m, after) if (0xD0..=0xD7).contains(&m) => Some(after),
+            _ => None,
+        }
+    }
 }
 
 /// The bit reader's state, kept as a value so a hot loop holds it in
@@ -93,7 +104,7 @@ pub(crate) struct ReadHead {
 impl ReadHead {
     /// A read head at bit `pos` of `bytes`.
     #[inline(always)]
-    fn at(bytes: &[u8], pos: usize) -> ReadHead {
+    pub(crate) fn at(bytes: &[u8], pos: usize) -> ReadHead {
         let mut c = ReadHead { buf: 0, pos };
         c.load(bytes);
         c
@@ -103,6 +114,12 @@ impl ReadHead {
     #[inline(always)]
     fn load(&mut self, bytes: &[u8]) {
         self.buf = self.fresh(bytes);
+    }
+
+    /// The bit of the copy it is at.
+    #[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
+    pub(crate) fn pos(&self) -> usize {
+        self.pos
     }
 
     /// The copy's bits from the read head's position on, at least 57 of them.
@@ -298,6 +315,9 @@ pub(crate) struct Interval<'a> {
     /// Whether the read head was moved back over zero bytes past the end, which
     /// happens only once it has read past the end.
     beyond: bool,
+    /// Bytes dropped from the front of the copy and of the intervals before.
+    #[cfg_attr(not(all(target_arch = "aarch64", not(petunia_force_scalar))), allow(dead_code, reason = "only the lanes ask"))]
+    dropped: usize,
 }
 
 impl<'a> Interval<'a> {
@@ -305,7 +325,7 @@ impl<'a> Interval<'a> {
     /// `blocks` blocks each, and a read head at its start.
     pub(crate) fn new(data: &'a [u8], at: usize, blocks: usize, bytes: Vec<u8>) -> (Self, ReadHead) {
         let mcu = blocks.max(1) * BLOCK_BYTES;
-        let mut iv = Interval { data, next: at, end: None, bytes, filled: 0, mcu, limit: 0, beyond: false };
+        let mut iv = Interval { data, next: at, end: None, bytes, filled: 0, mcu, limit: 0, beyond: false, dropped: 0 };
         let c = iv.start(at);
         (iv, c)
     }
@@ -322,9 +342,10 @@ impl<'a> Interval<'a> {
     }
 
     /// Start over at `at`, returning a read head at the start.
-    fn start(&mut self, at: usize) -> ReadHead {
+    pub(crate) fn start(&mut self, at: usize) -> ReadHead {
         self.next = at.min(self.data.len());
         self.end = None;
+        self.dropped += self.filled;
         self.filled = 0;
         self.beyond = false;
         self.copy();
@@ -346,6 +367,7 @@ impl<'a> Interval<'a> {
             // holds the same bits, now further forward.
             self.bytes.copy_within(at..self.filled, 0);
             self.filled -= at;
+            self.dropped += at;
             c.pos -= 8 * at;
             self.copy();
             c.load(&self.bytes);
@@ -374,42 +396,7 @@ impl<'a> Interval<'a> {
         if self.bytes.len() < want + self.mcu + 24 {
             self.bytes.resize(want + self.mcu + 24, 0);
         }
-        let data = self.data;
-        while self.filled < want {
-            let rest = &data[self.next..];
-            let room = want - self.filled;
-            let run = copy_clean(&rest[..rest.len().min(room)], &mut self.bytes[self.filled..]);
-            self.filled += run;
-            self.next += run;
-            if self.filled == want {
-                break;
-            }
-            if self.next == data.len() {
-                self.end = Some(End::Data);
-                break;
-            }
-            // A 0xFF byte: after any fill bytes, a stuffed zero or a marker.
-            let mut q = self.next + 1;
-            while q < data.len() && data[q] == 0xFF {
-                q += 1;
-            }
-            match data.get(q) {
-                Some(0x00) => {
-                    self.bytes[self.filled] = 0xFF;
-                    self.filled += 1;
-                    self.next = q + 1;
-                }
-                Some(&m) => {
-                    self.end = Some(End::Marker(m, q + 1));
-                    break;
-                }
-                None => {
-                    self.next = data.len();
-                    self.end = Some(End::Data);
-                    break;
-                }
-            }
-        }
+        self.end = unstuff(self.data, &mut self.next, &mut self.bytes, &mut self.filled, want);
         if self.end.is_some() {
             self.bytes[self.filled..self.filled + self.mcu + 24].fill(0);
             self.limit = self.filled + 8;
@@ -428,14 +415,35 @@ impl<'a> Interval<'a> {
     /// Returns `None` when that marker is not a restart marker, or the data
     /// ends first (T.81 F.2.2.5 and E.2.4).
     pub(crate) fn restart(&mut self) -> Option<ReadHead> {
-        let end = match self.end {
+        self.next_start().map(|at| self.start(at))
+    }
+
+    /// Where the interval after the restart marker that ends this one starts,
+    /// or `None` as for [`Interval::restart`].
+    pub(crate) fn next_start(&mut self) -> Option<usize> {
+        match self.end {
             Some(end) => end,
             None => self.find_end(),
-        };
-        match end {
-            End::Marker(m, after) if (0xD0..=0xD7).contains(&m) => Some(self.start(after)),
-            _ => None,
         }
+        .next_interval()
+    }
+
+    /// The bytes copied, up to the end or as far as the copy got.
+    #[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
+    pub(crate) fn filled(&self) -> usize {
+        self.filled
+    }
+
+    /// How many bits come before `c`, in this interval and those before it.
+    #[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
+    pub(crate) fn passed(&self, c: &ReadHead) -> usize {
+        8 * self.dropped + c.pos
+    }
+
+    /// `c`, with the copy holding `bits` past it or all there are.
+    #[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
+    pub(crate) fn ahead(&mut self, c: ReadHead, bits: usize) -> ReadHead {
+        if self.end.is_none() && 8 * self.filled < c.pos + bits { self.top_up(c) } else { c }
     }
 
     /// The index of the `0xFF` that starts the marker ending this interval's
@@ -472,6 +480,61 @@ impl<'a> Interval<'a> {
         }
         End::Data
     }
+}
+
+/// The index of the `0xFF` that starts the first marker from `at` on that no
+/// entropy-coded data holds, one other than a restart marker, or the data's
+/// length without one.
+pub(crate) fn coded_end(data: &[u8], at: usize) -> usize {
+    let mut i = at;
+    loop {
+        i = next_ff(data, i);
+        let mut q = i + 1;
+        while q < data.len() && data[q] == 0xFF {
+            q += 1;
+        }
+        match data.get(q) {
+            Some(0x00 | 0xD0..=0xD7) => i = q + 1,
+            Some(_) => return i,
+            None => return data.len(),
+        }
+    }
+}
+
+/// Copy coded data from `data[*next..]` to `out[*filled..want]` without its
+/// stuffed bytes, moving both on, until `out` is filled to `want` or the data
+/// ends, which returns how.
+pub(crate) fn unstuff(data: &[u8], next: &mut usize, out: &mut [u8], filled: &mut usize, want: usize) -> Option<End> {
+    while *filled < want {
+        let rest = &data[*next..];
+        let run = copy_clean(&rest[..rest.len().min(want - *filled)], &mut out[*filled..]);
+        *filled += run;
+        *next += run;
+        if *filled == want {
+            break;
+        }
+        if *next == data.len() {
+            return Some(End::Data);
+        }
+        // A 0xFF byte: after any fill bytes, a stuffed zero or a marker.
+        let mut q = *next + 1;
+        while q < data.len() && data[q] == 0xFF {
+            q += 1;
+        }
+        match data.get(q) {
+            Some(0x00) => {
+                out[*filled] = 0xFF;
+                *filled += 1;
+                *next = q + 1;
+            }
+            Some(&m) => return Some(End::Marker(m, q + 1)),
+            None => {
+                *next = data.len();
+                return Some(End::Data);
+            }
+        }
+    }
+    None
 }
 
 /// Copy the prefix of `src` holding no 0xFF byte to the start of `dst`, which
@@ -695,6 +758,7 @@ fn exact_block(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::drawn::{self, Rng, seeds};
 
     /// The copy of `data` from 0, to the end, and how it ended.
     fn copy_all(data: &[u8]) -> (Vec<u8>, Option<End>) {
@@ -827,6 +891,39 @@ mod tests {
             c.skip(iv.bytes(), 32);
         }
         assert!(iv.ran_out(&c));
+    }
+
+    #[test]
+    fn drawn_blocks_decode_to_their_coefficients() {
+        for seed in seeds(300, 3) {
+            let mut r = Rng::new(seed);
+            let blocks = 1 + r.below(if cfg!(miri) { 60 } else { 600 });
+            let d = drawn::sequential(&mut r, blocks, 0, true);
+            let (st, frame, scan, at) = drawn::open(&d.data);
+            // Per block of an MCU, its component and tables.
+            let mut order = Vec::new();
+            for s in &scan.comps {
+                let (dc, ac) = (st.dc[s.td].as_deref().unwrap(), st.ac[s.ta].as_deref().unwrap());
+                let (d, a) = (dc.sequential(), ac.sequential());
+                let c = &frame.comps[s.comp];
+                for _ in 0..c.h * c.v {
+                    order.push((s.comp, Tables { dc, ac, dc_codes: &d.codes, ac_codes: &a.codes, ac_spans: a.spans.as_deref().unwrap(), ac_long: &a.long }));
+                }
+            }
+            let (mut iv, mut cur) = Interval::new(&d.data, at, order.len(), Vec::new());
+            let mut preds = [0i32; 4];
+            for (mcu, want) in d.blocks.chunks(order.len()).enumerate() {
+                cur = iv.ready(cur);
+                for ((c, tables), want) in order.iter().zip(want) {
+                    let mut coef = [0i32; 65];
+                    let before = preds[*c];
+                    block(&mut cur, iv.bytes(), tables, &[1; 65], &mut preds[*c], &mut coef).unwrap();
+                    assert_eq!(coef[0], before + i32::from(want[0]), "seed {seed} MCU {mcu}");
+                    assert!(coef[1..64].iter().zip(&want[1..]).all(|(&a, &b)| a == i32::from(b)), "seed {seed} MCU {mcu}");
+                }
+            }
+            assert!(!iv.ran_out(&cur), "seed {seed}");
+        }
     }
 
     #[test]

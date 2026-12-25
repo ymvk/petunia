@@ -24,6 +24,8 @@ use std::mem::MaybeUninit;
 use crate::bits::{Bits, Window};
 use crate::huffman::{HuffTable, LOOKAHEAD, extend};
 use crate::markers::{Frame, Scan, State, UNZIGZAG};
+#[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
+use crate::lanes::{Lanes, Pair};
 use crate::unstuffed::{self, ReadHead, Interval, Tables};
 use crate::simd::Quantiser;
 use crate::{Error, idct, reduce, simd, upsample};
@@ -410,6 +412,16 @@ impl Planes {
         }
     }
 
+    /// Where block `(bx, by)` of component `c` in MCU row `my` goes and the
+    /// plane's stride, for a component whose blocks make 8 by 8 samples.
+    #[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
+    #[inline(always)]
+    fn whole_block(&mut self, c: usize, my: usize, bx: usize, by: usize) -> Option<(&mut [u8], usize)> {
+        let p = &mut self.comps[c];
+        let at = by * 8 * p.stride + bx * 8 - p.base;
+        ((p.bw, p.bh) == (8, 8)).then(|| (&mut p.planes[my & (self.slots - 1)][at..], p.stride))
+    }
+
     /// [`Planes::transform_coded`] of block row `by` of component `c` in MCU
     /// row `my`, from its coded blocks `row` (the frame's columns, block 0
     /// first) and their fills. The blocks the window reads go to a vector
@@ -582,6 +594,8 @@ struct SeqComp<'a> {
     ac: &'a HuffTable,
     fast_ac: &'a [i32; 1 << LOOKAHEAD],
     tables: Tables<'a>,
+    #[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
+    pair: (&'a std::sync::Arc<HuffTable>, &'a std::sync::Arc<HuffTable>),
     pred: i32,
 }
 
@@ -629,8 +643,10 @@ impl<'a> Sequential<'a> {
         for (i, c) in frame.comps.iter().enumerate() {
             let sc = scan.comps.iter().find(|s| s.comp == i).ok_or(Error::Corrupt("scan component"))?;
             let q = st.qt[usize::from(c.tq)].ok_or(Error::Corrupt("missing quantisation table"))?;
-            let dc = st.dc[sc.td].as_deref().ok_or(Error::Corrupt("missing DC Huffman table"))?;
-            let ac = st.ac[sc.ta].as_deref().ok_or(Error::Corrupt("missing AC Huffman table"))?;
+            let dc = st.dc[sc.td].as_ref().ok_or(Error::Corrupt("missing DC Huffman table"))?;
+            let ac = st.ac[sc.ta].as_ref().ok_or(Error::Corrupt("missing AC Huffman table"))?;
+            #[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
+            let pair = (dc, ac);
             let fast_ac = ac.fast_ac.as_deref().ok_or(Error::Corrupt("AC table without its fast lookup"))?;
             let mut qt = [0i32; 65];
             for (d, &s) in qt.iter_mut().zip(&q) {
@@ -639,7 +655,16 @@ impl<'a> Sequential<'a> {
             let (dc_parts, ac_parts) = (dc.sequential(), ac.sequential());
             let ac_spans = ac_parts.spans.as_deref().ok_or(Error::Corrupt("AC table without its spans"))?;
             let tables = Tables { dc, ac, dc_codes: &dc_parts.codes, ac_codes: &ac_parts.codes, ac_spans, ac_long: &ac_parts.long };
-            comps.push(SeqComp { qt, dc, ac, fast_ac, tables, pred: 0 });
+            comps.push(SeqComp {
+                qt,
+                dc,
+                ac,
+                fast_ac,
+                tables,
+                #[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
+                pair,
+                pred: 0,
+            });
         }
         let planes = Planes::new(frame, &g, convert, sink.x0, sink.x1, sink.shift);
         let mut bits = Bits::new(data, entropy);
@@ -683,9 +708,39 @@ impl<'a> Sequential<'a> {
     /// reads are transformed.
     pub(crate) fn run(&mut self, sink: &mut Sink<'_>) -> Result<(), Error> {
         if self.strict {
-            return crate::simd::entropy(self, sink, Self::run_rows);
+            #[cfg(all(target_arch = "x86_64", not(petunia_force_scalar)))]
+            if crate::simd::bits_available() {
+                // SAFETY: the CPU has the features, checked just above.
+                #[allow(unsafe_code)]
+                return unsafe { self.run_rows_bits::<true>(sink) };
+            }
+            return self.run_rows(sink);
         }
-        crate::simd::entropy(self, sink, Self::run_rows_lenient)
+        #[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
+        if let Some(mut ready) = self.lanes(
+            self.planes.mcu_rows_for(sink.y1) * self.mcux,
+            (8 * (self.data.len() - self.entropy.min(self.data.len()))) as f32 / (self.mcux * self.mcuy * self.blocks) as f32,
+        ) {
+            let outcome = self.run_rows_lanes(&mut ready, sink);
+            ready.lanes.give();
+            return outcome;
+        }
+        #[cfg(all(target_arch = "x86_64", not(petunia_force_scalar)))]
+        if crate::simd::bits_available() {
+            // SAFETY: the CPU has the features, checked just above.
+            #[allow(unsafe_code)]
+            return unsafe { self.run_rows_bits::<false>(sink) };
+        }
+        self.run_rows_lenient(sink)
+    }
+
+    /// [`Sequential::run_rows`] when `STRICT` and
+    /// [`Sequential::run_rows_lenient`] when not, compiled with AVX2, BMI1,
+    /// BMI2, LZCNT and POPCNT.
+    #[cfg(all(target_arch = "x86_64", not(petunia_force_scalar)))]
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
+    fn run_rows_bits<const STRICT: bool>(&mut self, sink: &mut Sink<'_>) -> Result<(), Error> {
+        if STRICT { self.run_rows(sink) } else { self.run_rows_lenient(sink) }
     }
 
     /// [`Sequential::run_rows`] for a lenient decode, which never looks at
@@ -780,13 +835,26 @@ impl<'a> Sequential<'a> {
     /// frame order. Only the intervals the window overlaps are read, so the
     /// restart interval must divide a row of MCUs.
     pub(crate) fn run_segments(&mut self, starts: &dyn crate::Segments, sink: &mut Sink<'_>) -> Result<(), Error> {
-        crate::simd::entropy(self, (starts, sink), Self::run_segments_inner)
+        #[cfg(all(target_arch = "x86_64", not(petunia_force_scalar)))]
+        if crate::simd::bits_available() {
+            // SAFETY: the CPU has the features, checked just above.
+            #[allow(unsafe_code)]
+            return unsafe { self.run_segments_bits(starts, sink) };
+        }
+        self.run_segments_inner(starts, sink)
     }
 
-    /// [`Sequential::run_segments`] in the body [`crate::simd::entropy`]
-    /// compiles.
+    /// [`Sequential::run_segments_inner`] compiled with AVX2, BMI1, BMI2,
+    /// LZCNT and POPCNT.
+    #[cfg(all(target_arch = "x86_64", not(petunia_force_scalar)))]
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
+    fn run_segments_bits(&mut self, starts: &dyn crate::Segments, sink: &mut Sink<'_>) -> Result<(), Error> {
+        self.run_segments_inner(starts, sink)
+    }
+
+    /// The body of [`Sequential::run_segments`].
     #[inline(always)]
-    fn run_segments_inner(&mut self, (starts, sink): (&dyn crate::Segments, &mut Sink<'_>)) -> Result<(), Error> {
+    fn run_segments_inner(&mut self, starts: &dyn crate::Segments, sink: &mut Sink<'_>) -> Result<(), Error> {
         let ri = self.restart;
         if ri == 0 || !self.mcux.is_multiple_of(ri) {
             return Err(Error::Unsupported("segments whose restart interval does not divide a row of MCUs"));
@@ -802,8 +870,36 @@ impl<'a> Sequential<'a> {
         let mut spare = Vec::new();
         let first = self.planes.first_mcu_row(sink.y0);
         self.planes.start_at(first);
-        for my in first..self.planes.mcu_rows_for(sink.y1) {
+        let last = self.planes.mcu_rows_for(sink.y1);
+        #[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
+        let mut wait = 0;
+        #[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
+        let mut ready = if !self.strict && Lanes::fits(ri * self.blocks) { self.lanes((last - first) * (k1 - k0) * ri, 60.) } else { None };
+        for my in first..last {
             for k in k0..k1 {
+                #[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
+                if let Some(ready) = &mut ready {
+                    if !ready.lanes.ready() && wait > 0 {
+                        wait -= 1;
+                    } else if !ready.lanes.ready() {
+                        let across = k1 - k0;
+                        let n = ri * self.blocks;
+                        let got = ready.lanes.intervals(self.data, n, ((last - my) * across - (k - k0)) * n, |j, _| {
+                            let j = k - k0 + j;
+                            usize::try_from(starts.start((my + j / across) * per_row + k0 + j % across)?).ok()
+                        });
+                        wait = if got.is_none() { 3 } else { 0 };
+                    }
+                    if ready.lanes.ready() {
+                        for c in &mut self.comps {
+                            c.pred = 0;
+                        }
+                        for mx in k * ri..(k + 1) * ri {
+                            self.mcu_ready(ready, my, mx, true, &mut lenient_coef, &[]);
+                        }
+                        continue;
+                    }
+                }
                 let at = starts
                     .start(my * per_row + k)
                     .and_then(|at| usize::try_from(at).ok())
@@ -846,6 +942,10 @@ impl<'a> Sequential<'a> {
                 }
             }
             self.planes.finish_mcu_row(my, sink);
+        }
+        #[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
+        if let Some(ready) = ready {
+            ready.lanes.give();
         }
         Ok(())
     }
@@ -957,6 +1057,202 @@ impl<'a> Sequential<'a> {
     }
 }
 
+/// MCUs decoded before a sparse stretch is looked at again.
+#[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
+const SPARSE_MCUS: usize = 32;
+
+/// What a decode from [`Lanes`] keeps beside them.
+#[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
+struct Ready {
+    lanes: Box<Lanes>,
+    /// Per component, its quantisation table.
+    quant: Vec<simd::Coded>,
+}
+
+#[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
+impl Sequential<'_> {
+    /// Lanes for a decode of `mcus` MCUs whose blocks take about `bits` each,
+    /// where they pay.
+    fn lanes(&self, mcus: usize, bits: f32) -> Option<Ready> {
+        if self.restart > 0 && !Lanes::suit(self.restart * self.blocks) {
+            return None;
+        }
+        let quant = self.comps.iter().map(|c| simd::Coded::new(&Quantiser::coded(c.qt.first_chunk()?))).collect::<Option<_>>()?;
+        let pairs: Vec<Pair> = self
+            .places
+            .iter()
+            .map(|p| {
+                let (dc, ac) = self.comps[usize::from(p.comp)].pair;
+                (dc.clone(), ac.clone())
+            })
+            .collect();
+        Some(Ready { lanes: Lanes::take(pairs, mcus * self.blocks, bits)?, quant })
+    }
+
+    /// [`Sequential::run_rows_lenient`] with its blocks from `ready`, but for
+    /// those the lanes leave.
+    fn run_rows_lanes(&mut self, ready: &mut Ready, sink: &mut Sink<'_>) -> Result<(), Error> {
+        let mut coef = [0i32; 65];
+        let first = self.planes.first_mcu_row(sink.y0);
+        let rows = self.planes.mcu_rows_for(sink.y1);
+        let (mut iv, mut cur) = Interval::new(self.data, self.entropy, self.blocks, take_buf(0));
+        let mut mcus = rows * self.mcux;
+        // MCUs before the next restart marker, none before the first interval.
+        let mut left = 0;
+        // The next interval's start, where it is known.
+        let mut next = Some(Some(self.entropy));
+        let n = self.restart * self.blocks;
+        let short = self.restart > 0 && Lanes::fits(n);
+        // MCUs, or intervals when they are short, to decode before the lanes
+        // are tried again, and how often they had nothing.
+        let (mut wait, mut misses) = (0usize, 0u32);
+        // The MCUs of a stretch too sparse for the lanes, and the bits before it.
+        let mut since = (0, 0);
+        let mut outcome = Ok(());
+        let mut starts = Vec::with_capacity(self.places.len());
+        for my in 0..rows {
+            let mut result = Ok(());
+            if self.planes.direct && my >= first {
+                self.planes.block_targets(my, &self.places, self.mcux, &mut starts);
+            } else {
+                starts.clear();
+            }
+            for mx in 0..self.mcux {
+                if self.restart > 0 && left == 0 {
+                    if !ready.lanes.ready() {
+                        let Some(at) = next.take().unwrap_or_else(|| iv.next_start()) else {
+                            result = Err(Error::Corrupt("missing restart marker"));
+                            break;
+                        };
+                        if short && wait == 0 {
+                            match ready.lanes.intervals(self.data, n, mcus * self.blocks, |_, end| end.map_or(Some(at), |e| e.next_interval())) {
+                                Some((_, end)) => {
+                                    next = Some(end.next_interval());
+                                    misses = 0;
+                                }
+                                None if ready.lanes.sparse() => wait = 4,
+                                None => {
+                                    misses += 1;
+                                    wait = 1 << misses.min(8);
+                                }
+                            }
+                        }
+                        if !ready.lanes.ready() {
+                            cur = iv.start(at);
+                            wait = if short { wait.saturating_sub(1) } else { 0 };
+                        }
+                    }
+                    for c in &mut self.comps {
+                        c.pred = 0;
+                    }
+                    left = self.restart;
+                }
+                if !short && !ready.lanes.ready() {
+                    if wait == 0 && since.0 > 0 {
+                        // A read head moves back over the zeros past the end.
+                        let bits = iv.passed(&cur).saturating_sub(since.1);
+                        ready.lanes.note(bits as f32 / (since.0 * self.blocks) as f32);
+                        since.0 = 0;
+                    }
+                    if wait == 0 && ready.lanes.sparse() {
+                        // Longer each time in a row the lanes did not pay.
+                        let mcus = SPARSE_MCUS << ready.lanes.poor;
+                        wait = mcus - 1;
+                        since = (mcus, iv.passed(&cur));
+                    } else if wait == 0 {
+                        cur = iv.ahead(cur, ready.lanes.reach());
+                        let most = if self.restart > 0 { left.min(mcus) } else { mcus } * self.blocks;
+                        if ready.lanes.guess(&iv, cur.pos(), most) {
+                            misses = 0;
+                        } else {
+                            misses += 1;
+                            wait = 8 << misses.min(8);
+                        }
+                    } else {
+                        wait -= 1;
+                    }
+                }
+                left = left.saturating_sub(1);
+                mcus -= 1;
+                if ready.lanes.ready() {
+                    self.mcu_ready(ready, my, mx, my >= first, &mut coef, &starts);
+                    if !short && !ready.lanes.ready() {
+                        cur = ReadHead::at(iv.bytes(), ready.lanes.end());
+                    }
+                    continue;
+                }
+                cur = iv.ready(cur);
+                result = self.mcu_lenient(&mut cur, iv.bytes(), my, mx, my >= first, &mut coef, &starts);
+                if result.is_err() {
+                    break;
+                }
+            }
+            if result.is_ok() && !ready.lanes.ready() && iv.ran_out(&cur) {
+                result = Err(Error::Truncated("entropy-coded data"));
+            }
+            if let Err(e) = result {
+                outcome = self.fail(e, sink);
+                break;
+            }
+            self.planes.finish_mcu_row(my, sink);
+        }
+        give_buf(iv.into_bytes());
+        outcome
+    }
+
+    /// [`Sequential::mcu_lenient`] of an MCU whose blocks are ready.
+    #[inline(always)]
+    #[allow(unsafe_code)]
+    fn mcu_ready(&mut self, ready: &mut Ready, my: usize, mx: usize, transform: bool, coef: &mut [i32; 65], starts: &[(*mut u8, usize)]) {
+        for (j, &BlockPlace { comp, h, bx, by }) in self.places.iter().enumerate() {
+            let (comp, by) = (usize::from(comp), usize::from(by));
+            let Some(r) = ready.lanes.next() else { return };
+            let c = &mut self.comps[comp];
+            c.pred = c.pred.wrapping_add(i32::from(r.c[0]));
+            let dc = c.pred.wrapping_mul(c.qt[0]);
+            let bx = mx * usize::from(h) + usize::from(bx);
+            let dc_only = r.dc_only();
+            let place = if let Some(&(row, stride)) = starts.get(j) {
+                // SAFETY: as in `mcu_lenient`.
+                Some((unsafe { std::slice::from_raw_parts_mut(row.add(bx * 8), 7 * stride + 8) }, stride))
+            } else if transform && self.planes.wants(comp, bx) {
+                self.planes.whole_block(comp, my, bx, by)
+            } else {
+                r.clear();
+                continue;
+            };
+            // Past 16 bits a DC coefficient can overflow the transform, which a
+            // block with no other then has to go without.
+            match (place, i16::try_from(c.pred), i16::try_from(dc)) {
+                (Some((out, stride)), ..) if dc_only => {
+                    idct::dc_only(dc, out, stride);
+                    r.c[0] = 0;
+                    continue;
+                }
+                (Some((out, stride)), Ok(pred), Ok(_)) => {
+                    r.c[0] = pred;
+                    simd::idct_coded(&r.c, &ready.quant[comp], out, stride);
+                }
+                (place, ..) => {
+                    let flat = r.c[1..].iter().fold(0, |any, &x| any | x) == 0;
+                    for (o, &x) in coef.iter_mut().zip(&r.c) {
+                        *o = i32::from(x);
+                    }
+                    coef[0] = dc;
+                    let block = coef.first_chunk_mut::<64>().expect("65 entries");
+                    match place {
+                        Some((out, stride)) if flat => idct::dc_only(dc, out, stride),
+                        Some((out, stride)) => simd::idct_masked(block, 63, &self.quant[comp], out, stride),
+                        None => self.planes.transform_masked(comp, my, bx, by, block, if flat { 0 } else { 63 }, &self.quant[comp]),
+                    }
+                    *coef = [0; 65];
+                }
+            }
+            r.clear();
+        }
+    }
+}
+
 /// A block of an MCU. It names the block's component, the component's
 /// horizontal sampling factor, and the block's column and row within the
 /// component's part of the MCU, a byte each, so the MCU loop keeps one word of
@@ -1065,4 +1361,72 @@ fn coefficients(
         bits.fault();
     }
     Ok(used)
+}
+
+// Miri lacks an instruction of the transforms.
+#[cfg(all(test, target_arch = "aarch64", not(petunia_force_scalar), not(miri)))]
+mod tests {
+    use super::{Sink, *};
+    use crate::drawn::{self, Rng, seeds};
+    use crate::{Window, sink};
+
+    #[test]
+    fn the_lanes_make_the_pixels_the_plain_path_makes() {
+        let (mut whole, mut parts) = (0, 0);
+        for seed in seeds(400, 0) {
+            let mut r = Rng::new(seed);
+            let blocks = 200 + r.below(1200);
+            let restart = [0, 0, 60, 120, 180, 1000][r.below(6)];
+            let sound = r.one_in(3);
+            let mut d = drawn::sequential(&mut r, blocks, restart, sound);
+            if !sound && !r.one_in(4) {
+                d.damage(&mut r);
+            }
+            let (st, frame, scan, at) = drawn::open(&d.data);
+            let shift = if r.one_in(3) { r.below(4) as u32 } else { 0 };
+            let (w, h) = (frame.width.div_ceil(1 << shift), frame.height.div_ceil(1 << shift));
+            let mut win = Window { x0: 0, y0: 0, x1: w, y1: h };
+            if r.one_in(2) {
+                (win.x0, win.y0) = (r.below(w as usize) as u32, r.below(h as usize) as u32);
+                win.x1 = win.x0 + 1 + r.below((w - win.x0) as usize) as u32;
+                win.y1 = win.y0 + 1 + r.below((h - win.y0) as usize) as u32;
+            }
+            let convert = if frame.comps.len() == 1 { Convert::Gray } else { Convert::Interleave };
+            let row = (win.x1 - win.x0) as usize * convert.channels();
+            let decoded = |f: &dyn Fn(&mut Sequential<'_>, &mut Sink<'_>) -> Result<(), Error>| {
+                let mut out = vec![0x5A; row * (win.y1 - win.y0) as usize];
+                let mut s = sink(&mut out, row, win, w, h, convert, shift).unwrap();
+                let mut q = Sequential::new(&d.data, at, &st, &frame, &scan, convert, false, &s).unwrap();
+                let done = f(&mut q, &mut s);
+                drop(q);
+                (format!("{done:?}"), out)
+            };
+            let plain = decoded(&|q, s| q.run_rows_lenient(s));
+            // The first decode of a small frame with its tables has no lanes.
+            let ready = decoded(&|q, _| {
+                q.lanes(q.mcux * q.mcuy, 100.);
+                match q.lanes(q.mcux * q.mcuy, 100.) {
+                    Some(l) => l.lanes.give(),
+                    None => return Err(Error::Unsupported("no lanes")),
+                }
+                Ok(())
+            });
+            whole += usize::from(ready.0 == "Ok(())");
+            assert!(decoded(&|q, s| q.run(s)) == plain, "seed {seed}");
+            let Ok(starts) = crate::restart_starts(&d.data) else { continue };
+            // Without lanes, on a thread of its own, and with them.
+            let part = |lanes: bool| {
+                decoded(&|q, s| {
+                    if lanes {
+                        q.lanes(q.mcux * q.mcuy, 60.);
+                    }
+                    q.run_segments(&starts, s)
+                })
+            };
+            let alone = std::thread::scope(|s| s.spawn(|| part(false)).join().unwrap());
+            assert!(part(true) == alone, "segments of seed {seed}");
+            parts += usize::from(alone.0 == "Ok(())" && restart > 0);
+        }
+        assert!(whole > 150 && parts > 10, "{whole} {parts}");
+    }
 }

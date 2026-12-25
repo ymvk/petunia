@@ -16,6 +16,11 @@
 //! is read, the blocks are dequantised and transformed a row of MCUs at a time
 //! into the same output stage sequential decoding uses.
 //!
+//! A lenient decode of a progressive frame first tries all its scans side by
+//! side ([`abreast`]), which holds the coefficients of a few MCU rows only. The
+//! store of the whole frame is for what that leaves: a frame with an error in
+//! a scan, a strict decode, and several sequential scans.
+//!
 //! A lenient decode reads a progressive frame's scans from a copy of their
 //! data with the stuffed bytes taken out ([`crate::unstuffed`]), with a loop of
 //! its own for each kind of scan. A refinement goes from one nonzero
@@ -23,6 +28,8 @@
 //! it passes them, and applies them once the block is done. A strict decode,
 //! and a frame of several sequential scans, read through [`crate::bits`],
 //! which also judges what a strict decode refuses.
+
+mod abreast;
 
 use crate::bits::{Bits, Window};
 use crate::decode::{Convert, Geometry, Planes, Sink, decode_block, give_buf, sequential_scan, take_buf};
@@ -81,13 +88,40 @@ fn take_store(n: usize) -> (Vec<i16>, Vec<u64>) {
     }
 }
 
+impl Store {
+    /// Zeroed coefficients for `rows` MCU rows.
+    fn new(frame: &Frame, g: &Geometry, rows: usize) -> Result<Store, Error> {
+        let mut store = Store { blocks: Vec::new(), fill: Vec::new(), stride: Vec::new(), preds: vec![0; frame.comps.len()], eobrun: 0 };
+        for &(h, v) in &g.factors {
+            let stride = g.mcux * h;
+            let n = stride.checked_mul(rows * v).and_then(|b| b.checked_mul(64));
+            let n = n.ok_or(Error::Output("frame too large to allocate"))?;
+            let (b, z) = take_store(n);
+            store.blocks.push(b);
+            store.fill.push(z);
+            store.stride.push(stride);
+        }
+        Ok(store)
+    }
+
+    /// Zero the first `rows` MCU rows.
+    fn clear(&mut self, g: &Geometry, rows: usize) {
+        for (c, &(_, v)) in g.factors.iter().enumerate() {
+            let n = rows * v * self.stride[c];
+            self.blocks[c][..64 * n].fill(0);
+            self.fill[c][..n].fill(0);
+        }
+    }
+}
+
 impl Drop for Store {
     fn drop(&mut self) {
         let parts = std::mem::take(&mut self.blocks).into_iter().zip(std::mem::take(&mut self.fill));
         KEPT.with(|k| {
             let mut k = k.borrow_mut();
             for (b, z) in parts {
-                if b.capacity() <= KEEP_COEFFICIENTS && k.len() < KEEP_COUNT {
+                // A scan that failed may have kept a buffer.
+                if (1..=KEEP_COEFFICIENTS).contains(&b.capacity()) && k.len() < KEEP_COUNT {
                     k.push((b, z));
                 }
             }
@@ -95,8 +129,8 @@ impl Drop for Store {
     }
 }
 
-/// Decode every scan of a frame from the first one, at `entropy`, then make
-/// the output rows into `sink`.
+/// Decode every scan of a frame from the first one, at `entropy`, and make the
+/// output rows into `sink`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn decode(
     data: &[u8],
@@ -109,24 +143,40 @@ pub(crate) fn decode(
     sink: &mut Sink<'_>,
 ) -> Result<(), Error> {
     let g = Geometry::new(frame)?;
-    let progressive = frame.coding == Coding::Progressive;
     // The quantisation tables in force at the first scan.
     let mut qts = Vec::with_capacity(frame.comps.len());
     for c in &frame.comps {
         let q = st.qt[usize::from(c.tq)].ok_or(Error::Corrupt("missing quantisation table"))?;
         qts.push(crate::simd::Quantiser::coded(&q.map(i32::from)));
     }
-    let mut store = Store { blocks: Vec::new(), fill: Vec::new(), stride: Vec::new(), preds: vec![0; frame.comps.len()], eobrun: 0 };
-    for &(h, v) in &g.factors {
-        let stride = g.mcux * h;
-        let n = stride.checked_mul(g.mcuy * v).and_then(|b| b.checked_mul(64));
-        let n = n.ok_or(Error::Output("frame too large to allocate"))?;
-        let (b, z) = take_store(n);
-        store.blocks.push(b);
-        store.fill.push(z);
-        store.stride.push(stride);
+    if frame.coding == Coding::Progressive && !strict && abreast::decode(data, st.clone(), frame, &g, &first, entropy, &qts, convert, sink) {
+        return Ok(());
     }
+    let store = scan_after_scan(data, st, frame, &g, first, entropy, strict)?;
+    let mut planes = Planes::new(frame, &g, convert, sink.x0, sink.x1, sink.shift);
+    let mut coef = [0i32; 64];
+    let first = planes.first_mcu_row(sink.y0);
+    planes.start_at(first);
+    for my in first..planes.mcu_rows_for(sink.y1) {
+        planes.transform_store_row(&store, my, my, &g, &qts, &mut coef);
+        planes.finish_mcu_row(my, sink);
+    }
+    Ok(())
+}
 
+/// The coefficients of a whole frame, from one scan after another. Leniently,
+/// they are what the scans gave up to an error.
+fn scan_after_scan(
+    data: &[u8],
+    st: &mut State,
+    frame: &Frame,
+    g: &Geometry,
+    first: Scan,
+    entropy: usize,
+    strict: bool,
+) -> Result<Store, Error> {
+    let progressive = frame.coding == Coding::Progressive;
+    let mut store = Store::new(frame, g, g.mcuy)?;
     let mut scan = first;
     let mut pos = entropy;
     let mut copy = take_buf(0);
@@ -140,10 +190,10 @@ pub(crate) fn decode(
             return Err(Error::Corrupt("progressive scans out of order"));
         }
         let (result, marker) = if progressive && !strict {
-            scan_unstuffed(data, pos, st, frame, &g, &scan, &mut store, &mut copy)
+            scan_unstuffed(data, pos, st, frame, g, &scan, &mut store, &mut copy)
         } else {
             let mut bits = Bits::new(data, pos);
-            let mut result = decode_scan(&mut bits, st, frame, &g, &scan, &mut store, progressive);
+            let mut result = decode_scan(&mut bits, st, frame, g, &scan, &mut store, progressive);
             if result.is_ok() && bits.ran_out() {
                 result = Err(Error::Truncated("entropy-coded data"));
             } else if result.is_ok() && strict && bits.faulted() {
@@ -181,24 +231,22 @@ pub(crate) fn decode(
     if strict && coded.contains(&false) {
         return Err(Error::Corrupt("a component that no scan codes"));
     }
+    Ok(store)
+}
 
-    let mut planes = Planes::new(frame, &g, convert, sink.x0, sink.x1, sink.shift);
-    let mut coef = [0i32; 64];
-    let first = planes.first_mcu_row(sink.y0);
-    planes.start_at(first);
-    for my in first..planes.mcu_rows_for(sink.y1) {
+impl Planes {
+    /// Transform the blocks of MCU row `my`, which is row `at` of `store`.
+    fn transform_store_row(&mut self, store: &Store, my: usize, at: usize, g: &Geometry, qts: &[crate::simd::Quantiser], coef: &mut [i32; 64]) {
         for (c, &(h, v)) in g.factors.iter().enumerate() {
             let stride = store.stride[c];
             let (blocks, fills) = (store.blocks[c].as_chunks::<64>().0, &store.fill[c]);
             for by in 0..v {
-                let first = (my * v + by) * stride;
+                let first = (at * v + by) * stride;
                 let row = first..first + g.mcux * h;
-                planes.transform_row_coded(c, my, by, &blocks[row.clone()], &fills[row], &qts[c], &mut coef);
+                self.transform_row_coded(c, my, by, &blocks[row.clone()], &fills[row], &qts[c], coef);
             }
         }
-        planes.finish_mcu_row(my, sink);
     }
-    Ok(())
 }
 
 /// Whether a progressive scan follows the scans before it (T.81 G.1.1.1.1).
@@ -639,37 +687,17 @@ fn scan_unstuffed(
     store: &mut Store,
     copy: &mut Vec<u8>,
 ) -> (Result<(), Error>, usize) {
-    let (ss, se, ah, al) = (usize::from(scan.ss), usize::from(scan.se), scan.ah, scan.al);
-    if ss > se || se > 63 || al > 13 || (ss == 0 && se != 0) {
-        return (Err(Error::Corrupt("progressive scan parameters")), 0);
+    if let Err(e) = check_scan(scan, st) {
+        return (Err(e), 0);
     }
-    if ss > 0 && scan.comps.len() != 1 {
-        return (Err(Error::Corrupt("an AC scan of several components")), 0);
-    }
-    let mut tables = Vec::with_capacity(scan.comps.len());
-    for s in &scan.comps {
-        let (dc, ac) = (st.dc[s.td].as_deref(), st.ac[s.ta].as_deref());
-        if (ss == 0 && ah == 0 && dc.is_none()) || (ss > 0 && ac.is_none()) {
-            return (Err(Error::Corrupt("missing Huffman table")), 0);
-        }
-        tables.push((dc, ac));
-    }
+    let tables: Vec<_> = scan.comps.iter().map(|s| (st.dc[s.td].as_deref(), st.ac[s.ta].as_deref())).collect();
     for s in &scan.comps {
         store.preds[s.comp] = 0;
     }
     store.eobrun = 0;
-    // The copy keeps an MCU's worst case ahead of the read head, which is a
-    // block for a scan of one component. No block of any scan here takes more
-    // than a sequential one (see `BLOCK_BYTES`).
-    let blocks: usize = scan.comps.iter().map(|s| g.factors[s.comp].0 * g.factors[s.comp].1).sum();
-    let blocks = if scan.comps.len() > 1 { blocks } else { 1 };
-    let (mut iv, mut head) = Interval::new(data, at, blocks, std::mem::take(copy));
+    let (mut iv, mut head) = Interval::new(data, at, mcu_blocks(scan, g), std::mem::take(copy));
     let restart = usize::from(st.restart);
-    let result = if scan.comps.len() > 1 {
-        dc_mcus(&mut iv, &mut head, scan, &tables, g, store, restart)
-    } else {
-        one_component(&mut iv, &mut head, scan, tables[0], frame, g, store, restart)
-    };
+    let result = scan_rows(&mut iv, &mut head, scan, &tables, frame, g, store, restart, &mut { restart }, 0..g.mcuy);
     let result = match result {
         Ok(()) if iv.ran_out(&head) => Err(Error::Truncated("entropy-coded data")),
         r => r,
@@ -677,6 +705,62 @@ fn scan_unstuffed(
     let marker = if result.is_ok() { iv.marker_start() } else { 0 };
     *copy = iv.into_bytes();
     (result, marker)
+}
+
+/// Whether a progressive scan's parameters are in range and its tables there.
+fn check_scan(scan: &Scan, st: &State) -> Result<(), Error> {
+    let (ss, se) = (scan.ss, scan.se);
+    if ss > se || se > 63 || scan.al > 13 || (ss == 0 && se != 0) {
+        return Err(Error::Corrupt("progressive scan parameters"));
+    }
+    if ss > 0 && scan.comps.len() != 1 {
+        return Err(Error::Corrupt("an AC scan of several components"));
+    }
+    for s in &scan.comps {
+        if (ss == 0 && scan.ah == 0 && st.dc[s.td].is_none()) || (ss > 0 && st.ac[s.ta].is_none()) {
+            return Err(Error::Corrupt("missing Huffman table"));
+        }
+    }
+    Ok(())
+}
+
+/// The blocks of a scan's MCU, whose worst case the copy keeps ahead of the
+/// read head: a block for a scan of one component. No block of a progressive
+/// scan takes more than a sequential one (see `BLOCK_BYTES`).
+fn mcu_blocks(scan: &Scan, g: &Geometry) -> usize {
+    if scan.comps.len() > 1 { scan.comps.iter().map(|s| g.factors[s.comp].0 * g.factors[s.comp].1).sum() } else { 1 }
+}
+
+/// Decode a scan's MCU rows `rows` into `store`, whose first MCU row is the
+/// first of them.
+#[allow(clippy::too_many_arguments)]
+fn scan_rows(
+    iv: &mut Interval<'_>,
+    head: &mut ReadHead,
+    scan: &Scan,
+    tables: &[(Option<&HuffTable>, Option<&HuffTable>)],
+    frame: &Frame,
+    g: &Geometry,
+    store: &mut Store,
+    restart: usize,
+    left: &mut usize,
+    rows: std::ops::Range<usize>,
+) -> Result<(), Error> {
+    if scan.comps.len() > 1 {
+        dc_mcus(iv, head, scan, tables, g, store, restart, left, rows.len())
+    } else {
+        one_component(iv, head, scan, tables[0], frame, g, store, restart, left, rows)
+    }
+}
+
+/// The blocks across component `c` and its rows of them in MCU rows `rows`,
+/// those of a scan of it alone, which leaves out the blocks that only fill up
+/// the last MCUs.
+fn own_blocks(c: usize, frame: &Frame, g: &Geometry, rows: &std::ops::Range<usize>) -> (usize, usize) {
+    let (h, v) = g.factors[c];
+    let bw = (frame.width as usize * h).div_ceil(g.hmax * 8);
+    let bh = (frame.height as usize * v).div_ceil(g.vmax * 8);
+    (bw, bh.min(rows.end * v).saturating_sub(rows.start * v))
 }
 
 /// Before each MCU, step past the restart marker that ends an interval, and
@@ -708,6 +792,7 @@ fn next_mcu(
 
 /// [`dc_mcus_inline`] out of line, as [`ac_scan`].
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn dc_mcus(
     iv: &mut Interval<'_>,
     head: &mut ReadHead,
@@ -716,19 +801,22 @@ fn dc_mcus(
     g: &Geometry,
     store: &mut Store,
     restart: usize,
+    left: &mut usize,
+    rows: usize,
 ) -> Result<(), Error> {
     #[cfg(all(target_arch = "x86_64", not(petunia_force_scalar)))]
     if crate::simd::bits_available() {
-        // SAFETY: the CPU has the three features, checked just above.
+        // SAFETY: the CPU has the features, checked just above.
         #[allow(unsafe_code)]
-        return unsafe { dc_mcus_bits(iv, head, scan, tables, g, store, restart) };
+        return unsafe { dc_mcus_bits(iv, head, scan, tables, g, store, restart, left, rows) };
     }
-    dc_mcus_inline(iv, head, scan, tables, g, store, restart)
+    dc_mcus_inline(iv, head, scan, tables, g, store, restart, left, rows)
 }
 
 /// [`dc_mcus_inline`] compiled with BMI1, BMI2 and LZCNT.
 #[cfg(all(target_arch = "x86_64", not(petunia_force_scalar)))]
 #[target_feature(enable = "bmi1,bmi2,lzcnt")]
+#[allow(clippy::too_many_arguments)]
 fn dc_mcus_bits(
     iv: &mut Interval<'_>,
     head: &mut ReadHead,
@@ -737,13 +825,16 @@ fn dc_mcus_bits(
     g: &Geometry,
     store: &mut Store,
     restart: usize,
+    left: &mut usize,
+    rows: usize,
 ) -> Result<(), Error> {
-    dc_mcus_inline(iv, head, scan, tables, g, store, restart)
+    dc_mcus_inline(iv, head, scan, tables, g, store, restart, left, rows)
 }
 
 /// An interleaved scan, which in a progressive frame codes DC coefficients,
 /// with the read head in a local, as [`ac_blocks`].
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn dc_mcus_inline(
     iv: &mut Interval<'_>,
     head: &mut ReadHead,
@@ -752,6 +843,8 @@ fn dc_mcus_inline(
     g: &Geometry,
     store: &mut Store,
     restart: usize,
+    left: &mut usize,
+    rows: usize,
 ) -> Result<(), Error> {
     // Per block of an MCU: its component, its table, the rows of blocks its
     // component has per MCU row, and where it lies from the MCU's first block
@@ -768,7 +861,7 @@ fn dc_mcus_inline(
     let al = scan.al;
     let Store { blocks, preds, eobrun, .. } = store;
     let mut h = *head;
-    let result = dc_rows(iv, &mut h, scan, &places, g, blocks, preds, eobrun, restart, al);
+    let result = dc_rows(iv, &mut h, scan, &places, (g.mcux, rows), blocks, preds, eobrun, restart, left, al);
     *head = h;
     result
 }
@@ -781,17 +874,17 @@ fn dc_rows(
     h: &mut ReadHead,
     scan: &Scan,
     places: &[(usize, Option<&HuffTable>, usize, usize, usize)],
-    g: &Geometry,
+    (mcux, mcuy): (usize, usize),
     blocks: &mut [Vec<i16>],
     preds: &mut [i32],
     eobrun: &mut u32,
     restart: usize,
+    left: &mut usize,
     al: u8,
 ) -> Result<(), Error> {
-    let mut left = restart;
-    for my in 0..g.mcuy {
-        for mx in 0..g.mcux {
-            next_mcu(iv, h, &mut left, restart, preds, eobrun, scan)?;
+    for my in 0..mcuy {
+        for mx in 0..mcux {
+            next_mcu(iv, h, left, restart, preds, eobrun, scan)?;
             let bytes = iv.bytes();
             if scan.ah == 0 {
                 for &(c, dc, rows, wide, off) in places {
@@ -827,18 +920,18 @@ fn one_component(
     g: &Geometry,
     store: &mut Store,
     restart: usize,
+    left: &mut usize,
+    rows: std::ops::Range<usize>,
 ) -> Result<(), Error> {
     let s = scan.comps[0];
-    let (h, v) = g.factors[s.comp];
-    let bw = (frame.width as usize * h).div_ceil(g.hmax * 8);
-    let bh = (frame.height as usize * v).div_ceil(g.vmax * 8);
+    let (bw, bh) = own_blocks(s.comp, frame, g, &rows);
     let grid = Grid { comp: s.comp, bw, bh, stride: store.stride[s.comp] };
     let (ss, ah, al) = (scan.ss, scan.ah, scan.al);
     match (ss == 0, ah == 0, ac) {
-        (true, ..) => dc_blocks(iv, head, scan, dc, grid, store, restart),
-        (false, true, Some(ac)) if al <= 6 => ac_scan::<FIRST>(iv, head, scan, ac, grid, store, restart),
-        (false, true, Some(ac)) => ac_scan::<FIRST_GENERAL>(iv, head, scan, ac, grid, store, restart),
-        (false, false, Some(ac)) => ac_scan::<REFINE>(iv, head, scan, ac, grid, store, restart),
+        (true, ..) => dc_blocks(iv, head, scan, dc, grid, store, restart, left),
+        (false, true, Some(ac)) if al <= 6 => ac_scan::<FIRST>(iv, head, scan, ac, grid, store, restart, left),
+        (false, true, Some(ac)) => ac_scan::<FIRST_GENERAL>(iv, head, scan, ac, grid, store, restart, left),
+        (false, false, Some(ac)) => ac_scan::<REFINE>(iv, head, scan, ac, grid, store, restart, left),
         (false, _, None) => Err(Error::Corrupt("missing Huffman table")),
     }
 }
@@ -858,6 +951,7 @@ const FIRST_GENERAL: u8 = 1;
 const REFINE: u8 = 2;
 
 /// The DC scan of one component.
+#[allow(clippy::too_many_arguments)]
 fn dc_blocks(
     iv: &mut Interval<'_>,
     head: &mut ReadHead,
@@ -866,13 +960,13 @@ fn dc_blocks(
     grid: Grid,
     store: &mut Store,
     restart: usize,
+    left: &mut usize,
 ) -> Result<(), Error> {
     let al = scan.al;
     let Store { blocks, preds, eobrun, .. } = store;
-    let mut left = restart;
     for by in 0..grid.bh {
         for bx in 0..grid.bw {
-            next_mcu(iv, head, &mut left, restart, preds, eobrun, scan)?;
+            next_mcu(iv, head, left, restart, preds, eobrun, scan)?;
             let bytes = iv.bytes();
             let at = (by * grid.stride + bx) * 64;
             let coef = &mut blocks[grid.comp][at];
@@ -892,6 +986,7 @@ fn dc_blocks(
 /// where the CPU has them, which a build for the x86-64 baseline otherwise
 /// lacks for its shifts and bit scans.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn ac_scan<const KIND: u8>(
     iv: &mut Interval<'_>,
     head: &mut ReadHead,
@@ -900,19 +995,21 @@ fn ac_scan<const KIND: u8>(
     grid: Grid,
     store: &mut Store,
     restart: usize,
+    left: &mut usize,
 ) -> Result<(), Error> {
     #[cfg(all(target_arch = "x86_64", not(petunia_force_scalar)))]
     if crate::simd::bits_available() {
-        // SAFETY: the CPU has the three features, checked just above.
+        // SAFETY: the CPU has the features, checked just above.
         #[allow(unsafe_code)]
-        return unsafe { ac_scan_bits::<KIND>(iv, head, scan, ac, grid, store, restart) };
+        return unsafe { ac_scan_bits::<KIND>(iv, head, scan, ac, grid, store, restart, left) };
     }
-    ac_blocks::<KIND>(iv, head, scan, ac, grid, store, restart)
+    ac_blocks::<KIND>(iv, head, scan, ac, grid, store, restart, left)
 }
 
 /// [`ac_blocks`] compiled with BMI1, BMI2 and LZCNT.
 #[cfg(all(target_arch = "x86_64", not(petunia_force_scalar)))]
 #[target_feature(enable = "bmi1,bmi2,lzcnt")]
+#[allow(clippy::too_many_arguments)]
 fn ac_scan_bits<const KIND: u8>(
     iv: &mut Interval<'_>,
     head: &mut ReadHead,
@@ -921,12 +1018,14 @@ fn ac_scan_bits<const KIND: u8>(
     grid: Grid,
     store: &mut Store,
     restart: usize,
+    left: &mut usize,
 ) -> Result<(), Error> {
-    ac_blocks::<KIND>(iv, head, scan, ac, grid, store, restart)
+    ac_blocks::<KIND>(iv, head, scan, ac, grid, store, restart, left)
 }
 
 /// An AC scan of one component, of kind `KIND`.
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn ac_blocks<const KIND: u8>(
     iv: &mut Interval<'_>,
     head: &mut ReadHead,
@@ -935,6 +1034,7 @@ fn ac_blocks<const KIND: u8>(
     grid: Grid,
     store: &mut Store,
     restart: usize,
+    left: &mut usize,
 ) -> Result<(), Error> {
     let (ss, se, al) = (usize::from(scan.ss), usize::from(scan.se), scan.al);
     let fast = ac.fast_ac.as_deref();
@@ -943,7 +1043,7 @@ fn ac_blocks<const KIND: u8>(
     // The read head and the run as locals, which the loops keep in registers,
     // put back however the scan ends.
     let (mut h, mut run) = (*head, *eobrun);
-    let result = ac_rows::<KIND>(iv, &mut h, &mut run, scan, ac, fast, grid, blocks, fills, preds, restart, (ss, se, al));
+    let result = ac_rows::<KIND>(iv, &mut h, &mut run, scan, ac, fast, grid, blocks, fills, preds, restart, left, (ss, se, al));
     (*head, *eobrun) = (h, run);
     result
 }
@@ -963,12 +1063,12 @@ fn ac_rows<const KIND: u8>(
     fills: &mut [u64],
     preds: &mut [i32],
     restart: usize,
+    left: &mut usize,
     (ss, se, al): (usize, usize, u8),
 ) -> Result<(), Error> {
-    let mut left = restart;
     for by in 0..grid.bh {
         for bx in 0..grid.bw {
-            next_mcu(iv, h, &mut left, restart, preds, run, scan)?;
+            next_mcu(iv, h, left, restart, preds, run, scan)?;
             let bytes = iv.bytes();
             let at = by * grid.stride + bx;
             let blk: &mut [i16; 64] = (&mut blocks[at * 64..at * 64 + 64]).try_into().unwrap();

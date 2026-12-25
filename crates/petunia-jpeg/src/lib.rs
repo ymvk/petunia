@@ -53,10 +53,14 @@
 mod bits;
 mod color;
 mod decode;
+#[cfg(test)]
+mod drawn;
 mod encode;
 mod error;
 mod huffman;
 mod idct;
+#[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
+mod lanes;
 mod markers;
 mod progressive;
 mod reduce;

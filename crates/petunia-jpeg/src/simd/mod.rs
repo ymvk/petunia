@@ -83,7 +83,31 @@ pub(crate) struct Corrections {
     pub(crate) bit: i16,
 }
 
+/// Zigzag masks of the positions from natural index 16, 32 and 48 on.
+const LATER: [u64; 3] = {
+    let mut m = [0u64; 3];
+    let mut z = 0;
+    while z < 64 {
+        let quarter = crate::markers::UNZIGZAG[z] / 16;
+        let mut q = 0;
+        while q < quarter {
+            m[q] |= 1 << z;
+            q += 1;
+        }
+        z += 1;
+    }
+    m
+};
+
 impl Corrections {
+    /// How many runs of 16 coefficients in natural order, from the first on,
+    /// hold every prior position.
+    #[inline(always)]
+    #[cfg_attr(not(all(target_arch = "aarch64", not(petunia_force_scalar))), allow(dead_code, reason = "only the NEON kernel asks"))]
+    pub(crate) fn sixteenths(&self) -> usize {
+        1 + LATER.iter().map(|later| usize::from(self.prior & later != 0)).sum::<usize>()
+    }
+
     /// The corrections of the first `taken` prior positions (1 to 63), whose
     /// bits are the low `taken` bits of `gathered`, the first taken highest.
     #[inline(always)]
@@ -149,6 +173,9 @@ const fn zigzag_where(b: usize) -> u64 {
     }
     m
 }
+
+#[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
+pub(crate) use vector::{Coded, idct_coded};
 
 /// [`idct`] of a row of blocks of coded coefficients, each dequantised first
 /// by `q` (made by [`Quantiser::coded`]) with a wrapping 32-bit multiply,
@@ -320,52 +347,22 @@ pub(crate) fn gray_to_rgb(y: &[u8], out: &mut [MaybeUninit<u8>]) {
     color::gray_to_rgb(&y[n..], &mut out[3 * n..]);
 }
 
-/// Run `f(a, b)`, the entropy decode of a scan, compiled for BMI1, BMI2 and
-/// LZCNT where the CPU has them, whose shifts and bit counts take one
-/// instruction each without tying up the flags or a fixed shift register;
-/// `f` as it is elsewhere. `f` must be an `#[inline(always)]` function, not a
-/// closure, so that its body is what the features compile.
-#[inline(always)]
-pub(crate) fn entropy<A, B, R, F: FnOnce(A, B) -> R>(a: A, b: B, f: F) -> R {
-    #[cfg(all(target_arch = "x86_64", not(petunia_force_scalar)))]
-    if bits::available() {
-        return bits::run(a, b, f);
-    }
-    f(a, b)
-}
-
-/// Whether the CPU has BMI1, BMI2 and LZCNT, for a caller that compiles a body
-/// of its own with them.
+/// Whether the CPU has AVX2, BMI1, BMI2, LZCNT and POPCNT, for a caller that
+/// compiles an entropy decode with them. The shifts and bit counts take one
+/// instruction each without tying up the flags or a fixed shift register, and
+/// with AVX2 the transforms can go into the block loop.
+///
+/// Such a function names the `#[inline(always)]` body it compiles. Handed the
+/// body as a value, it only calls a copy of it compiled without the features.
+/// The standard library caches the answer.
 #[cfg(all(target_arch = "x86_64", not(petunia_force_scalar)))]
 #[inline]
 pub(crate) fn bits_available() -> bool {
-    bits::available()
-}
-
-#[cfg(all(target_arch = "x86_64", not(petunia_force_scalar)))]
-mod bits {
-    #![allow(unsafe_code)]
-
-    /// Whether the CPU has BMI1, BMI2 and LZCNT. The standard library caches
-    /// the answer.
-    #[inline]
-    pub(super) fn available() -> bool {
-        std::is_x86_feature_detected!("bmi1")
-            && std::is_x86_feature_detected!("bmi2")
-            && std::is_x86_feature_detected!("lzcnt")
-    }
-
-    /// `f(a, b)` in a body compiled with the three features.
-    #[inline(always)]
-    pub(super) fn run<A, B, R, F: FnOnce(A, B) -> R>(a: A, b: B, f: F) -> R {
-        // SAFETY: the caller checked `available`.
-        unsafe { with_features(a, b, f) }
-    }
-
-    #[target_feature(enable = "bmi1,bmi2,lzcnt")]
-    unsafe fn with_features<A, B, R, F: FnOnce(A, B) -> R>(a: A, b: B, f: F) -> R {
-        f(a, b)
-    }
+    std::is_x86_feature_detected!("avx2")
+        && std::is_x86_feature_detected!("bmi1")
+        && std::is_x86_feature_detected!("bmi2")
+        && std::is_x86_feature_detected!("lzcnt")
+        && std::is_x86_feature_detected!("popcnt")
 }
 
 #[cfg(test)]
