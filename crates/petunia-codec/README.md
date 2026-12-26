@@ -51,6 +51,7 @@ let png = petunia_codec::png::encode(&tile, Some((0.25, 0.25)))?;
 | --- | --- |
 | `jpeg` | Baseline, extended and progressive JPEG; RGB, RGB without colour transform, and luma output; `JPEGTables` prefixes; a rectangle decoded into a region's rows; ICC profiles; baseline encode of grey or RGB |
 | `png` | Encode of 1 to 4 channels at 8 or 16 bits, with the pixel size |
+| `jpeg2000` | JPEG 2000 and HTJ2K tiles, with the colour transforms their containers leave to the reader |
 | `webp` | Lossy and lossless WebP, for TIFF compression 50001 |
 | `lzw` | TIFF-variant LZW decode and encode |
 | `deflate` | zlib and raw DEFLATE inflate, zlib compression |
@@ -59,4 +60,4 @@ let png = petunia_codec::png::encode(&tile, Some((0.25, 0.25)))?;
 
 ## Dependencies
 
-`petunia-core`, `petunia-kernels` and `multiversion`, plus `petunia-jpeg` (`jpeg`), `weezl` (`lzw`), `miniz_oxide` (`deflate`, for compression only), and `petunia-webp` (`webp`).
+`petunia-core` and `petunia-kernels`, plus `petunia-jpeg` (`jpeg`), `petunia-jpeg2000` (`jpeg2000`), `weezl` (`lzw`), `miniz_oxide` (`deflate`, for compression only), and `petunia-webp` (`webp`).

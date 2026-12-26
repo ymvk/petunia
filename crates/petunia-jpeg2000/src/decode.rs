@@ -2279,14 +2279,8 @@ struct ResolutionState {
     /// reference-grid top-left for the spatial sort.
     ppx: u32,
     ppy: u32,
-    /// Top-left of the precinct grid in resolution-r coordinates.
-    ///
-    /// Kept for completeness (Annex B.6); currently unused by the spatial
-    /// iterator because offsets from the tile origin are enough to produce a
-    /// consistent sort order.
-    #[allow(dead_code)]
+    /// Top-left of the precinct grid in resolution-r coordinates (Annex B.6).
     tl_prc_x: i64,
-    #[allow(dead_code)]
     tl_prc_y: i64,
 }
 

@@ -247,8 +247,6 @@ fn place(delta: i64, ds: u32) -> (u32, u32) {
 
 /// An opened CZI container.
 pub struct Scan {
-    #[allow(dead_code)]
-    czi: Arc<Czi>,
     scenes: Vec<Scene>,
     properties: Metadata,
 }
@@ -272,11 +270,7 @@ impl Scan {
         let meta = CziMeta::parse(xml);
         let scenes = build_scenes(&czi, &meta)?;
         let properties = build_properties(&meta);
-        Ok(Scan {
-            czi,
-            scenes,
-            properties,
-        })
+        Ok(Scan { scenes, properties })
     }
 }
 

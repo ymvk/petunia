@@ -73,11 +73,6 @@
 //! refinement segment (`Dref`, `Lref` bytes) similarly carries SigProp forward
 //! from byte 0 and MagRef backward from the end.
 
-// The readers, decoders, and tables below are exercised by this module's own
-// unit tests and will be consumed by the cleanup-pass orchestration landing in
-// increment 2; until then they are dead to the rest of the crate.
-#![allow(dead_code)]
-
 x86_v3_items! {
 use crate::error::{DecodeError, Result};
 use crate::ht_tables::{self, CxtVlcMatch};
@@ -102,15 +97,15 @@ fn low_bytes(word: u64, n: u32) -> u64 {
 
 /// Framing of an HT cleanup segment (§7.1.1).
 ///
-/// Holds the raw `Dcup` bytes plus the derived suffix length `Scup` and prefix
-/// length `Pcup = Lcup - Scup`. The [`Self::mod_dcup`] accessor applies the
-/// `modDcup` procedure, which (for the purpose of *reading*) treats the last
-/// byte as `0xFF` and forces the low nibble of the second-last byte to all-ones
-/// (these positions carry the `Scup` field, which the readers must skip).
+/// Holds the raw `Dcup` bytes plus the prefix length `Pcup = Lcup - Scup`,
+/// from the suffix length `Scup` they end with. The [`Self::mod_dcup`]
+/// accessor applies the `modDcup` procedure, which (for the purpose of
+/// *reading*) treats the last byte as `0xFF` and forces the low nibble of the
+/// second-last byte to all-ones (these positions carry the `Scup` field, which
+/// the readers must skip).
 pub(crate) struct CleanupSegment<'a> {
     dcup: &'a [u8],
     lcup: usize,
-    scup: usize,
     pcup: usize,
 }
 
@@ -134,15 +129,9 @@ impl<'a> CleanupSegment<'a> {
                 "HTJ2K HT cleanup Scup {scup} out of range [2, min(Lcup={lcup}, {MAX_SCUP})]"
             )));
         }
-        Ok(Self { dcup, lcup, scup, pcup: lcup - scup })
+        Ok(Self { dcup, lcup, pcup: lcup - scup })
     }
 
-    pub(crate) fn lcup(&self) -> usize {
-        self.lcup
-    }
-    pub(crate) fn scup(&self) -> usize {
-        self.scup
-    }
     pub(crate) fn pcup(&self) -> usize {
         self.pcup
     }
@@ -278,10 +267,6 @@ impl MagSgnReader {
         self.acc >>= n;
         self.acc_bits -= n;
         v
-    }
-
-    pub(crate) fn import_bit(&mut self, seg: &CleanupSegment) -> u32 {
-        self.read_bits(seg, 1) as u32
     }
 
     /// Buffer at least `n` bits, `n <= 56`, for [`Self::take`].
@@ -668,9 +653,8 @@ pub(crate) fn decode_u_extension(vlc: &mut VlcReader, seg: &CleanupSegment, u_sf
 /// magnitude bits from the MagSgn stream (little-endian) and add the implicit-1
 /// contribution `i_n << m_n`.
 ///
-/// Returns `u64`, which suffices for the <=16-bit sample path at increment 2
-/// or 3. The
-/// full 74-bit magnitude range (increment 4) will widen this.
+/// T.814 allows magnitudes of up to 74 bits. No sample this crate returns has
+/// 64, so a value that asks for that many marks the reader as failed.
 pub(crate) fn decode_mag_sgn_value(
     ms: &mut MagSgnReader,
     seg: &CleanupSegment,
@@ -1053,17 +1037,10 @@ fn run_cleanup_scan(
 
     if ms.error() || vlc.error() {
         return Err(DecodeError::OutOfRange(
-            "HTJ2K HT cleanup bit-stream desynchronized (MagSgn/VLC read past its \
-             segment); the HT block decoder is not yet fully conformant"
-                .into(),
+            "HTJ2K HT cleanup bit-stream desynchronized (MagSgn/VLC read past its segment)".into(),
         ));
     }
     Ok(())
-}
-
-/// Cleanup-only convenience wrapper (`Z_blk == 1`, no refinement segment).
-pub(crate) fn decode_cleanup(dcup: &[u8], w: usize, h: usize, p_shift: u32) -> Result<Vec<i32>> {
-    decode_ht(dcup, None, w, h, p_shift, 1, false)
 }
 
 /// [`decode_ht_into_band`] for two cleanup-only blocks of one band, without
@@ -1516,8 +1493,7 @@ mod tests {
     #[test]
     fn segment_framing_and_mod_dcup() {
         let s = seg();
-        assert_eq!(s.lcup(), 12);
-        assert_eq!(s.scup(), 6);
+        assert_eq!(s.lcup, 12);
         assert_eq!(s.pcup(), 6);
         // Last byte reads as 0xFF; second-last has its low nibble forced high.
         assert_eq!(s.mod_dcup(11), 0xFF);
@@ -1544,7 +1520,7 @@ mod tests {
         let s = seg();
         let mut r = MagSgnReader::new();
         // 0xB4 = 1011_0100 -> LSB-first 0,0,1,0,1,1,0,1.
-        let bits = collect_bits(8, || r.import_bit(&s));
+        let bits = collect_bits(8, || r.read_bits(&s, 1) as u32);
         assert_eq!(bits, [0, 0, 1, 0, 1, 1, 0, 1]);
         assert!(!r.error());
     }
@@ -1556,7 +1532,7 @@ mod tests {
         let dcup = [0xFF, 0x55, 0x00, 0x00, 0x02, 0x00];
         let s = CleanupSegment::new(&dcup).expect("segment");
         let mut r = MagSgnReader::new();
-        let bits = collect_bits(15, || r.import_bit(&s));
+        let bits = collect_bits(15, || r.read_bits(&s, 1) as u32);
         // Eight 1s from 0xFF, then seven LSBs of 0x55 = 0101_0101 -> 1,0,1,0,1,0,1
         // (the high stuffing bit is skipped).
         assert_eq!(

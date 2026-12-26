@@ -258,11 +258,13 @@ See [petunia-python](crates/petunia-python) for the full Python API.
 
 petunia is a Cargo workspace with one crate per format, plus the shared core,
 codecs, CLI and Python bindings, and each crate has its own README. It is
-tested by 1,474 tests across a set of real and synthetic images covering
+tested by 1,839 tests across a set of real and synthetic images covering
 every supported format, along with many hours of fuzzing. The unsafe code, the
 SIMD kernels, and codec inner loops in petunia-kernels, petunia-jpeg,
 petunia-jpeg2000 and petunia-zstd, are also checked under Miri on both the
-scalar and x86 vector paths. Due to its size, the test suite remains independent of the repo for now.
+scalar and x86 vector paths. Miri can't run inline assembly, so that is tested
+and fuzzed against plain Rust and other decoders instead. Due to its size, the
+test suite remains independent of the repo for now.
 
 ## Contributing
 

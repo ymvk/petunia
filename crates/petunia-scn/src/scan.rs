@@ -15,7 +15,7 @@
 //! `Rgb`, while fluorescence gives `axes.c = Full(N)`, `Planar` and
 //! `Multichannel`, with one IFD per channel decoded independently.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use petunia_core::cache::Releasable;
@@ -35,8 +35,6 @@ use crate::tile::TileReader;
 /// Builds a [`petunia_core::Scan`] with one image per main-image ROI +
 /// role-tagged macro associated images.
 pub struct Scan {
-    #[allow(dead_code)]
-    path: PathBuf,
     series_pyramids: Vec<SeriesPyramid>,
     macro_pyramids: Vec<MacroPyramid>,
     properties: Metadata,
@@ -44,8 +42,6 @@ pub struct Scan {
 
 struct SeriesPyramid {
     desc: ImageDesc,
-    #[allow(dead_code)]
-    series_index: usize,
     levels: Vec<Arc<ScnLevel>>,
     /// Raw embedded ICC profile (TIFF tag 34675) from the base
     /// full-resolution IFD of this main-image ROI, if present.
@@ -177,8 +173,8 @@ impl Scan {
         );
         let mut series_pyramids: Vec<SeriesPyramid> = Vec::with_capacity(catalog.series.len());
 
-        for (idx, series) in catalog.series.iter().enumerate() {
-            let pyramid = SeriesPyramid::build(&reader, &ifds, idx, series)?;
+        for series in &catalog.series {
+            let pyramid = SeriesPyramid::build(&reader, &ifds, series)?;
             image_descs.push(pyramid.desc.clone());
             series_pyramids.push(pyramid);
         }
@@ -203,7 +199,6 @@ impl Scan {
         let properties = build_root_properties(&descriptor, &catalog, path);
 
         Ok(Scan {
-            path: path.to_path_buf(),
             series_pyramids,
             macro_pyramids,
             properties,
@@ -257,7 +252,6 @@ impl SeriesPyramid {
     fn build(
         reader: &TiffReader,
         ifds: &[Ifd],
-        series_index: usize,
         series: &Series,
     ) -> Result<Self> {
         let base_width = series
@@ -288,7 +282,7 @@ impl SeriesPyramid {
         };
         let icc = extract_icc(reader, ifds, series)?;
         let channels = channel_descs(series, desc.axes.c.size);
-        Ok(SeriesPyramid { desc, series_index, levels, icc, channels })
+        Ok(SeriesPyramid { desc, levels, icc, channels })
     }
 }
 

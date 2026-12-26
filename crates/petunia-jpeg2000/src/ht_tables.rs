@@ -30,10 +30,6 @@
 //! Transcribed from ITU-T T.814 (2019) Annex C; no third-party decoder source
 //! was consulted (see [`crate::ht`]).
 
-// Consumed by the HT cleanup pass (ht.rs, increment 2); dead to the rest of the
-// crate until that pass is wired into `decode`.
-#![allow(dead_code)]
-
 x86_v3_items! {
 /// One CxtVLC entry, being `(c_q, ρ_q, u_off, ε^k, ε^1, w, l_w)`.
 pub(crate) type CxtVlcRow = (u8, u8, u8, u8, u8, u8, u8);
@@ -45,29 +41,6 @@ pub(crate) struct CxtVlcMatch {
     pub u_off: u8,
     pub e_k: u8,
     pub e_1: u8,
-}
-
-/// Match the accumulated codeword `cwd` of length `len` against `table` for
-/// context `c_q` (T.814 `test_match` / `get_match`).
-///
-/// Returns `None` until a codeword of the right length matches.
-///
-/// The caller imports one more bit and retries.
-#[inline]
-pub(crate) fn get_match(
-    table: &[CxtVlcRow],
-    c_q: u8,
-    cwd: u32,
-    len: u32,
-) -> Option<CxtVlcMatch> {
-    table.iter().find_map(|&(c, rho, u_off, e_k, e_1, w, lw)| {
-        (c == c_q && lw as u32 == len && w as u32 == cwd).then_some(CxtVlcMatch {
-            rho,
-            u_off,
-            e_k,
-            e_1,
-        })
-    })
 }
 
 /// Both CxtVLC tables as direct lookups, indexed `[table][c_q][bits]` where
@@ -615,14 +588,21 @@ mod tests {
         assert_emb_invariants(CXT_VLC_TABLE_1);
     }
 
+    /// Any seven bits that begin with a codeword look up that codeword's row.
     #[test]
-    fn get_match_finds_known_codewords() {
-        // table_0, context 0, codeword 0x06 length 4 -> ρ=1, u_off=0.
-        let m = get_match(CXT_VLC_TABLE_0, 0, 0x06, 4).expect("match");
-        assert_eq!(m.rho, 0x1);
-        assert_eq!(m.u_off, 0x0);
-        // A wrong length does not match.
-        assert!(get_match(CXT_VLC_TABLE_0, 0, 0x06, 3).is_none());
+    fn the_lookup_finds_every_codeword() {
+        for (lut, table) in CXT_VLC_LUT.iter().zip([CXT_VLC_TABLE_0, CXT_VLC_TABLE_1]) {
+            let mut found = 0;
+            for &(c, rho, u_off, e_k, e_1, w, lw) in table {
+                for bits in (0..128u16).filter(|bits| bits & ((1 << lw) - 1) == u16::from(w)) {
+                    let entry = lut[usize::from(c)][usize::from(bits)];
+                    let fields = [entry & 15, entry >> 4 & 1, entry >> 5 & 15, entry >> 9 & 15, entry >> 13];
+                    assert_eq!(fields, [rho, u_off, e_k, e_1, lw].map(u16::from), "ctx {c} w{w:#x}/{lw}");
+                    found += 1;
+                }
+            }
+            assert_eq!(found, 8 * 128, "every entry belongs to one codeword");
+        }
     }
 }
 }
