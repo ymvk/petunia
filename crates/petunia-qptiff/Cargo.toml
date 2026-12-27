@@ -8,10 +8,10 @@ repository.workspace = true
 description = "Self-contained reader for Akoya / PerkinElmer qptiff multiplex fluorescence and brightfield whole-slide images."
 
 [dependencies]
-petunia-core = { path = "../petunia-core", version = "0.1.2" }
+petunia-core = { path = "../petunia-core", version = "0.1.3" }
 
 # qptiff levels are ordinary tiled TIFF IFDs - JPEG for brightfield, LZW for
 # fluorescence - so the generic reader supplies the whole pixel path and this
 # crate adds the dialect: which IFD is which channel of which level, and what
 # the PerkinElmer XML says.
-petunia-tiff = { path = "../petunia-tiff", version = "0.1.2" }
+petunia-tiff = { path = "../petunia-tiff", version = "0.1.3" }

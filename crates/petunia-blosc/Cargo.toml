@@ -10,8 +10,8 @@ description = "Pure-Rust Blosc frames for Zarr chunks: byte and bit shuffles ove
 [dependencies]
 # The byte and bit shuffles, and the bodies of LZ4, BloscLZ and Snappy
 # blocks, behind safe functions.
-petunia-kernels = { path = "../petunia-kernels", version = "0.1.2" }
+petunia-kernels = { path = "../petunia-kernels", version = "0.1.3" }
 # zstd blocks.
-petunia-zstd = { path = "../petunia-zstd", version = "0.1.2" }
+petunia-zstd = { path = "../petunia-zstd", version = "0.1.3" }
 # zlib blocks: the in-house inflate.
-petunia-codec = { path = "../petunia-codec", version = "0.1.2", features = ["deflate"] }
+petunia-codec = { path = "../petunia-codec", version = "0.1.3", features = ["deflate"] }

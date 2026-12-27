@@ -9,7 +9,7 @@ description = "Pure-Rust JPEG XR (ITU-T T.832) decoder focused on the subset use
 
 [dependencies]
 # The copy of the decode compiled for x86-64-v3, chosen at run time.
-petunia-macros = { path = "../petunia-macros", version = "0.1.2" }
+petunia-macros = { path = "../petunia-macros", version = "0.1.3" }
 
 # Threads kept between calls, for the components a decode reconstructs side by side.
-petunia-kernels = { path = "../petunia-kernels", version = "0.1.2" }
+petunia-kernels = { path = "../petunia-kernels", version = "0.1.3" }

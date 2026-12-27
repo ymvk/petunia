@@ -10,13 +10,13 @@ description = "Self-contained reader for Leica SCN whole-slide images (single-fi
 [dependencies]
 # `mmap` is stated explicitly: `Scan::open` reads through
 # `petunia_core::MmapSource`, so this reader does not build without it.
-petunia-core = { path = "../petunia-core", version = "0.1.2", features = ["mmap"] }
+petunia-core = { path = "../petunia-core", version = "0.1.3", features = ["mmap"] }
 
 # Shared codec primitives: the JPEG decoder the SVS / OME-TIFF / DICOM /
 # VMS readers use (SCN tiles are baseline JPEG, chunky RGB for brightfield
 # and MONOCHROME for fluorescence channels), plus LZW / Deflate for the
 # non-JPEG tiles Leica emits.
-petunia-codec = { path = "../petunia-codec", version = "0.1.2", features = ["jpeg", "lzw", "deflate"] }
+petunia-codec = { path = "../petunia-codec", version = "0.1.3", features = ["jpeg", "lzw", "deflate"] }
 
 
 # Streaming XML parser for the Leica descriptor in IFD 0's

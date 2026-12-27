@@ -64,8 +64,10 @@ const FEATURES: &[&str] = &[
 /// Inside the copy the same name stamps the items instead, through
 /// [`x86_v3_stamp!`]. The compiler reads the module's file for both, so the
 /// copy keeps the file's spans, and a panic, a backtrace or a debugger in the
-/// copy names the real file and line. A copied module that does not wrap its
-/// items is refused, as its copy would carry no features.
+/// copy names the real file and line. A module that wraps none of its items is
+/// written out again in the copy instead, where a location is that of the
+/// [`x86_v3_copy!`] call, as the crates published before 0.1.3 expect. One that
+/// wraps some of them is refused, as the rest would carry no features.
 ///
 /// A path from one copied module to another leads to the copy, so a type
 /// defined in a copied module is another type in the copy, with its own
@@ -138,7 +140,13 @@ fn expand(input: &Input) -> syn::Result<TokenStream2> {
     let mut files = Vec::new();
     let mut modules = Vec::new();
     for m in &input.modules {
-        let (path, items) = read_module(&root, m)?;
+        let (path, items, wrapped) = read_module(&root, m)?;
+        if !wrapped {
+            let stamped = stamped_items(copy, &names.iter().map(Ident::to_string).collect(), items.clone());
+            modules.push(quote! { pub mod #m { #(#stamped)* } });
+            files.push((m, items));
+            continue;
+        }
         // Relative to `src`, which the `#[path]` on the copy below makes the
         // copy's directory, so a location prints as the original's does.
         let rel = path.strip_prefix(root.join("src")).unwrap_or(&path);
@@ -223,32 +231,33 @@ fn expand(input: &Input) -> syn::Result<TokenStream2> {
     })
 }
 
-/// The file of module `m` of the crate at `root`, and the items its
-/// `x86_v3_items!` wraps.
-fn read_module(root: &FsPath, m: &Ident) -> syn::Result<(PathBuf, Vec<Item>)> {
+/// The file of module `m` of the crate at `root`, its items, and whether an
+/// `x86_v3_items!` wraps them.
+fn read_module(root: &FsPath, m: &Ident) -> syn::Result<(PathBuf, Vec<Item>, bool)> {
     let flat = root.join("src").join(format!("{m}.rs"));
     let path = if flat.exists() { flat } else { root.join("src").join(m.to_string()).join("mod.rs") };
     let text = std::fs::read_to_string(&path)
         .map_err(|e| syn::Error::new(m.span(), format!("reading {}: {e}", path.display())))?;
     let file = syn::parse_file(&text)
         .map_err(|e| syn::Error::new(m.span(), format!("parsing {}: {e}", path.display())))?;
-    let wrapped = match file.items.as_slice() {
-        [Item::Macro(mac)] if mac.mac.path.is_ident("x86_v3_items") => Some(&mac.mac),
-        _ => None,
-    };
-    let Some(mac) = wrapped else {
+    let wraps = |item: &Item| matches!(item, Item::Macro(mac) if mac.mac.path.is_ident("x86_v3_items"));
+    if !file.items.iter().any(wraps) {
+        return Ok((path, file.items, false));
+    }
+    let [Item::Macro(mac)] = file.items.as_slice() else {
         return Err(syn::Error::new(
             m.span(),
             format!(
-                "{} must wrap all its items in `x86_v3_items! {{ ... }}`, or its copy carries no features",
+                "{} must wrap all its items in one `x86_v3_items! {{ ... }}`, or the rest carry no features",
                 path.display()
             ),
         ));
     };
     let items = mac
+        .mac
         .parse_body_with(Items::parse)
         .map_err(|e| syn::Error::new(m.span(), format!("parsing {}: {e}", path.display())))?;
-    Ok((path, items.0))
+    Ok((path, items.0, true))
 }
 
 /// The items of a module, with no inner attributes.
@@ -293,13 +302,19 @@ impl Parse for StampInput {
 #[doc(hidden)]
 #[proc_macro]
 pub fn x86_v3_stamp(input: TokenStream) -> TokenStream {
-    let StampInput { copy, names, mut items } = syn::parse_macro_input!(input as StampInput);
+    let StampInput { copy, names, items } = syn::parse_macro_input!(input as StampInput);
+    let items = stamped_items(&copy, &names, items);
+    quote!(#(#items)*).into()
+}
+
+/// `items` as the copy named `copy` compiles them, among the modules `names`.
+fn stamped_items(copy: &Ident, names: &HashSet<String>, mut items: Vec<Item>) -> Vec<Item> {
     strip_tests(&mut items);
-    let mut copier = Copier { names: &names, copy: &copy, depth: 0, in_trait: false };
+    let mut copier = Copier { names, copy, depth: 0, in_trait: false };
     for item in &mut items {
         copier.visit_item_mut(item);
     }
-    quote!(#(#items)*).into()
+    items
 }
 
 /// Whether `attrs` hold `#[cfg(test)]`.
@@ -567,20 +582,39 @@ mod tests {
     #[test]
     fn a_wrapped_module_yields_its_items() {
         let root = crate_with("wrapped", &[("a", "//! Docs.\nx86_v3_items! {\nuse crate::b::X;\npub fn f() {}\n}\n")]);
-        let (path, items) = read_module(&root, &Ident::new("a", Span::call_site())).unwrap();
+        let (path, items, wrapped) = read_module(&root, &Ident::new("a", Span::call_site())).unwrap();
         assert_eq!(path, root.join("src").join("a.rs"));
+        assert!(wrapped);
         assert_eq!(items.len(), 2);
         assert!(matches!(&items[1], Item::Fn(f) if f.sig.ident == "f"));
         std::fs::remove_dir_all(&root).ok();
     }
 
-    /// Its copy would carry no features, and nothing else would say so.
+    /// The crates published as 0.1.2 wrap nothing, and a fresh build of one
+    /// takes the newest release of this crate.
     #[test]
-    fn a_module_that_does_not_wrap_its_items_is_refused() {
-        let root = crate_with("bare", &[("a", "pub fn f() {}\n"), ("b", "x86_v3_items! { fn g() {} }\nfn h() {}\n")]);
+    fn a_module_that_wraps_nothing_is_stamped_where_the_copy_is() {
+        let source = "pub fn f() { crate::a::g() }\nfn g() {}\n#[cfg(test)] mod tests {}\n";
+        let root = crate_with("bare", &[("a", source)]);
+        let (_, items, wrapped) = read_module(&root, &Ident::new("a", Span::call_site())).unwrap();
+        assert!(!wrapped);
+        let stamped = stamped_items(&Ident::new("v3", Span::call_site()), &["a".to_string()].into(), items);
+        let out = quote!(#(#stamped)*).to_string();
+        assert_eq!(out.matches("target_feature").count(), 2, "{out}");
+        assert!(out.contains("crate :: v3 :: a :: g"), "{out}");
+        assert!(!out.contains("tests"), "{out}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// The items left out would carry no features, and nothing else would say so.
+    #[test]
+    fn a_module_that_wraps_some_of_its_items_is_refused() {
+        let bare = "x86_v3_items! { fn g() {} }\nfn h() {}\n";
+        let twice = "x86_v3_items! { fn g() {} }\nx86_v3_items! { fn h() {} }\n";
+        let root = crate_with("partly", &[("a", bare), ("b", twice)]);
         for name in ["a", "b"] {
             let Err(err) = read_module(&root, &Ident::new(name, Span::call_site())) else {
-                panic!("{name}: an unwrapped module was accepted");
+                panic!("{name}: a partly wrapped module was accepted");
             };
             assert!(err.to_string().contains("must wrap all its items"), "{name}: {err}");
         }

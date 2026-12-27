@@ -8,11 +8,11 @@ repository.workspace = true
 description = "Self-contained reader for Hamamatsu NDPI whole-slide histology images."
 
 [dependencies]
-petunia-core = { path = "../petunia-core", version = "0.1.2" }
+petunia-core = { path = "../petunia-core", version = "0.1.3" }
 
 # Shared codec primitives: baseline JPEG whole-strip and rectangle decode.
 # NDPI pyramid levels are a single large JPEG strip per IFD with restart markers
 # between MCU rows; partial-region reads reassemble a trimmed JPEG around the
 # requested chunks and hand it to `jpeg::decode_rect`.
-petunia-codec = { path = "../petunia-codec", version = "0.1.2", features = ["jpeg"] }
+petunia-codec = { path = "../petunia-codec", version = "0.1.3", features = ["jpeg"] }
 

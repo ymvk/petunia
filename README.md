@@ -17,7 +17,7 @@ Performant, self-contained whole-slide digital image I/O in Rust (and Python)
 ```toml
 [dependencies]
 # Every reader and writer; a smaller build names its formats
-petunia = "0.1.2"
+petunia = "0.1.3"
 ```
 
 #### Command-line tools
@@ -266,7 +266,7 @@ See [petunia-python](crates/petunia-python) for the full Python API.
 
 petunia is a Cargo workspace with one crate per format, plus the shared core,
 codecs, CLI and Python bindings, and each crate has its own README. It is
-tested by 1,937 tests across a set of real and synthetic images covering
+tested by 1,956 tests across a set of real and synthetic images covering
 every supported format, along with many hours of fuzzing. The unsafe code, the
 SIMD kernels, and codec inner loops in petunia-kernels, petunia-jpeg,
 petunia-jpeg2000 and petunia-zstd, are also checked under Miri on both the

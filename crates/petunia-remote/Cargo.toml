@@ -11,7 +11,7 @@ description = "Remote (http/s3/gcs/azure/webdav) byte-range Source for the petun
 # The `Source` trait this crate implements. `default-features = false`
 # drops `mmap`: a remote source has no use for a local mapping, and
 # leaving it off keeps this crate buildable on targets without one.
-petunia-core = { path = "../petunia-core", version = "0.1.2", default-features = false }
+petunia-core = { path = "../petunia-core", version = "0.1.3", default-features = false }
 
 # Object storage over http(s) / s3 / gcs / azblob / webdav / fs. Same
 # version, same service set, and the same blocking-operator strategy as
