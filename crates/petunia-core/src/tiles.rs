@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex};
 use crate::array::Array;
 use crate::axes::Plane;
 use crate::backend::{tile_rect, LevelBackend};
+use crate::concurrency::UnitThreads;
 use crate::pixel::ChannelStorage;
 use crate::region::{LevelRect, Selection};
 use crate::resample::{Filter, ResamplePlan, Scratch};
@@ -598,11 +599,11 @@ impl ExactSizeIterator for TileIter {}
 /// When the tile grid nests inside the native chunk grid, decoding each chunk
 /// once and cropping tiles out of it beats per-tile decoding by the
 /// tiles-per-chunk ratio, 64x for 512-px tiles in 4096-px chunks. Nesting alone
-/// selects that path. A walk with fewer chunks or tiles than threads runs one
-/// worker per job, and each worker's codec gets an even share of the threads.
-/// A worker holding several threads also crops its chunk's tiles and runs `f`
-/// on all of them, so a level stored as one large chunk is not cut up and
-/// handed out on a single thread after a decode that used every core.
+/// selects that path. Once fewer chunks or tiles are left to start than there
+/// are threads, those with none of their own help decode the ones under way.
+/// They also crop such a chunk's tiles and run `f` on them, so a level stored
+/// as one large chunk is not cut up and handed out on a single thread after a
+/// decode that used every core.
 ///
 /// The workers are the calling thread and threads of the pool in
 /// `petunia_kernels`, which the walk's reads share, so a walk starts no
@@ -635,7 +636,7 @@ where
     let chunks = chunk_cols * info.height.div_ceil(info.tile_height.max(1)) as usize;
     let jobs = if chunked { chunks as u64 } else { total };
     let workers = jobs.min(threads as u64).max(1) as usize;
-    let share = threads / workers;
+    let shares = UnitThreads::new(jobs as usize, threads);
 
     let stop = AtomicBool::new(false);
     let err: Mutex<Option<Error>> = Mutex::new(None);
@@ -650,15 +651,16 @@ where
     };
 
     // The chunks, or the tiles, are the pool's units, so a thread that comes
-    // once the last was claimed finds nothing and calls no other. A thread
-    // at the walk owns `share` threads, 1 unless the walk has fewer units
-    // than threads, so a codec decoding one tile keeps to them and the two
-    // layers do not oversubscribe.
-    if chunked {
+    // once the last was claimed finds nothing and calls no other. A codec
+    // decoding one of them runs on its thread alone until there are fewer
+    // left to start than threads. The walk is one team, so its threads at
+    // work are never more than `threads`.
+    let walk = || if chunked {
         petunia_kernels::pool::for_units(chunks, workers, |i| {
             if stop.load(Ordering::Relaxed) {
                 return;
             }
+            let share = shares.next();
             crate::concurrency::as_walk_worker(share, threads, || {
                 let _walking = Walking::enter();
                 let (cc, cr) = ((i % chunk_cols) as u32, (i / chunk_cols) as u32);
@@ -711,6 +713,7 @@ where
             if stop.load(Ordering::Relaxed) {
                 return;
             }
+            let share = shares.next();
             crate::concurrency::as_walk_worker(share, threads, || {
                 let _walking = Walking::enter();
                 let cols = plan.cols as u64;
@@ -725,7 +728,8 @@ where
                 }
             })
         });
-    }
+    };
+    petunia_kernels::pool::team(threads, walk);
 
     match err.into_inner().expect("error mutex poisoned") {
         Some(e) => Err(e),

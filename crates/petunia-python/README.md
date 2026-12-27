@@ -89,6 +89,13 @@ stack, coords = slide.level(2).par_native_tiles(threads=8).to_numpy_stack()
 
 `par_tiles(tile_size)` and `par_tiles_scaled(tile_size, size, filter)` take the same `threads` and `queue`.
 
+In a program that runs several processes, such as a data loader, give each one a share of the cores.
+
+```python
+# Every read and walk in this process now uses 4 threads unless it is given a number
+petunia.set_num_threads(4)
+```
+
 ## Many slides
 
 ```python

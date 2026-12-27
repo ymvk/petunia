@@ -42,6 +42,8 @@
 //! message identifying which feature tripped the guard.
 
 x86_v3_items! {
+use petunia_kernels::pool::{self, Block, BlockMut};
+
 use crate::bit_reader::BitReader;
 use crate::codestream::{self, CocOverride, CodSegment, CodestreamHeader, PocEntry, QcdSegment, QuantStyle};
 use crate::color;
@@ -3207,21 +3209,21 @@ fn decode_tile_blocks(
         )
     };
 
-    let threads = t1_threads().min(jobs.len());
-    if threads <= 1 {
-        // A block no layer included writes nothing, so in a band its blocks
-        // fill, its rectangle is zeroed here.
-        for (k, b) in bands.iter().enumerate().filter(|(k, _)| unwritten[*k]) {
-            let band_w = b.state.sb_box.width() as usize;
-            for by in 0..b.state.nby_total {
-                for bx in 0..b.state.nbx_total {
-                    let bidx = (by * b.state.nbx_total + bx) as usize;
-                    if b.state.blocks[bidx].state.first_layer_included.is_none() {
-                        zero_block(&mut outs[k], band_w, (0, 0), b.state.sb_box, b.cbw_exp, b.cbh_exp, bx, by);
-                    }
+    // A block no layer included writes nothing, so in a band its blocks
+    // fill, its rectangle is zeroed here.
+    for (k, b) in bands.iter().enumerate().filter(|(k, _)| unwritten[*k]) {
+        let band_w = b.state.sb_box.width() as usize;
+        for by in 0..b.state.nby_total {
+            for bx in 0..b.state.nbx_total {
+                let bidx = (by * b.state.nbx_total + bx) as usize;
+                if b.state.blocks[bidx].state.first_layer_included.is_none() {
+                    zero_block(&mut outs[k], band_w, (0, 0), b.state.sb_box, b.cbw_exp, b.cbh_exp, bx, by);
                 }
             }
         }
+    }
+    let threads = t1_threads().min(jobs.len());
+    if threads <= 1 {
         let mut next = 0;
         while next < jobs.len() {
             let (k, bidx, bx, by) = jobs[next];
@@ -3265,14 +3267,13 @@ fn decode_tile_blocks(
     }
 
     // The code-blocks are the pool's units. Each thread at the call keeps a
-    // scratch and a merge buffer of its own between blocks, with the
-    // rectangles it decoded. The first error stops new blocks, and the
-    // earliest failing block is reported.
+    // scratch and a merge buffer of its own between blocks, and copies a block
+    // into its band as soon as it is decoded. The first error stops new
+    // blocks, and the earliest failing block is reported.
     use std::sync::atomic::{AtomicBool, Ordering};
     let failed = AtomicBool::new(false);
     let first_err: std::sync::Mutex<Option<(usize, DecodeError)>> = std::sync::Mutex::new(None);
-    type Own = (ebcot::TileScratch, Vec<u8>, Vec<(usize, DecodedBlock)>);
-    let own = || -> Own { (ebcot::TileScratch::new(), Vec::new(), Vec::new()) };
+    let own = || (ebcot::TileScratch::new(), Vec::new());
     // A unit is two jobs: two cleanup-only HT blocks of one size in one band
     // are decoded together, their quad scans side by side, into one buffer
     // that holds the first above the second.
@@ -3298,8 +3299,18 @@ fn decode_tile_blocks(
             *slot = Some((i, e));
         }
     };
-    let units = jobs.len().div_ceil(2);
-    let results = petunia_kernels::pool::for_units_with(units, threads, own, |(scratch, merge, out), u| {
+    let mut lent: Vec<(&mut [i32], usize)> =
+        outs.iter_mut().zip(&bands).map(|(out, b)| (out.as_mut_slice(), b.state.sb_box.width() as usize)).collect();
+    let areas: Vec<(usize, Block)> = jobs
+        .iter()
+        .map(|&(k, _, bx, by)| {
+            let (b, stride) = (&bands[k], lent[k].1);
+            let (w, h) = precinct::codeblock_size_in_band(b.state.sb_box, b.cbw_exp, b.cbh_exp, bx, by);
+            let (x, y) = precinct::codeblock_origin_in_band(b.state.sb_box, b.cbw_exp, b.cbh_exp, bx, by);
+            (k, Block { at: y as usize * stride + x as usize, run: w as usize, rows: h as usize })
+        })
+        .collect();
+    let done = pool::for_units_into_areas(&mut lent, &areas, 2, threads, own, |(scratch, merge), u, into| {
         if failed.load(Ordering::Relaxed) {
             return;
         }
@@ -3309,13 +3320,12 @@ fn decode_tile_blocks(
             let mut both = vec![0i32; 2 * w * h];
             let first = crate::ht_cleanup::PairBlock { bx0: 0, by0: 0, ..pa };
             let second = crate::ht_cleanup::PairBlock { bx0: 0, by0: h, ..pb };
-            let into = &mut crate::ht_cleanup::Out::Wide(&mut both);
-            match crate::ht::decode_ht_pair_into_band(&first, &second, into, w) {
+            let out = &mut crate::ht_cleanup::Out::Wide(&mut both);
+            match crate::ht::decode_ht_pair_into_band(&first, &second, out, w) {
                 Ok(()) => {
-                    let second = both.split_off(w * h);
-                    for (p, coeffs) in [(pa, both), (pb, second)] {
-                        out.push((jobs[i].0, DecodedBlock { bx0: p.bx0, by0: p.by0, block_w: w, block_h: h, coeffs }));
-                    }
+                    let (first, second) = both.split_at(w * h);
+                    write_block(into.block(0), first);
+                    write_block(into.block(1), second);
                 }
                 // Each block alone, which reports the first of them that fails.
                 Err(_) => {
@@ -3331,7 +3341,7 @@ fn decode_tile_blocks(
         }
         for j in (i..i + 2).filter(|&j| j < jobs.len()) {
             match decode(&jobs[j], merge, scratch) {
-                Ok(d) => out.push((jobs[j].0, d)),
+                Ok(d) => write_block(into.block(j - i), &d),
                 Err(e) => {
                     fail(j, e);
                     return;
@@ -3342,11 +3352,8 @@ fn decode_tile_blocks(
     if let Some((_, e)) = first_err.into_inner().unwrap() {
         return Err(e);
     }
-    for (out, _) in outs.iter_mut().zip(&unwritten).filter(|(_, u)| **u) {
-        out.fill(0);
-    }
-    for (k, decoded) in results.into_iter().flat_map(|(_, _, out)| out) {
-        scatter_block(&mut outs[k], bands[k].state.sb_box.width() as usize, &decoded);
+    if done.is_none() {
+        return Err(DecodeError::OutOfRange("code-blocks that overlap in their band".into()));
     }
     Ok(outs)
 }
@@ -3384,27 +3391,17 @@ fn zero_block(
     }
 }
 
-/// A decoded code-block plus where it belongs in the band's sample grid.
-struct DecodedBlock {
-    bx0: usize,
-    by0: usize,
-    block_w: usize,
-    block_h: usize,
-    coeffs: Vec<i32>,
-}
-
-/// Copy a decoded block into its disjoint rectangle of the band buffer.
-fn scatter_block(out: &mut [i32], w: usize, d: &DecodedBlock) {
-    for dy in 0..d.block_h {
-        let dst = (d.by0 + dy) * w + d.bx0;
-        let src = dy * d.block_w;
-        out[dst..dst + d.block_w].copy_from_slice(&d.coeffs[src..src + d.block_w]);
+/// Copy the samples of a decoded block into its rectangle of the band.
+fn write_block(mut into: BlockMut<'_, i32>, samples: &[i32]) {
+    let w = samples.len().checked_div(into.len()).unwrap_or(0).max(1);
+    for (row, src) in into.rows_mut().zip(samples.chunks_exact(w)) {
+        row.copy_from_slice(src);
     }
 }
 
 /// Decode a single code-block `(bx, by)` of `band` directly into the zeroed
 /// subband buffer `band_out` (row stride `band_w`), avoiding a per-block
-/// `Vec<i32>` allocation and `scatter_block` copy on the single-threaded path.
+/// `Vec<i32>` allocation and [`write_block`]'s copy on the single-threaded path.
 #[allow(clippy::too_many_arguments)]
 fn decode_one_block_into_band(
     band: &BandState,
@@ -3548,7 +3545,7 @@ fn ht_pair_block<'a>(
     Some(crate::ht_cleanup::PairBlock { dcup, p_shift, bx0, by0, w, h })
 }
 
-/// Decode a single code-block `(bx, by)` of `band` to its sample rectangle.
+/// Decode a single code-block `(bx, by)` of `band` to its samples, row by row.
 ///
 /// Pure with respect to `band` and `body` (immutable reads); the two scratch
 /// buffers are the only mutable state and belong to the calling worker.
@@ -3568,7 +3565,7 @@ fn decode_one_block(
     body: &[u8],
     merge_scratch: &mut Vec<u8>,
     scratch: &mut ebcot::TileScratch,
-) -> Result<DecodedBlock> {
+) -> Result<Vec<i32>> {
     let state = &band.blocks[bidx].state;
     let (block_w, block_h) =
         precinct::codeblock_size_in_band(band.sb_box, cbw_exp, cbh_exp, bx, by);
@@ -3651,18 +3648,10 @@ fn decode_one_block(
                 *v = crate::ht::unshift_roi(*v, roishift);
             }
         }
-        let (bx0, by0) =
-            precinct::codeblock_origin_in_band(band.sb_box, cbw_exp, cbh_exp, bx, by);
-        return Ok(DecodedBlock {
-            bx0: bx0 as usize,
-            by0: by0 as usize,
-            block_w: block_w as usize,
-            block_h: block_h as usize,
-            coeffs,
-        });
+        return Ok(coeffs);
     }
 
-    let coeffs = ebcot::decode_codeblock_reconstructed(
+    ebcot::decode_codeblock_reconstructed(
         &segs,
         block_w as usize,
         block_h as usize,
@@ -3672,16 +3661,7 @@ fn decode_one_block(
         roishift,
         !reversible,
         scratch,
-    )?;
-    let (bx0, by0) =
-        precinct::codeblock_origin_in_band(band.sb_box, cbw_exp, cbh_exp, bx, by);
-    Ok(DecodedBlock {
-        bx0: bx0 as usize,
-        by0: by0 as usize,
-        block_w: block_w as usize,
-        block_h: block_h as usize,
-        coeffs,
-    })
+    )
 }
 
 fn subband_index(r: usize, o: Orientation) -> usize {

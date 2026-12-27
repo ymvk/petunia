@@ -22,9 +22,12 @@
 //! The budget is [`inner_parallelism`] and the worker count is the smaller of
 //! the budget and the job count. The workers are the calling thread and
 //! threads of the pool in `petunia_kernels`, kept from one read to the next.
-//! Each decode runs pinned to the budget divided by the worker count, so a
-//! codec with its own threads keeps its share. With one worker, [`run`] is a
-//! plain loop on the calling thread that leaves the codec the whole budget.
+//! A decode runs on its worker alone while there is a job for every worker.
+//! Once fewer are left to start, a codec with threads of its own gets the
+//! whole budget, and the workers with no job left help it. The run is one
+//! [`pool::team`], so its threads at work never pass the budget. With one
+//! worker, [`run`] is a plain loop on the calling thread that leaves the codec
+//! the whole budget.
 //!
 //! # Paste order
 //!
@@ -41,7 +44,7 @@ use std::sync::{Condvar, Mutex, MutexGuard};
 
 use petunia_kernels::pool::{self, Block, BlockMut, BlockRowsMut, Grain};
 
-use crate::concurrency::{inner_parallelism, pin};
+use crate::concurrency::{UnitThreads, inner_parallelism, pin};
 use crate::error::{Error, Result};
 use crate::region::LevelRect;
 
@@ -292,9 +295,10 @@ pub fn copy_rect(unit: &[u8], stride: usize, src: LevelRect, bpp: usize, dst: &m
 
 /// Decode `jobs` and paste each into `canvas`.
 ///
-/// `decode` is the format's decode of one unit, run on its share of the
-/// budget. `put` is the format's paste of a decoded unit into the job's rows,
-/// with any crop, clamp or channel swap the format needs.
+/// `decode` is the format's decode of one unit, for which
+/// [`inner_parallelism`] says how many threads it may use. `put` is the
+/// format's paste of a decoded unit into the job's rows, with any crop, clamp
+/// or channel swap the format needs.
 ///
 /// # Errors
 ///
@@ -317,10 +321,10 @@ pub fn run<U: Sync, D: Send>(
     match paste {
         Paste::Disjoint => run_into(canvas, jobs, fill),
         Paste::InOrder => {
-            let Some((workers, share)) = plan(&canvas, jobs)? else {
+            let Some(workers) = plan(&canvas, jobs)? else {
                 return serial(canvas, jobs, &fill);
             };
-            in_order(canvas, jobs, workers, share, &decode, &put)
+            in_order(canvas, jobs, workers, &decode, &put)
         }
     }
 }
@@ -341,7 +345,7 @@ pub fn run_into<U: Sync>(
     fill: impl Fn(&Job<U>, &mut DstRows) -> Result<()> + Sync,
 ) -> Result<()> {
     match plan(&canvas, jobs)? {
-        Some((workers, share)) => disjoint(canvas, jobs, workers, share, &fill),
+        Some(workers) => disjoint(canvas, jobs, workers, &fill),
         None => serial(canvas, jobs, &fill),
     }
 }
@@ -406,15 +410,13 @@ pub fn run_bands(
 }
 
 /// Check every destination against the canvas, then size the run. Returns
-/// the worker count and each decode's share of the budget, or `None` for one
-/// worker.
-fn plan<U>(canvas: &Canvas, jobs: &[Job<U>]) -> Result<Option<(usize, usize)>> {
+/// the worker count, or `None` for one worker.
+fn plan<U>(canvas: &Canvas, jobs: &[Job<U>]) -> Result<Option<usize>> {
     for job in jobs {
         canvas.check(job.dst)?;
     }
-    let budget = inner_parallelism();
-    let workers = budget.min(jobs.len());
-    Ok((workers > 1).then(|| (workers, budget / workers)))
+    let workers = inner_parallelism().min(jobs.len());
+    Ok((workers > 1).then_some(workers))
 }
 
 fn serial<U>(
@@ -459,7 +461,6 @@ fn disjoint<U: Sync>(
     canvas: Canvas,
     jobs: &[Job<U>],
     workers: usize,
-    share: usize,
     fill: &(impl Fn(&Job<U>, &mut DstRows) -> Result<()> + Sync),
 ) -> Result<()> {
     let Canvas { buf, width, bpp, .. } = canvas;
@@ -480,18 +481,22 @@ fn disjoint<U: Sync>(
         .collect();
     let stop = AtomicBool::new(false);
     let failed = FirstError::new();
+    let budget = inner_parallelism();
+    let threads = UnitThreads::new(jobs.len(), budget);
     // Claims go round the workers' even shares of the list (`strided = true`),
     // so concurrent workers touch distant pages of a fresh canvas instead of
     // faulting the same pages at once.
-    let ok = pool::for_units_into_rect_blocks(buf, stride, &blocks, true, workers, |i, bm| {
-        if stop.load(Ordering::Relaxed) {
-            return;
-        }
-        let mut rows = DstRows(DstRowsInner::Block(bm));
-        if let Err(e) = pin(share, || fill(&jobs[i], &mut rows)) {
-            stop.store(true, Ordering::Relaxed);
-            failed.record(i, e);
-        }
+    let ok = pool::team(budget, || {
+        pool::for_units_into_rect_blocks(buf, stride, &blocks, true, workers, |i, bm| {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let mut rows = DstRows(DstRowsInner::Block(bm));
+            if let Err(e) = pin(threads.next(), || fill(&jobs[i], &mut rows)) {
+                stop.store(true, Ordering::Relaxed);
+                failed.record(i, e);
+            }
+        })
     });
     if !ok {
         return Err(Error::InvalidOperation {
@@ -591,7 +596,6 @@ fn in_order<U: Sync, D: Send>(
     canvas: Canvas,
     jobs: &[Job<U>],
     workers: usize,
-    share: usize,
     decode: &(impl Fn(&Job<U>) -> Result<D> + Sync),
     put: &(impl Fn(&Job<U>, &D, &mut DstRows) + Sync),
 ) -> Result<()> {
@@ -602,6 +606,8 @@ fn in_order<U: Sync, D: Send>(
     let canvas = Mutex::new(canvas);
     let next = AtomicUsize::new(0);
     let failed = FirstError::new();
+    let budget = inner_parallelism();
+    let threads = UnitThreads::new(jobs.len(), budget);
     // Paste the units next in line for as long as this worker holds the
     // canvas. A unit handed in while another worker holds it is left to that
     // worker, which looks again once it lets go, so the hand-in never waits.
@@ -643,7 +649,7 @@ fn in_order<U: Sync, D: Send>(
             if gate.stopped() {
                 return;
             }
-            match decode(job) {
+            match pin(threads.of(i), || decode(job)) {
                 Ok(unit) => {
                     let mut h = lock(&held);
                     let slot = i & h.mask;
@@ -662,7 +668,7 @@ fn in_order<U: Sync, D: Send>(
     };
     // One worker more than the decodes, as when the calling thread pasted
     // while the others decoded: pasting a large read is a large share of it.
-    pool::for_units(workers + 1, workers + 1, |_| pin(share, work));
+    pool::team(budget.max(workers + 1), || pool::for_units(workers + 1, workers + 1, |_| pin(1, work)));
     failed.into_result()
 }
 
@@ -896,25 +902,73 @@ mod tests {
         }
     }
 
+    /// A decode gets the whole budget once some thread has no job of its own,
+    /// and one thread until then.
     #[test]
-    fn decodes_get_an_even_share_of_the_budget() {
-        let jobs = grid_jobs(LevelRect::new(0, 0, 16, 8), 8, 8);
-        for (threads, expected) in [(1, 1), (2, 1), (8, 4), (9, 4)] {
-            let mut out = vec![0u8; 16 * 8 * BPP];
-            pin(threads, || {
-                run(
-                    Canvas::new(&mut out, 16, 8, BPP).unwrap(),
-                    &jobs,
-                    Paste::Disjoint,
-                    |_| {
-                        assert_eq!(inner_parallelism(), expected, "budget {threads}");
-                        Ok(())
-                    },
-                    |_, _, _| {},
-                )
-            })
-            .unwrap();
+    fn decodes_get_the_whole_budget_when_threads_are_left_over() {
+        let jobs = grid_jobs(LevelRect::new(0, 0, 32, 8), 8, 8);
+        for paste in [Paste::Disjoint, Paste::InOrder] {
+            for (threads, helped) in [(1, 0), (2, 1), (4, 3), (5, 4), (9, 4)] {
+                let mut out = vec![0u8; 32 * 8 * BPP];
+                let given = Mutex::new(Vec::new());
+                pin(threads, || {
+                    run(
+                        Canvas::new(&mut out, 32, 8, BPP).unwrap(),
+                        &jobs,
+                        paste,
+                        |_| {
+                            given.lock().unwrap().push(inner_parallelism());
+                            Ok(())
+                        },
+                        |_, _, _| {},
+                    )
+                })
+                .unwrap();
+                let mut given = given.into_inner().unwrap();
+                given.sort_unstable();
+                let mut want = vec![1; 4 - helped];
+                want.extend(vec![threads; helped]);
+                assert_eq!(given, want, "{paste:?} at {threads}");
+            }
         }
+    }
+
+    /// The decodes' own calls and the run together never have more threads at
+    /// work than the budget, or one more when units are pasted in order.
+    #[test]
+    fn nested_decodes_keep_to_the_budget() {
+        let jobs = grid_jobs(LevelRect::new(0, 0, 56, 8), 8, 8);
+        for (paste, extra) in [(Paste::Disjoint, 0), (Paste::InOrder, 1)] {
+            for threads in [2, 3, 5, 9] {
+                let (inside, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+                for _ in 0..10 {
+                    let mut out = vec![0u8; 56 * 8 * BPP];
+                    pin(threads, || {
+                        run(
+                            Canvas::new(&mut out, 56, 8, BPP).unwrap(),
+                            &jobs,
+                            paste,
+                            |_| {
+                                pool::for_units(24, inner_parallelism(), |_| {
+                                    most.fetch_max(inside.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                                    std::thread::yield_now();
+                                    inside.fetch_sub(1, Ordering::SeqCst);
+                                });
+                                Ok(())
+                            },
+                            |_, _, _| {},
+                        )
+                    })
+                    .unwrap();
+                }
+                let most = most.load(Ordering::SeqCst);
+                assert!(most <= threads + extra, "{most} at work, {paste:?} at {threads}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_single_job_keeps_the_whole_budget() {
         // One job keeps the whole budget on the calling thread.
         let one = grid_jobs(LevelRect::new(0, 0, 8, 8), 8, 8);
         let mut out = vec![0u8; 8 * 8 * BPP];

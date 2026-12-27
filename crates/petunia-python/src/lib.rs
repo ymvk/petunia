@@ -166,6 +166,47 @@ fn detect_backend(path: std::path::PathBuf) -> PyResult<String> {
         .map_err(to_pyerr)
 }
 
+/// Set how many threads a call uses when it is given no number of its own.
+///
+/// It holds for the whole process, from the next call on. It suits a process
+/// that is one of several on the machine, such as a data loader's worker,
+/// where each would otherwise use every core.
+///
+/// Parameters
+/// ----------
+/// n : int
+///     The number of threads. Zero goes back to the default, which is
+///     `PETUNIA_NUM_THREADS` when it is set and every core otherwise.
+///
+/// See Also
+/// --------
+/// get_num_threads : The number in use.
+///
+/// Examples
+/// --------
+/// Give each of a data loader's worker processes four threads::
+///
+///     def init(worker_id):
+///         petunia.set_num_threads(4)
+///
+///     DataLoader(dataset, num_workers=8, worker_init_fn=init)
+#[pyfunction]
+fn set_num_threads(n: usize) {
+    ::petunia::concurrency::set_num_threads(n);
+}
+
+/// How many threads a call uses when it is given no number of its own.
+///
+/// Returns
+/// -------
+/// int
+///     What `set_num_threads` last set, or else `PETUNIA_NUM_THREADS` when it
+///     is set, or else every core.
+#[pyfunction]
+fn get_num_threads() -> usize {
+    ::petunia::concurrency::num_threads()
+}
+
 /// Readers for whole-slide and microscopy images that return numpy arrays.
 ///
 /// `Scan` opens a slide in any supported format, `Scan.level` picks a pyramid
@@ -188,6 +229,8 @@ fn petunia(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<filter::Filter>()?;
     m.add_class::<icc::SrgbTransform>()?;
     m.add_function(wrap_pyfunction!(detect_backend, m)?)?;
+    m.add_function(wrap_pyfunction!(set_num_threads, m)?)?;
+    m.add_function(wrap_pyfunction!(get_num_threads, m)?)?;
     m.add_function(wrap_pyfunction!(writer::convert, m)?)?;
     m.add_function(wrap_pyfunction!(writer::write, m)?)?;
     m.add_function(wrap_pyfunction!(resize, m)?)?;

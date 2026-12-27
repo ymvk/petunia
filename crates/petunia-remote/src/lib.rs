@@ -62,6 +62,7 @@ use std::ops::Range;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+use petunia_core::concurrency::blocked;
 use petunia_core::{Error, Result, Source};
 
 /// Re-exported so consumers can name the storage backend's types without
@@ -323,7 +324,8 @@ impl HttpRangeSource {
             range: (start..end).into(),
             ..Default::default()
         };
-        let buf = throttled(self.throttle.as_ref(), self.retry, || self.op.read_options(&self.key, opts.clone()))
+        let request = || self.op.read_options(&self.key, opts.clone());
+        let buf = blocked(|| throttled(self.throttle.as_ref(), self.retry, request))
             .map_err(|e| io_err(format!("range [{start}..{end}) of {}: {e}", self.url)))?;
         let bytes = buf.to_vec();
         let want = (end - start) as usize;
@@ -443,7 +445,7 @@ impl Source for HttpRangeSource {
                     if !ra.awaited(offset, end) || left.is_zero() {
                         break;
                     }
-                    ra = landed.wait_timeout(ra, left).expect("readahead poisoned").0;
+                    ra = blocked(|| landed.wait_timeout(ra, left)).expect("readahead poisoned").0;
                 }
             }
             // This read's own block is now on its way, for the next reader.

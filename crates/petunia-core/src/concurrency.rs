@@ -16,13 +16,22 @@
 //! `par_tiles` worker that has already claimed them. Codecs take the number as
 //! an argument and never depend on this module.
 //!
-//! `PETUNIA_NUM_THREADS`, when set to a positive number, replaces "every
-//! core" as the process-wide default. It is for a caller that cannot reach
-//! [`pin`], such as a Python program, or one that must keep petunia to a fixed
-//! number of threads. It is read once, on first use.
+//! A read or a walk that has fewer tiles left to start than threads gives a
+//! tile the whole budget, since a thread with no tile of its own can help
+//! decode another's. The threads at work never pass the budget all the same
+//! (see [`petunia_kernels::pool::team`]).
+//!
+//! [`set_num_threads`] replaces "every core" as the process-wide default, and
+//! so does `PETUNIA_NUM_THREADS` when it is set to a positive number. They
+//! are for a caller that cannot reach [`pin`], such as a Python program, or
+//! one that must keep petunia to a fixed number of threads. The variable is
+//! read once, on first use.
 
 use std::cell::Cell;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+pub use petunia_kernels::pool::{blocked, cores};
 
 thread_local! {
     static BUDGET: Cell<Budget> = const { Cell::new(Budget::Ambient) };
@@ -42,30 +51,50 @@ enum Budget {
 
 /// The thread budget for a nested, per-tile decode on this thread.
 ///
-/// Returns the process default normally (every core, or
-/// `PETUNIA_NUM_THREADS`), and the worker's share while a `par_tiles` worker
-/// is running, `1` unless the walk has fewer jobs than threads (so tile-level
-/// and codec-level parallelism don't stack).
+/// Returns the process default normally ([`num_threads`]), and the worker's
+/// share while a `par_tiles` worker is running. That is `1`, so tile-level and
+/// codec-level parallelism don't stack, until the walk has fewer tiles left to
+/// start than threads.
 pub fn inner_parallelism() -> usize {
     match BUDGET.with(Cell::get) {
-        Budget::Ambient => default_parallelism(),
+        Budget::Ambient => num_threads(),
         Budget::Pinned(n) | Budget::Walk { share: n, .. } => n,
     }
 }
 
-/// The process-wide default, which is `PETUNIA_NUM_THREADS` when it holds a
-/// positive number and every core otherwise.
-fn default_parallelism() -> usize {
-    static DEFAULT: OnceLock<usize> = OnceLock::new();
-    *DEFAULT.get_or_init(|| threads_from(std::env::var("PETUNIA_NUM_THREADS").ok().as_deref()).unwrap_or_else(cores))
+/// What [`set_num_threads`] was last given, or zero.
+static CHOSEN: AtomicUsize = AtomicUsize::new(0);
+
+/// Set how many threads a call may use when it names no number of its own,
+/// for the whole process and from the next call on. Zero goes back to the
+/// default, `PETUNIA_NUM_THREADS` or else every core.
+///
+/// It suits a process that is one of several on the machine, such as a worker
+/// that loads training data. Eight workers that each use every core get in
+/// each other's way.
+///
+/// ```
+/// use petunia_core::concurrency::{num_threads, set_num_threads};
+///
+/// set_num_threads(4);
+/// assert_eq!(num_threads(), 4);
+/// set_num_threads(0);
+/// assert!(num_threads() >= 1);
+/// ```
+pub fn set_num_threads(n: usize) {
+    CHOSEN.store(n, Ordering::Relaxed);
 }
 
-/// The cores this process may run on, asked of the system once: on Linux the
-/// answer comes from reading the process's control groups, a dozen system
-/// calls, which a slide's open must not repeat.
-pub fn cores() -> usize {
-    static CORES: OnceLock<usize> = OnceLock::new();
-    *CORES.get_or_init(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1))
+/// How many threads a call may use when it names no number of its own. That
+/// is what [`set_num_threads`] set, or else `PETUNIA_NUM_THREADS` when it
+/// holds a positive number, or else every core.
+pub fn num_threads() -> usize {
+    static DEFAULT: OnceLock<usize> = OnceLock::new();
+    match CHOSEN.load(Ordering::Relaxed) {
+        0 => *DEFAULT
+            .get_or_init(|| threads_from(std::env::var("PETUNIA_NUM_THREADS").ok().as_deref()).unwrap_or_else(cores)),
+        n => n,
+    }
 }
 
 /// A positive thread count from an environment value; anything else is no setting.
@@ -107,6 +136,36 @@ pub fn as_walk_worker<R>(share: usize, walk: usize, f: impl FnOnce() -> R) -> R 
     f()
 }
 
+/// How many threads each unit of one call gets for work it splits itself.
+///
+/// While a thread of the call is free for every unit there is, a unit gets
+/// one. Once fewer units are left to start than the call has threads, some
+/// thread will find none, so a unit started then gets the whole budget and
+/// those threads come to help with it. The call must run in a
+/// [`petunia_kernels::pool::team`], which keeps the total to the budget.
+pub(crate) struct UnitThreads {
+    units: usize,
+    budget: usize,
+    begun: AtomicUsize,
+}
+
+impl UnitThreads {
+    pub(crate) fn new(units: usize, budget: usize) -> Self {
+        UnitThreads { units, budget: budget.max(1), begun: AtomicUsize::new(0) }
+    }
+
+    /// The threads of the unit that starts now, for units that start in no
+    /// known order.
+    pub(crate) fn next(&self) -> usize {
+        self.of(self.begun.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// The threads of a unit that `before` others started ahead of.
+    pub(crate) fn of(&self, before: usize) -> usize {
+        if self.units.saturating_sub(before) < self.budget { self.budget } else { 1 }
+    }
+}
+
 /// This thread's budget as it was, put back when dropped, so a panic that a
 /// pool thread survives does not leave the setting behind.
 struct Restore(Budget);
@@ -140,6 +199,16 @@ mod tests {
     #[test]
     fn unset_reports_available_cores() {
         assert!(inner_parallelism() >= 1);
+    }
+
+    #[test]
+    fn a_unit_gets_every_thread_once_some_have_no_unit() {
+        let few = UnitThreads::new(3, 8);
+        assert_eq!([few.next(), few.next(), few.next()], [8, 8, 8]);
+        let many = UnitThreads::new(10, 4);
+        let given: Vec<usize> = (0..10).map(|_| many.next()).collect();
+        assert_eq!(given, [1, 1, 1, 1, 1, 1, 1, 4, 4, 4]);
+        assert_eq!(UnitThreads::new(5, 1).next(), 1);
     }
 
     #[test]

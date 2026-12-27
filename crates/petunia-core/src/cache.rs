@@ -46,7 +46,7 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, TryLockError};
 
 use crate::Result;
 use crate::axes::Plane;
@@ -647,8 +647,13 @@ impl TileCache {
             }
             Err(flight) => {
                 let mut outcome = flight.outcome.lock().expect("tile cache poisoned");
-                while matches!(*outcome, Outcome::Running) {
-                    outcome = flight.ready.wait(outcome).expect("tile cache poisoned");
+                if matches!(*outcome, Outcome::Running) {
+                    outcome = crate::concurrency::blocked(|| {
+                        flight
+                            .ready
+                            .wait_while(outcome, |o| matches!(o, Outcome::Running))
+                            .expect("tile cache poisoned")
+                    });
                 }
                 let img = match &*outcome {
                     Outcome::Done(img) => Some(Arc::clone(img)),
@@ -1011,6 +1016,23 @@ impl<T> Default for Releasable<T> {
     }
 }
 
+/// The lock on building a [`Releasable`]'s value. A thread that finds another
+/// at it waits as [`blocked`](crate::concurrency::blocked).
+///
+/// It is not generic, so the crates that keep values of their own types
+/// compile none of it.
+#[cold]
+#[inline(never)]
+fn turn_to_build(building: &Mutex<()>) -> MutexGuard<'_, ()> {
+    match building.try_lock() {
+        Ok(one) => one,
+        Err(TryLockError::Poisoned(p)) => p.into_inner(),
+        Err(TryLockError::WouldBlock) => {
+            crate::concurrency::blocked(|| building.lock().unwrap_or_else(PoisonError::into_inner))
+        }
+    }
+}
+
 impl<T> Releasable<T> {
     pub fn new() -> Self {
         Self::default()
@@ -1039,7 +1061,7 @@ impl<T> Releasable<T> {
         if let Some(v) = self.get() {
             return Ok(v);
         }
-        let _one = self.building.lock().unwrap_or_else(PoisonError::into_inner);
+        let _one = turn_to_build(&self.building);
         if let Some(v) = self.get() {
             return Ok(v);
         }

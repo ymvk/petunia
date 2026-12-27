@@ -58,7 +58,7 @@ use petunia_core::{ChannelStorage, Error, Result};
 use crate::blocks::{BlockIndex, Codeblock};
 use crate::codec::{Compressor, FlatCoefficients, decode_block_flat};
 use crate::color::Scale;
-use crate::scratch;
+use crate::scratch::{self, Plane};
 
 /// Pixels of margin the encoder adds per scale.
 const PER_SCALE_PADDING: u32 = 3;
@@ -849,7 +849,7 @@ fn component_at(
     cache: &mut Decoded<'_>,
     spare: usize,
     reuse: bool,
-) -> Result<Vec<i32>> {
+) -> Result<Plane> {
     let top = index.top_scale();
     // The levels are the header's word, and the scales the codeblocks'.
     if level > top {
@@ -875,7 +875,7 @@ fn component_at(
         ll_len = ll_len.max(out_win.width() * out_win.height());
         cur = out_win;
     }
-    let take = |n: usize| if reuse { scratch::take(n) } else { vec![0; n] };
+    let take = |n: usize| if reuse { scratch::take(n) } else { Plane::zeroed(n) };
     let mut ll = take(ll_len);
     let mut grid = take(grid_len);
 
@@ -1151,7 +1151,7 @@ pub(crate) fn read_region_into(
         let mut cache = Decoded::new(kept);
         component_at(src, index, geom, order, component, level, want, fill, &mut cache, spare, reuse)
     };
-    let planes: Vec<Vec<i32>> = if comp_threads > 1 {
+    let planes: Vec<Plane> = if comp_threads > 1 {
         petunia_kernels::pool::map_units(3, comp_threads, |c| one(c as u32))
             .into_iter()
             .collect::<Result<_>>()?

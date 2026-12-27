@@ -33,6 +33,7 @@
 use std::sync::Arc;
 
 use petunia_core::{Error, Result};
+use petunia_core::concurrency::blocked;
 use petunia_remote::opendal;
 
 /// A store rooted *inside* the URL's path, so every key the reader asks for
@@ -57,7 +58,7 @@ struct OpendalSyncStore {
 
 impl petunia_zarr::Store for OpendalSyncStore {
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
-        match self.op.read(key) {
+        match blocked(|| self.op.read(key)) {
             Ok(buf) => Ok(Some(buf.to_vec())),
             Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(map_opendal(key, e)),
@@ -65,7 +66,7 @@ impl petunia_zarr::Store for OpendalSyncStore {
     }
 
     fn size(&self, key: &str) -> Result<Option<u64>> {
-        match self.op.stat(key) {
+        match blocked(|| self.op.stat(key)) {
             Ok(meta) => Ok(Some(meta.content_length())),
             Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(map_opendal(key, e)),
@@ -82,7 +83,7 @@ impl petunia_zarr::Store for OpendalSyncStore {
             };
         };
         let opts = opendal::options::ReadOptions { range: (start..start + len).into(), ..Default::default() };
-        match self.op.read_options(key, opts) {
+        match blocked(|| self.op.read_options(key, opts)) {
             Ok(buf) => {
                 let bytes = buf.to_vec();
                 if bytes.len() as u64 != len {

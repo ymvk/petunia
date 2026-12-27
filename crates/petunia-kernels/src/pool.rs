@@ -44,7 +44,22 @@
 //! happens and raised again in the caller once every other piece has
 //! finished. The calling thread always takes pieces itself, so the work is
 //! done even when every pool thread is busy, as when `f` splits work of its
-//! own in turn, or in a child process forked without the pool's threads.
+//! own in turn.
+//!
+//! The pool keeps a thread for every core but the caller's, or as many as the
+//! widest call yet asked for when that is more, so callers side by side share
+//! those threads and do not each start their own. A thread that only waits,
+//! for a value another thread builds or for an answer from the network, says
+//! so with [`blocked`], and another thread may take its place meanwhile. A
+//! process forked from this one has none of the pool's threads, and starts a
+//! pool of its own at its first call.
+//!
+//! Calls inside a call each bring a budget of their own, which adds up to
+//! more threads than the outer call was allowed unless the budget is divided
+//! among them, and a divided one leaves threads idle once the short pieces
+//! are done. [`team`] gives the calls made inside it one limit between them.
+//! Every nested call can then be offered the whole budget, and a thread that
+//! has no piece of the outer call left joins whichever nested call still has.
 //!
 //! A thread that was called keeps looking for work a while before it sleeps,
 //! whether it found a piece left or not, and so does a caller waiting for its
@@ -63,17 +78,18 @@
 #![allow(unsafe_code)]
 
 use std::any::Any;
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ops::Range;
 use std::panic::{self, AssertUnwindSafe};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-/// The most threads the pool keeps.
+/// The most threads the pool keeps, however wide the calls are.
 const MAX_THREADS: usize = 256;
 
 /// How long a pool thread that ran a piece keeps looking for work before it
@@ -142,8 +158,14 @@ struct Job {
     /// Pool threads that may still join, besides the caller. Written only
     /// with the queue locked.
     seats: CachePadded<AtomicUsize>,
-    /// True while this job sits in `QUEUE.jobs`. Lets `EndOnDrop` skip locking
-    /// the global queue once `Queue::seat` has already popped the job.
+    /// The team the call was made in, whose limit holds for this job too.
+    team: Option<Arc<Team>>,
+    /// Whether the call was made by a piece of another of the team's jobs. A
+    /// thread that joins such a job is counted into the team then. The seats
+    /// of the others are counted from the start.
+    nested: bool,
+    /// True while this job sits in `Queue::jobs`. Lets `EndOnDrop` skip locking
+    /// the queue once `Queue::seat` has already popped the job.
     queued: AtomicBool,
     /// Set by the caller before blocking on `finished`, so the finishing worker
     /// skips locking `done` when the caller is still running or lingering.
@@ -173,12 +195,14 @@ impl Job {
     ///
     /// `ctx` must remain valid for shared reads by `drive` until `left`
     /// reaches zero. A job whose pieces have all finished may outlive `ctx`.
+    #[allow(clippy::too_many_arguments)]
     unsafe fn new(
         len: usize,
         align: usize,
         least: usize,
         shares: usize,
         seats: usize,
+        place: Option<&Place>,
         ctx: *const (),
         drive: DriveFn,
     ) -> Arc<Job> {
@@ -192,6 +216,8 @@ impl Job {
             next: CachePadded(AtomicUsize::new(0)),
             left: CachePadded(AtomicUsize::new(len)),
             seats: CachePadded(AtomicUsize::new(seats)),
+            team: place.map(|p| Arc::clone(&p.team)),
+            nested: place.is_some_and(|p| p.in_piece),
             queued: AtomicBool::new(false),
             waiter_sleeping: AtomicBool::new(false),
             panicked: AtomicBool::new(false),
@@ -199,6 +225,17 @@ impl Job {
             done: Mutex::new(false),
             finished: Condvar::new(),
         })
+    }
+
+    /// The team a thread is counted into when it takes a seat at this job.
+    fn joins(&self) -> Option<&Arc<Team>> {
+        self.team.as_ref().filter(|_| self.nested)
+    }
+
+    /// Whether every piece has finished. True makes their writes visible.
+    fn ended(&self) -> bool {
+        // Acquire pairs with the pieces' subtractions from `left`.
+        self.left.0.load(Ordering::Acquire) == 0
     }
 
     /// The work no thread has claimed yet.
@@ -320,9 +357,7 @@ impl Job {
     }
 
     fn wait(&self) {
-        // Acquire pairs with the pieces' subtractions from `left`, so a zero
-        // seen here makes every piece's writes visible, as `done` does below.
-        if linger(|| self.left.0.load(Ordering::Acquire) == 0) {
+        if linger(|| self.ended()) {
             return;
         }
         let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
@@ -332,6 +367,162 @@ impl Job {
         // or that piece sees the flag and sets `done`.
         while !*done && self.left.0.load(Ordering::SeqCst) != 0 {
             done = self.finished.wait(done).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+/// The threads of one [`team`] call.
+///
+/// Every idle thread asks for the queue's lock at once when work comes, and
+/// the ones that wait too long for it fall asleep. Counting each thread as it
+/// joined was enough for that, and a read of 40 us took 5 longer. So the seats
+/// of a job made outside every piece are counted when it is queued, and a
+/// thread that takes one changes nothing here. The team has no other work
+/// then, so there is room for them.
+struct Team {
+    /// How many may be at the team's jobs at once, the thread that made the
+    /// team among them.
+    limit: usize,
+    /// How many are, or have a seat kept for them. The thread that made the
+    /// team is one throughout.
+    members: AtomicUsize,
+    /// How many of its nested jobs are on the queue.
+    queued: AtomicUsize,
+    /// Members one pass of [`Queue::short_of_threads`] has found work for.
+    wanted: AtomicUsize,
+}
+
+impl Team {
+    /// How many more threads may join.
+    fn room(&self) -> usize {
+        self.limit.saturating_sub(self.members.load(Ordering::Relaxed))
+    }
+}
+
+/// The team this thread works in.
+#[derive(Clone)]
+struct Place {
+    team: Arc<Team>,
+    /// Whether the thread is running a piece of one of the team's jobs. Only
+    /// the thread that made the team is ever outside one.
+    in_piece: bool,
+}
+
+thread_local! {
+    static PLACE: RefCell<Option<Place>> = const { RefCell::new(None) };
+}
+
+fn place() -> Option<Place> {
+    PLACE.try_with(|p| p.borrow().clone()).unwrap_or(None)
+}
+
+/// This thread's place as it was, put back when dropped.
+struct PutBack(Option<Place>);
+
+impl PutBack {
+    /// Work in `team` until the guard is dropped.
+    fn after(team: &Arc<Team>, in_piece: bool) -> Self {
+        let place = Place { team: Arc::clone(team), in_piece };
+        PutBack(PLACE.try_with(|p| p.replace(Some(place))).unwrap_or(None))
+    }
+}
+
+impl Drop for PutBack {
+    fn drop(&mut self) {
+        let was = self.0.take();
+        let _ = PLACE.try_with(|p| p.replace(was));
+    }
+}
+
+/// Run `f`, whose calls to the pool, and the calls their pieces make in turn,
+/// use at most `limit` threads between them, this one among them.
+///
+/// A call that is one of several inside another can then be given the whole
+/// limit as its budget. While every thread is busy with pieces of the outer
+/// call it runs on the thread that made it, and as they run out of those they
+/// come to help. Dividing the budget among the inner calls instead leaves
+/// every thread idle that finishes its share before the longest one.
+///
+/// The limit is on threads at work. A thread that waits inside [`blocked`]
+/// does not count. Inside another team this one adds nothing, and the outer
+/// one's limit holds.
+///
+/// ```
+/// use petunia_kernels::pool::{for_units, team};
+/// use std::sync::atomic::{AtomicUsize, Ordering};
+///
+/// // Three tiles of a hundred blocks each, on eight threads in all. Once a
+/// // tile is done its thread helps with the blocks of another.
+/// let blocks = AtomicUsize::new(0);
+/// team(8, || {
+///     for_units(3, 8, |_tile| {
+///         for_units(100, 8, |_block| {
+///             blocks.fetch_add(1, Ordering::Relaxed);
+///         });
+///     });
+/// });
+/// assert_eq!(blocks.load(Ordering::Relaxed), 300);
+/// ```
+pub fn team<R>(limit: usize, f: impl FnOnce() -> R) -> R {
+    if limit <= 1 || place().is_some() {
+        return f();
+    }
+    let team = Arc::new(Team {
+        limit,
+        members: AtomicUsize::new(1),
+        queued: AtomicUsize::new(0),
+        wanted: AtomicUsize::new(0),
+    });
+    let _back = PutBack::after(&team, false);
+    f()
+}
+
+/// Run `f`, in which this thread only waits, for another thread or for
+/// something outside the process.
+///
+/// Meanwhile another thread may do the work this one would have. A walk whose
+/// threads all wait for one of them to decode a tile they share would
+/// otherwise leave that decode without help.
+///
+/// ```
+/// let answer = petunia_kernels::pool::blocked(|| std::thread::spawn(|| 6 * 7).join().unwrap());
+/// assert_eq!(answer, 42);
+/// ```
+pub fn blocked<R>(f: impl FnOnce() -> R) -> R {
+    let _resume = Blocked::enter();
+    f()
+}
+
+/// A thread inside [`blocked`], until dropped, and the team it works in.
+struct Blocked(Option<Arc<Team>>);
+
+impl Blocked {
+    fn enter() -> Self {
+        let team = place().map(|p| p.team);
+        let pool = pool();
+        let wakes = {
+            let mut q = pool.lock();
+            q.blocked += 1;
+            if let Some(team) = &team {
+                team.members.fetch_sub(1, Ordering::Relaxed);
+                q.give_up_seats(team);
+                q.counted();
+            }
+            q.call_threads(None, (1, usize::MAX))
+        };
+        let blocked = Blocked(team);
+        pool.wake(wakes);
+        blocked
+    }
+}
+
+impl Drop for Blocked {
+    fn drop(&mut self) {
+        let mut q = pool().lock();
+        q.blocked = q.blocked.saturating_sub(1);
+        if let Some(team) = &self.0 {
+            team.members.fetch_add(1, Ordering::Relaxed);
+            q.counted();
         }
     }
 }
@@ -377,9 +568,9 @@ impl Drop for EndOnDrop<'_> {
         // Any seat still open goes with the job. Skip the global queue lock
         // when `Queue::seat` has already popped it.
         if job.queued.load(Ordering::Acquire) {
-            let mut q = queue();
-            if job.queued.swap(false, Ordering::Relaxed) {
-                q.jobs.retain(|j| !Arc::ptr_eq(j, job));
+            let mut q = pool().lock();
+            if let Some(at) = q.jobs.iter().position(|j| Arc::ptr_eq(j, job)) {
+                q.remove(at);
                 q.counted();
             }
         }
@@ -406,6 +597,15 @@ struct Queue {
     expected: usize,
     /// Threads started that have not locked the queue for their first look.
     starting: usize,
+    /// Threads waiting inside [`blocked`], whether the pool's or a caller's.
+    blocked: usize,
+    /// The most pool threads one call has asked for.
+    widest: usize,
+    /// How many of `jobs` a thread may join, for threads looking for work
+    /// without the lock.
+    open: &'static CachePadded<AtomicUsize>,
+    /// How many of `jobs` are nested in others of a team.
+    nested: usize,
 }
 
 /// How an arriving thread calls others. The first number is how many threads
@@ -428,39 +628,113 @@ enum Called {
 }
 
 impl Queue {
-    /// A seat at the job at the front of the queue, dropping jobs with no
-    /// seat or piece left.
-    fn seat(&mut self) -> Option<Arc<Job>> {
-        while let Some(job) = self.jobs.front().cloned() {
+    /// A seat at the first job that has one, dropping jobs with no seat or
+    /// piece left. A job whose team is full is passed over, except by a
+    /// member of that team, given as `member`, who looks at no other jobs.
+    fn seat(&mut self, member: Option<&Arc<Team>>) -> Option<Arc<Job>> {
+        let mut at = 0;
+        while let Some(job) = self.jobs.get(at) {
             let seats = job.seats.0.load(Ordering::Relaxed);
-            let spent = job.unclaimed() == 0;
-            if seats <= 1 || spent {
-                self.jobs.pop_front();
-                self.counted();
-                job.queued.store(false, Ordering::Release);
-            }
-            if seats == 0 || spent {
+            let open = seats > 0 && job.unclaimed() > 0;
+            let may_join = match member {
+                Some(member) => job.team.as_ref().is_some_and(|t| Arc::ptr_eq(t, member)),
+                None => job.joins().is_none_or(|t| t.room() > 0),
+            };
+            if open && !may_join {
+                at += 1;
                 continue;
             }
-            job.seats.0.store(seats - 1, Ordering::Relaxed);
+            let job = Arc::clone(job);
+            if open {
+                job.seats.0.store(seats - 1, Ordering::Relaxed);
+            }
+            if !open || seats == 1 {
+                self.remove(at);
+            }
+            if !open {
+                self.counted();
+                continue;
+            }
+            if member.is_none() && let Some(team) = job.joins() {
+                team.members.fetch_add(1, Ordering::Relaxed);
+            }
+            if seats == 1 || job.nested {
+                self.counted();
+            }
             return Some(job);
         }
         None
     }
 
+    /// Put a job at the end of the queue.
+    fn push(&mut self, job: &Arc<Job>) {
+        if let Some(team) = &job.team {
+            if job.nested {
+                self.give_up_seats(team);
+                team.queued.fetch_add(1, Ordering::Relaxed);
+                self.nested += 1;
+            } else {
+                team.members.fetch_add(job.seats.0.load(Ordering::Relaxed), Ordering::Relaxed);
+            }
+        }
+        job.queued.store(true, Ordering::Release);
+        self.jobs.push_back(Arc::clone(job));
+        self.counted();
+    }
+
+    /// Take the team's own job off the queue once its pieces are all claimed.
+    /// The seats nobody took at it then go to the jobs nested in it.
+    fn give_up_seats(&mut self, team: &Arc<Team>) {
+        let spent = |j: &Arc<Job>| {
+            !j.nested && j.unclaimed() == 0 && j.team.as_ref().is_some_and(|t| Arc::ptr_eq(t, team))
+        };
+        if let Some(at) = self.jobs.iter().position(spent) {
+            self.remove(at);
+        }
+    }
+
+    /// Take the job at `at` off the queue, and give up the seats still open.
+    fn remove(&mut self, at: usize) {
+        if let Some(job) = self.jobs.remove(at) {
+            let open = job.seats.0.load(Ordering::Relaxed);
+            if let Some(team) = &job.team {
+                if job.nested {
+                    team.queued.fetch_sub(1, Ordering::Relaxed);
+                    self.nested -= 1;
+                } else if open > 0 {
+                    team.members.fetch_sub(open, Ordering::Relaxed);
+                }
+            }
+            job.queued.store(false, Ordering::Release);
+        }
+    }
+
     /// Whether fewer threads are on their way than the queued jobs have use
     /// for. A job has use for a thread for each seat it has open that would
-    /// find a piece, up to `per_job` of them. `seated` is the job the asking
+    /// find a piece, up to `per_job` of them, and the jobs of a team for no
+    /// more between them than it has room for. `seated` is the job the asking
     /// thread just took a seat at, where the pieces must be beyond the one
     /// that thread is about to claim.
     fn short_of_threads(&self, seated: Option<&Arc<Job>>, per_job: usize) -> bool {
         let coming = self.wakes + self.expected + self.starting;
         let mut wanted = 0;
+        if self.nested > 0 {
+            for team in self.jobs.iter().filter_map(|j| j.joins()) {
+                team.wanted.store(0, Ordering::Relaxed);
+            }
+        }
         for job in &self.jobs {
             let ahead = usize::from(seated.is_some_and(|s| Arc::ptr_eq(s, job)));
-            let cap = per_job.min(job.seats.0.load(Ordering::Relaxed));
+            let mut cap = per_job.min(job.seats.0.load(Ordering::Relaxed));
+            if let Some(team) = job.joins() {
+                cap = cap.min(team.room().saturating_sub(team.wanted.load(Ordering::Relaxed)));
+            }
             let need = (coming + 1 - wanted).min(cap);
-            wanted += job.pieces_available(ahead, need);
+            let found = job.pieces_available(ahead, need);
+            if let Some(team) = job.joins() {
+                team.wanted.fetch_add(found, Ordering::Relaxed);
+            }
+            wanted += found;
             if wanted > coming {
                 return true;
             }
@@ -486,9 +760,9 @@ impl Queue {
 
     /// Have one more thread come and look at the queue. A lingering thread
     /// that no call counts on yet comes by itself. Failing that a sleeper is
-    /// woken, and failing that a thread is started, since every thread there
-    /// is has work, as when the work is itself a piece of a call that fills
-    /// the pool.
+    /// woken, and failing that a thread is started, unless the pool has all
+    /// it may ([`Queue::most_threads`]). The threads at work then come once
+    /// they are done with their own.
     fn call(&mut self) -> Called {
         if self.lingering > self.expected {
             self.expected += 1;
@@ -500,12 +774,12 @@ impl Queue {
             tally::wake();
             return Called::Wake;
         }
-        if self.threads < MAX_THREADS {
+        if self.threads < self.most_threads() {
             let slot = self.threads;
             // A start that panics is a start that failed, so no panic leaves
             // here with the queue locked.
             let spawned = panic::catch_unwind(|| {
-                std::thread::Builder::new().name(format!("petunia-pool-{slot}")).spawn(move || serve(slot)).is_ok()
+                std::thread::Builder::new().name(format!("petunia-pool-{slot}")).spawn(move || serve(pool(), slot)).is_ok()
             });
             if matches!(spawned, Ok(true)) {
                 self.threads += 1;
@@ -518,27 +792,179 @@ impl Queue {
         Called::Nobody
     }
 
-    /// Publish the queue's length for threads looking for work without the lock.
+    /// How many threads the pool may have. A core for each and one for a
+    /// caller, or the most a call asked for, since one may want more threads
+    /// than cores to wait on the network with. A thread that waits needs no
+    /// core, so another may be started for it.
+    fn most_threads(&self) -> usize {
+        (cores() - 1).max(self.widest).saturating_add(self.blocked).min(MAX_THREADS)
+    }
+
+    /// Publish how many jobs a thread may join.
     fn counted(&self) {
-        QUEUED.store(self.jobs.len(), Ordering::Relaxed);
+        let open = if self.nested == 0 {
+            self.jobs.len()
+        } else {
+            self.jobs.iter().filter(|j| j.joins().is_none_or(|t| t.room() > 0)).count()
+        };
+        self.open.0.store(open, Ordering::Relaxed);
     }
 }
 
-static QUEUE: Mutex<Queue> = Mutex::new(Queue {
-    jobs: VecDeque::new(),
-    threads: 0,
-    sleeping: 0,
-    wakes: 0,
-    lingering: 0,
-    expected: 0,
-    starting: 0,
-});
-static READY: Condvar = Condvar::new();
-/// The queue's length as of its last change, read by lingering threads.
-static QUEUED: AtomicUsize = AtomicUsize::new(0);
+/// The cores this process may run on, at least one, asked of the system once.
+/// On Linux the answer comes from reading the process's control groups, a
+/// dozen system calls.
+pub fn cores() -> usize {
+    static CORES: OnceLock<usize> = OnceLock::new();
+    *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+}
 
-fn queue() -> MutexGuard<'static, Queue> {
-    QUEUE.lock().unwrap_or_else(PoisonError::into_inner)
+/// What the callers and the pool's threads share.
+struct Pool {
+    queue: Mutex<Queue>,
+    /// Told when a sleeping thread is to wake.
+    ready: Condvar,
+    /// How many jobs a thread may join as of the queue's last change. Threads
+    /// that linger read it over and over, so it is away from the lock.
+    open: &'static CachePadded<AtomicUsize>,
+}
+
+impl Pool {
+    fn new() -> Self {
+        let open: &'static CachePadded<AtomicUsize> = Box::leak(Box::new(CachePadded(AtomicUsize::new(0))));
+        let queue = Queue {
+            jobs: VecDeque::new(),
+            threads: 0,
+            sleeping: 0,
+            wakes: 0,
+            lingering: 0,
+            expected: 0,
+            starting: 0,
+            blocked: 0,
+            widest: 0,
+            open,
+            nested: 0,
+        };
+        Pool { queue: Mutex::new(queue), ready: Condvar::new(), open }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn wake(&self, sleepers: usize) {
+        for _ in 0..sleepers {
+            self.ready.notify_one();
+        }
+    }
+}
+
+/// The process's pool, null until its first call. One is never freed.
+static POOL: AtomicPtr<Pool> = AtomicPtr::new(std::ptr::null_mut());
+
+fn pool() -> &'static Pool {
+    let at = POOL.load(Ordering::Acquire);
+    if at.is_null() {
+        return first_pool();
+    }
+    // SAFETY: `POOL` holds null or a pointer from `Box::into_raw` below that
+    // is never freed.
+    unsafe { &*at }
+}
+
+#[cold]
+fn first_pool() -> &'static Pool {
+    fork::forget_the_pool_in_a_child();
+    let new = Box::into_raw(Box::new(Pool::new()));
+    match POOL.compare_exchange(std::ptr::null_mut(), new, Ordering::AcqRel, Ordering::Acquire) {
+        // SAFETY: `new` came from `Box::into_raw` and is never freed.
+        Ok(_) => unsafe { &*new },
+        Err(first) => {
+            // SAFETY: `new` came from `Box::into_raw` just above, and nobody
+            // else has seen it.
+            drop(unsafe { Box::from_raw(new) });
+            // SAFETY: as in `pool`.
+            unsafe { &*first }
+        }
+    }
+}
+
+/// A forked process has only the thread that forked. Its copy of the pool
+/// counts threads that do not exist, so work waits on them or runs on one
+/// thread, and the queue may have been copied while locked, which hangs. The
+/// child therefore drops its reference to that copy, and the next call makes
+/// a new one.
+///
+/// Rust's own library takes a lock in every thread it starts, and a child
+/// copied while one is held can never start a thread. A fork therefore waits
+/// for the pool's threads that are starting, and none is started until it is
+/// over. Threads the rest of the program starts are out of reach here.
+#[cfg(all(unix, not(miri)))]
+mod fork {
+    use super::{Ordering, POOL, Pool, Queue};
+    use std::cell::Cell;
+    use std::ffi::c_int;
+    use std::sync::{MutexGuard, Once};
+
+    type Handler = Option<unsafe extern "C" fn()>;
+
+    unsafe extern "C" {
+        /// POSIX. In the C library of every Unix that Rust's own library links.
+        fn pthread_atfork(prepare: Handler, parent: Handler, child: Handler) -> c_int;
+    }
+
+    thread_local! {
+        /// The queue's lock, held by a thread that forks from before the fork
+        /// until after it.
+        static HELD: Cell<Option<MutexGuard<'static, Queue>>> = const { Cell::new(None) };
+    }
+
+    unsafe extern "C" fn before() {
+        let at = POOL.load(Ordering::Acquire);
+        if at.is_null() {
+            return;
+        }
+        // SAFETY: as in `super::pool`.
+        let pool: &'static Pool = unsafe { &*at };
+        let queue = loop {
+            // A thread starts with the queue locked, and locks it itself once
+            // it has started.
+            let queue = pool.lock();
+            if queue.starting == 0 {
+                break queue;
+            }
+            drop(queue);
+            std::thread::yield_now();
+        };
+        let _ = HELD.try_with(|held| held.set(Some(queue)));
+    }
+
+    unsafe extern "C" fn in_parent() {
+        let _ = HELD.try_with(|held| drop(held.take()));
+    }
+
+    /// Only stores, which are safe in a child of a process with several
+    /// threads, where little else is. The lock goes with the pool and is not
+    /// released.
+    unsafe extern "C" fn in_child() {
+        let _ = HELD.try_with(|held| std::mem::forget(held.take()));
+        POOL.store(std::ptr::null_mut(), Ordering::Release);
+    }
+
+    pub(super) fn forget_the_pool_in_a_child() {
+        static ONCE: Once = Once::new();
+        // SAFETY: the handlers take and return nothing and do not unwind, as
+        // `pthread_atfork` asks. A failure, for want of memory, leaves a
+        // child with the copy it had.
+        ONCE.call_once(|| {
+            let _ = unsafe { pthread_atfork(Some(before), Some(in_parent), Some(in_child)) };
+        });
+    }
+}
+
+#[cfg(not(all(unix, not(miri))))]
+mod fork {
+    pub(super) fn forget_the_pool_in_a_child() {}
 }
 
 /// A pool thread's life. It takes a seat at the job at the front of the
@@ -546,22 +972,32 @@ fn queue() -> MutexGuard<'static, Queue> {
 /// job, and looks for the next. When it finds none it lingers before it
 /// sleeps if it ran a piece or was called since it last lingered, and sleeps
 /// at once if not.
-fn serve(slot: usize) {
+fn serve(pool: &'static Pool, slot: usize) {
     tally::enter(slot);
     let mut started = false;
     // A thread starts because a job called it, as a woken thread does.
     let mut called = true;
     let mut worked = false;
     let mut deadline: Option<Instant> = None;
+    let mut team: Option<Arc<Team>> = None;
+    let open = &pool.open.0;
     loop {
+        // The last job had no more pieces, so this thread leaves its team.
+        let left = team.take().is_some_and(|team| {
+            team.members.fetch_sub(1, Ordering::Relaxed);
+            true
+        });
         let (job, wakes) = {
-            let mut q = queue();
+            let mut q = pool.lock();
             if !started {
                 started = true;
                 q.starting -= 1;
             }
+            if left && q.nested > 0 {
+                q.counted();
+            }
             let job = loop {
-                if let Some(job) = q.seat() {
+                if let Some(job) = q.seat(None) {
                     deadline = None;
                     break job;
                 }
@@ -581,8 +1017,8 @@ fn serve(slot: usize) {
                     if Instant::now() < until {
                         q.lingering += 1;
                         drop(q);
-                        let saw_work = linger_until(until, || QUEUED.load(Ordering::Relaxed) > 0);
-                        q = queue();
+                        let saw_work = linger_until(until, || open.load(Ordering::Relaxed) > 0);
+                        q = pool.lock();
                         // This thread now looks at the queue, which is what a
                         // call that counted on a lingering thread waits for.
                         q.lingering -= 1;
@@ -599,7 +1035,7 @@ fn serve(slot: usize) {
                 // woken with no call to take sleeps on.
                 q.sleeping += 1;
                 loop {
-                    q = READY.wait(q).unwrap_or_else(PoisonError::into_inner);
+                    q = pool.ready.wait(q).unwrap_or_else(PoisonError::into_inner);
                     if q.wakes > 0 {
                         break;
                     }
@@ -610,11 +1046,13 @@ fn serve(slot: usize) {
             let wakes = q.call_threads(Some(&job), ARRIVAL);
             (job, wakes)
         };
-        for _ in 0..wakes {
-            READY.notify_one();
-        }
-        worked = job.work();
+        pool.wake(wakes);
+        worked = {
+            let _back = job.team.as_ref().map(|team| PutBack::after(team, true));
+            job.work()
+        };
         called &= !worked;
+        team = job.team.clone();
     }
 }
 
@@ -1072,7 +1510,8 @@ pub fn for_range_into_each<T: Send>(
 
 /// Rows of a buffer for one unit of [`for_units_into_blocks`] to fill. The
 /// block is `rows` runs of `run` bytes, the first at byte `at` and each one
-/// the call's stride after the last.
+/// the call's stride after the last. In a buffer of another type all three
+/// count its elements.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Block {
     /// Where the first run starts in the buffer.
@@ -1212,26 +1651,27 @@ pub fn for_units_into_blocks(
     true
 }
 
-/// One strided rectangular block of a borrowed byte buffer.
-pub struct BlockMut<'a> {
-    base: *mut u8,
+/// One strided rectangular block of a borrowed buffer, of bytes unless `T`
+/// says otherwise.
+pub struct BlockMut<'a, T = u8> {
+    base: *mut T,
     stride: usize,
     run: usize,
     rows: usize,
-    lent: PhantomData<&'a mut [u8]>,
+    lent: PhantomData<&'a mut [T]>,
 }
 
 /// Iterator over the rows of a [`BlockMut`].
-pub struct BlockRowsMut<'a> {
-    ptr: *mut u8,
+pub struct BlockRowsMut<'a, T = u8> {
+    ptr: *mut T,
     stride: usize,
     run: usize,
     left: usize,
-    lent: PhantomData<&'a mut [u8]>,
+    lent: PhantomData<&'a mut [T]>,
 }
 
-impl<'a> Iterator for BlockRowsMut<'a> {
-    type Item = &'a mut [u8];
+impl<'a, T> Iterator for BlockRowsMut<'a, T> {
+    type Item = &'a mut [T];
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
@@ -1257,9 +1697,9 @@ impl<'a> Iterator for BlockRowsMut<'a> {
     }
 }
 
-impl ExactSizeIterator for BlockRowsMut<'_> {}
+impl<T> ExactSizeIterator for BlockRowsMut<'_, T> {}
 
-impl<'a> BlockMut<'a> {
+impl<'a, T> BlockMut<'a, T> {
     /// An empty block with zero rows.
     pub fn empty() -> Self {
         BlockMut {
@@ -1273,7 +1713,7 @@ impl<'a> BlockMut<'a> {
 
     /// Borrow one rectangular [`Block`] out of `buf`, returning `None` when
     /// the block does not fit inside `buf` at `stride`.
-    pub fn from_rect(buf: &'a mut [u8], stride: usize, block: Block) -> Option<Self> {
+    pub fn from_rect(buf: &'a mut [T], stride: usize, block: Block) -> Option<Self> {
         if block.rows == 0 || block.run == 0 {
             return Some(BlockMut {
                 base: NonNull::dangling().as_ptr(),
@@ -1312,7 +1752,7 @@ impl<'a> BlockMut<'a> {
 
     /// Iterate the block's rows mutably from top to bottom.
     #[inline]
-    pub fn rows_mut(&mut self) -> BlockRowsMut<'_> {
+    pub fn rows_mut(&mut self) -> BlockRowsMut<'_, T> {
         BlockRowsMut {
             ptr: self.base,
             stride: self.stride,
@@ -1323,7 +1763,7 @@ impl<'a> BlockMut<'a> {
     }
 
     /// Materialize the block's rows as a `Vec` of mutable slices.
-    pub fn into_mut_slices(self) -> Vec<&'a mut [u8]> {
+    pub fn into_mut_slices(self) -> Vec<&'a mut [T]> {
         let mut out = Vec::with_capacity(self.rows);
         if self.run == 0 {
             return out;
@@ -1339,11 +1779,21 @@ impl<'a> BlockMut<'a> {
     }
 }
 
-/// Whether every block in `blocks` fits within a `len`-byte buffer at `stride`
-/// and no two non-empty blocks share a byte.
+/// Whether every block in `blocks` fits within a buffer of `len` elements at
+/// `stride` and no two non-empty blocks share one.
 fn rect_blocks_fit(len: usize, stride: usize, blocks: &[Block]) -> bool {
-    let mut rects: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(blocks.len());
-    for b in blocks.iter().filter(|b| b.run > 0 && b.rows > 0) {
+    areas_fit(&[(len, stride)], blocks.iter().map(|&b| (0, b)))
+}
+
+/// Whether every block lies within the buffer it is paired with, and no two
+/// non-empty blocks of one buffer share an element. `sizes` gives each
+/// buffer's length and stride.
+fn areas_fit(sizes: &[(usize, usize)], areas: impl ExactSizeIterator<Item = (usize, Block)>) -> bool {
+    let mut rects: Vec<(usize, usize, usize, usize, usize)> = Vec::with_capacity(areas.len());
+    for (buf, b) in areas.filter(|(_, b)| b.run > 0 && b.rows > 0) {
+        let Some(&(len, stride)) = sizes.get(buf) else {
+            return false;
+        };
         if stride == 0 {
             return false;
         }
@@ -1355,12 +1805,12 @@ fn rect_blocks_fit(len: usize, stride: usize, blocks: &[Block]) -> bool {
         if col_end > stride || last.is_none_or(|last| last > len) {
             return false;
         }
-        rects.push((row, row_end, col, col_end));
+        rects.push((buf, row, row_end, col, col_end));
     }
     rects.sort_unstable();
     for (i, a) in rects.iter().enumerate() {
-        for b in rects[i + 1..].iter().take_while(|b| b.0 < a.1) {
-            if b.2 < a.3 && a.2 < b.3 {
+        for b in rects[i + 1..].iter().take_while(|b| b.0 == a.0 && b.1 < a.2) {
+            if b.3 < a.4 && a.3 < b.4 {
                 return false;
             }
         }
@@ -1425,6 +1875,90 @@ pub fn for_units_into_rect_blocks(
     true
 }
 
+/// The blocks of several buffers that one unit of [`for_units_into_areas`]
+/// fills.
+pub struct Areas<'a, T> {
+    bufs: &'a [(LentBuffer<T>, usize)],
+    areas: &'a [(usize, Block)],
+}
+
+/// One buffer [`for_units_into_areas`] lends, for the threads of the call.
+struct LentBuffer<T>(*mut T);
+
+// SAFETY: the pointer is only used to make `&mut [T]` of blocks that no two
+// units share, which sends nothing but `T` to the threads.
+unsafe impl<T: Send> Sync for LentBuffer<T> {}
+
+impl<T> Areas<'_, T> {
+    /// The unit's block `k`, in the order they were given.
+    ///
+    /// # Panics
+    ///
+    /// When the unit has no block `k`.
+    pub fn block(&mut self, k: usize) -> BlockMut<'_, T> {
+        let (buf, b) = self.areas[k];
+        if b.run == 0 || b.rows == 0 {
+            return BlockMut::empty();
+        }
+        let (base, stride) = &self.bufs[buf];
+        // SAFETY: `areas_fit` found the block inside its buffer and apart
+        // from every other, and each unit runs once. The buffers stay
+        // borrowed for the whole call, and `self` for as long as the block.
+        BlockMut { base: unsafe { base.0.add(b.at) }, stride: *stride, run: b.run, rows: b.rows, lent: PhantomData }
+    }
+}
+
+/// [`for_units_with`] over several buffers the units fill between them, each
+/// unit lent its own blocks.
+///
+/// `bufs` gives every buffer with the length of its rows, and `areas` every
+/// block with the buffer it is in. Unit `u` is lent the `per_unit` blocks from
+/// `u * per_unit` on, or what is left of them. `f(state, u, blocks)` runs for
+/// every unit on up to `budget` threads, and the states come back.
+///
+/// Returns `None`, without calling `f`, when a block reaches outside its
+/// buffer or past the end of its row, or when two blocks share an element.
+///
+/// # Panics
+///
+/// When a call of `f` or of `init` panics, as [`for_units_with`] does.
+///
+/// ```
+/// use petunia_kernels::pool::{for_units_into_areas, Block};
+///
+/// // Two buffers, the first filled as a left and a right half.
+/// let (mut a, mut b) = (vec![0i32; 8], vec![0i32; 3]);
+/// let half = |at| Block { at, run: 2, rows: 2 };
+/// let areas = [(0, half(0)), (0, half(2)), (1, Block { at: 0, run: 3, rows: 1 })];
+/// let bufs = &mut [(a.as_mut_slice(), 4), (b.as_mut_slice(), 3)];
+/// let done = for_units_into_areas(bufs, &areas, 1, 4, || (), |(), u, blocks| {
+///     blocks.block(0).rows_mut().for_each(|row| row.fill(u as i32 + 1));
+/// });
+/// assert!(done.is_some());
+/// assert_eq!((a, b), (vec![1, 1, 2, 2, 1, 1, 2, 2], vec![3; 3]));
+/// ```
+pub fn for_units_into_areas<T: Send, S: Send>(
+    bufs: &mut [(&mut [T], usize)],
+    areas: &[(usize, Block)],
+    per_unit: usize,
+    budget: usize,
+    init: impl Fn() -> S + Sync,
+    f: impl Fn(&mut S, usize, &mut Areas<'_, T>) + Sync,
+) -> Option<Vec<S>> {
+    let sizes: Vec<(usize, usize)> = bufs.iter().map(|(buf, stride)| (buf.len(), *stride)).collect();
+    if !areas_fit(&sizes, areas.iter().copied()) {
+        return None;
+    }
+    let lent: Vec<(LentBuffer<T>, usize)> =
+        bufs.iter_mut().map(|(buf, stride)| (LentBuffer(buf.as_mut_ptr()), *stride)).collect();
+    let per_unit = per_unit.max(1);
+    let units = areas.len().div_ceil(per_unit);
+    Some(for_units_with(units, budget, init, |state, u| {
+        let own = &areas[u * per_unit..areas.len().min((u + 1) * per_unit)];
+        f(state, u, &mut Areas { bufs: &lent, areas: own });
+    }))
+}
+
 fn drive_piece<F: Fn(Range<usize>) + Sync>(ctx: *const (), job: &Job, first: Range<usize>) -> usize {
     // SAFETY: `ctx` points to a live `F` while `left > 0`.
     let f = unsafe { &*ctx.cast::<F>() };
@@ -1470,28 +2004,45 @@ fn run_driver(
     ctx: *const (),
     drive: DriveFn,
 ) {
+    let place = place();
+    // The thread that made the team is one of its limit.
+    let helpers = match &place {
+        Some(place) if !place.in_piece => helpers.min(place.team.limit - 1),
+        _ => helpers,
+    };
     // SAFETY: `ctx` is borrowed for the whole of this function, which leaves,
     // by return or by panic, only once `EndOnDrop` below has seen `left` at
     // zero. The guard is made before the job is pushed, and until the push no
     // other thread has the job.
-    let job = unsafe { Job::new(len, align, least, shares, helpers, ctx, drive) };
+    let job = unsafe { Job::new(len, align, least, shares, helpers, place.as_ref(), ctx, drive) };
     let end = EndOnDrop(&job);
     let began = tally::job();
+    let pool = pool();
     let wakes = {
-        let mut q = queue();
-        job.queued.store(true, Ordering::Release);
-        q.jobs.push_back(Arc::clone(&job));
-        q.counted();
+        let mut q = pool.lock();
+        q.widest = q.widest.max(helpers);
+        q.push(&job);
         // One thread is called for this job, unless one is on its way that
         // no other job has a piece for, or the piece this thread is about to
         // claim is the only one. The threads that come call the rest, each
         // when it finds pieces left for others.
         q.call_threads(Some(&job), (1, usize::MAX))
     };
-    for _ in 0..wakes {
-        READY.notify_one();
+    pool.wake(wakes);
+    match &place {
+        None => {
+            job.work();
+        }
+        Some(place) => {
+            {
+                let _back = PutBack::after(&place.team, true);
+                job.work();
+            }
+            if !place.in_piece {
+                help_team(pool, &job, &place.team);
+            }
+        }
     }
-    job.work();
     drop(end);
     // Every piece has finished.
     tally::job_done(began);
@@ -1499,6 +2050,29 @@ fn run_driver(
         && let Some(p) = job.panic.lock().unwrap_or_else(PoisonError::into_inner).take()
     {
         panic::resume_unwind(p);
+    }
+}
+
+/// Run pieces of the team's other jobs while the last pieces of `job` finish.
+///
+/// Only the thread that made the team does this, between pieces. The other
+/// jobs were made by pieces of this one, so each piece run here is part of
+/// what `job` waits for, and helping never holds it up. A thread waiting
+/// inside a piece must not do the same. It may hold a borrow or a lock that a
+/// piece of the job it joined would want.
+fn help_team(pool: &Pool, job: &Job, team: &Arc<Team>) {
+    let mut until = Instant::now() + LINGER;
+    while linger_until(until, || job.ended() || team.queued.load(Ordering::Relaxed) > 0) && !job.ended() {
+        let (other, wakes) = {
+            let mut q = pool.lock();
+            let Some(other) = q.seat(Some(team)) else { continue };
+            let wakes = q.call_threads(Some(&other), ARRIVAL);
+            (other, wakes)
+        };
+        pool.wake(wakes);
+        let _back = PutBack::after(team, true);
+        other.work();
+        until = Instant::now() + LINGER;
     }
 }
 
@@ -1629,17 +2203,17 @@ mod tests {
 
     /// Held shared by every test, and alone by a test that needs the pool to
     /// itself, since the tests of one process share the pool.
-    static POOL: RwLock<()> = RwLock::new(());
+    static TESTS: RwLock<()> = RwLock::new(());
 
     fn busy() -> RwLockReadGuard<'static, ()> {
-        POOL.read().unwrap_or_else(PoisonError::into_inner)
+        TESTS.read().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The pool to this test alone, once every thread of it is asleep with
     /// nothing left over in the queue's counts. A count that stuck would
     /// keep this from ever holding, which fails the test.
     fn quiet() -> RwLockWriteGuard<'static, ()> {
-        let alone = POOL.write().unwrap_or_else(PoisonError::into_inner);
+        let alone = TESTS.write().unwrap_or_else(PoisonError::into_inner);
         settle();
         alone
     }
@@ -1647,18 +2221,21 @@ mod tests {
     fn settle() {
         let mut last = String::new();
         for _ in 0..5000 {
-            let q = queue();
-            let queued = QUEUED.load(Ordering::Relaxed);
+            let q = pool().lock();
+            let open = q.open.0.load(Ordering::Relaxed);
             let settled = q.jobs.is_empty()
-                && queued == 0
+                && open == 0
+                && q.nested == 0
+                && q.blocked == 0
                 && q.wakes == 0
                 && q.lingering == 0
                 && q.expected == 0
                 && q.starting == 0
                 && q.sleeping == q.threads;
             last = format!(
-                "jobs {} queued {queued} wakes {} lingering {} expected {} starting {} sleeping {} of {}",
+                "jobs {} open {open} blocked {} wakes {} lingering {} expected {} starting {} sleeping {} of {}",
                 q.jobs.len(),
+                q.blocked,
                 q.wakes,
                 q.lingering,
                 q.expected,
@@ -1692,7 +2269,11 @@ mod tests {
         let least = grain.least.max(1).div_ceil(align).saturating_mul(align);
         // SAFETY: every test that uses this keeps `f` alive while it runs
         // pieces, and says so where it lets `f` go first.
-        unsafe { Job::new(len, align, least, shares, 0, (f as *const F).cast(), drive_piece::<F>) }
+        unsafe { Job::new(len, align, least, shares, 0, None, (f as *const F).cast(), drive_piece::<F>) }
+    }
+
+    fn drive_piece_of<F: Fn(Range<usize>) + Sync>(_: &F) -> DriveFn {
+        drive_piece::<F>
     }
 
     /// Check one piece of `0..len` against the grain, and count its elements.
@@ -1938,7 +2519,7 @@ mod tests {
 
     #[test]
     fn work_that_lasts_gathers_every_thread() {
-        let _busy = busy();
+        let _alone = quiet();
         // Each unit waits until six threads hold one, which only happens if
         // the threads called one after another all arrive.
         let all = Barrier::new(6);
@@ -2006,15 +2587,192 @@ mod tests {
 
     #[test]
     fn nested_calls_get_threads_of_their_own() {
-        let _busy = busy();
+        let _alone = quiet();
         // Two outer calls each wait until their inner calls have run on two
-        // threads at once, which needs four threads besides the caller's.
+        // threads at once, which needs three threads besides the caller's. A
+        // call for as many lets the pool have them on a machine of any size.
+        for_units(4, 4, |_| ());
         let inner = Barrier::new(4);
         for_units(2, 2, |_| {
             for_units(2, 2, |_| {
                 inner.wait();
             });
         });
+    }
+
+    #[test]
+    fn callers_side_by_side_share_the_threads_of_one() {
+        let _alone = quiet();
+        std::thread::scope(|s| {
+            for _ in 0..rounds(12, 3) {
+                s.spawn(|| {
+                    for_units(rounds(200, 8), 4, |_| {
+                        for_units(8, 4, |_| std::thread::yield_now());
+                    })
+                });
+            }
+        });
+        let q = pool().lock();
+        assert!(q.threads <= q.most_threads(), "{} threads, at most {}", q.threads, q.most_threads());
+        assert_eq!(q.most_threads(), (cores() - 1).max(q.widest));
+    }
+
+    #[test]
+    fn a_team_never_has_more_threads_at_work_than_its_limit() {
+        let _busy = busy();
+        for (limit, outer) in [(2, 1), (3, 2), (4, 2), (4, 3), (6, 2), (3, 9)] {
+            let (inside, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            let sum = AtomicU64::new(0);
+            for round in 0..rounds(40, 2) {
+                team(limit, || {
+                    for_units(outer, limit, |i| {
+                        for_units(rounds(30, 4) + i, limit, |_| {
+                            for_range(24, Grain { align: 1, least: 6 }, limit, |piece| {
+                                enter(&inside, &most);
+                                sum.fetch_add(piece.len() as u64, Ordering::Relaxed);
+                                inside.fetch_sub(1, Ordering::SeqCst);
+                            });
+                        });
+                    });
+                });
+                if round % 8 == 0 {
+                    std::thread::sleep(LINGER * 2);
+                }
+            }
+            let calls: usize = (0..outer).map(|i| rounds(30, 4) + i).sum();
+            assert_eq!(sum.load(Ordering::Relaxed), (24 * calls * rounds(40, 2)) as u64);
+            assert!(most.load(Ordering::SeqCst) <= limit, "{} at work in a team of {limit}", most.load(Ordering::SeqCst));
+        }
+    }
+
+    /// The short piece of the outer call is done at once, and its thread and
+    /// the threads that had none all end up at the long piece's own call.
+    #[test]
+    fn a_team_brings_every_thread_to_the_last_piece() {
+        let _alone = quiet();
+        for_units(4, 4, |_| ());
+        for _ in 0..rounds(20, 1) {
+            let all = Barrier::new(4);
+            team(4, || {
+                for_units(2, 4, |i| {
+                    if i == 1 {
+                        for_units(4, 4, |_| {
+                            all.wait();
+                        });
+                    }
+                });
+            });
+        }
+    }
+
+    /// A queue no thread serves, so that nothing takes a seat but this test.
+    #[test]
+    fn seats_nobody_took_go_to_the_nested_jobs() {
+        let f = |_: Range<usize>| ();
+        let team = Arc::new(Team {
+            limit: 4,
+            members: AtomicUsize::new(1),
+            queued: AtomicUsize::new(0),
+            wanted: AtomicUsize::new(0),
+        });
+        let job = |len, seats, in_piece| {
+            let place = Place { team: Arc::clone(&team), in_piece };
+            // SAFETY: `f` outlives every job here, and none runs a piece.
+            unsafe { Job::new(len, 1, 1, 0, seats, Some(&place), (&raw const f).cast(), drive_piece_of(&f)) }
+        };
+        let pool = Pool::new();
+        let mut q = pool.lock();
+        let outer = job(4, 3, false);
+        q.push(&outer);
+        assert_eq!(team.room(), 0, "every seat of the outer job is counted");
+        assert!(q.seat(None).is_some_and(|j| Arc::ptr_eq(&j, &outer)));
+        assert_eq!(team.room(), 0);
+
+        // With a piece left, the seats stay for the threads on their way.
+        while outer.unclaimed() > 1 {
+            assert!(outer.claim().is_some());
+        }
+        let early = job(8, 3, true);
+        q.push(&early);
+        assert_eq!((team.room(), q.jobs.len(), q.nested), (0, 2, 1));
+
+        // Without one, the two nobody took are given up.
+        assert!(outer.claim().is_some());
+        let late = job(8, 3, true);
+        q.push(&late);
+        assert!(!outer.queued.load(Ordering::Relaxed));
+        assert_eq!((team.room(), q.jobs.len(), q.nested), (2, 2, 2));
+        assert_eq!(pool.open.0.load(Ordering::Relaxed), 2);
+        assert!(q.seat(None).is_some() && q.seat(None).is_some());
+        assert_eq!((team.room(), pool.open.0.load(Ordering::Relaxed)), (0, 0));
+        assert!(q.seat(None).is_none(), "the team is full");
+        assert!(q.seat(Some(&team)).is_some(), "but not for the thread that made it");
+
+        while !q.jobs.is_empty() {
+            q.remove(0);
+        }
+        assert_eq!((q.nested, team.queued.load(Ordering::Relaxed)), (0, 0));
+        assert_eq!(team.members.load(Ordering::Relaxed), 4, "the maker and the three seats taken");
+    }
+
+    #[test]
+    fn a_team_inside_a_team_keeps_the_outer_limit() {
+        let _busy = busy();
+        let (inside, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        team(2, || {
+            for_units(4, 2, |_| {
+                team(8, || {
+                    for_units(rounds(200, 8), 8, |_| {
+                        enter(&inside, &most);
+                        inside.fetch_sub(1, Ordering::SeqCst);
+                    });
+                });
+            });
+        });
+        assert!(most.load(Ordering::SeqCst) <= 2);
+        assert!(place().is_none(), "the team ends with its call");
+    }
+
+    #[test]
+    fn a_panic_in_a_team_leaves_no_place_behind() {
+        let _alone = quiet();
+        for _ in 0..rounds(20, 2) {
+            let r = panic::catch_unwind(|| {
+                team(4, || for_units(3, 4, |i| for_units(9, 4, |j| assert!((i, j) != (1, 4), "one block"))))
+            });
+            assert!(r.is_err());
+            assert!(place().is_none());
+        }
+        settle();
+    }
+
+    /// Every thread of a call but one waits for that one, whose own call
+    /// still gets as many threads as it asks for, in a team or out of one.
+    #[test]
+    fn threads_that_wait_make_room_for_others() {
+        let _alone = quiet();
+        let threads = cores().max(4);
+        let walk = || {
+            let (built, ready) = (Mutex::new(false), Condvar::new());
+            let first = AtomicBool::new(true);
+            let all = Barrier::new(threads);
+            for_units(threads, threads, |_| {
+                if first.swap(false, Ordering::Relaxed) {
+                    for_units(threads, threads, |_| {
+                        all.wait();
+                    });
+                    *built.lock().unwrap() = true;
+                    ready.notify_all();
+                } else {
+                    blocked(|| drop(ready.wait_while(built.lock().unwrap(), |b| !*b).unwrap()));
+                }
+            });
+        };
+        for _ in 0..rounds(10, 1) {
+            walk();
+            team(threads, walk);
+        }
+        settle();
     }
 
     #[test]
@@ -2089,7 +2847,7 @@ mod tests {
                 });
             }
             while stop.load(Ordering::Relaxed) < 3 {
-                let q = queue();
+                let q = pool().lock();
                 assert!(q.expected <= q.lingering, "expected {} lingering {}", q.expected, q.lingering);
                 let counted = q.sleeping + q.wakes + q.lingering + q.starting;
                 assert!(counted <= q.threads, "{counted} counted of {} threads", q.threads);
@@ -2369,6 +3127,60 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn each_unit_is_lent_its_areas_of_every_buffer() {
+        let _busy = busy();
+        // Three buffers of blocks of several sizes, two blocks to a unit and
+        // so some units with a block in each of two buffers.
+        let shapes = [(12usize, 7usize), (5, 9), (8, 4)];
+        let mut areas = Vec::new();
+        for (buf, &(w, h)) in shapes.iter().enumerate() {
+            for y in (0..h).step_by(3) {
+                for x in (0..w).step_by(5) {
+                    areas.push((buf, Block { at: y * w + x, run: (w - x).min(5), rows: (h - y).min(3) }));
+                }
+            }
+        }
+        areas.push((1, Block { at: 0, run: 0, rows: 3 }));
+        for budget in [1, 2, 5] {
+            let mut bufs: Vec<Vec<u32>> = shapes.iter().map(|&(w, h)| vec![0; w * h]).collect();
+            let mut lent: Vec<(&mut [u32], usize)> =
+                bufs.iter_mut().zip(&shapes).map(|(b, s)| (b.as_mut_slice(), s.0)).collect();
+            let calls = for_units_into_areas(&mut lent, &areas, 2, budget, || 0, |calls, u, blocks| {
+                *calls += 1;
+                for (k, (_, b)) in areas.iter().skip(2 * u).take(2).enumerate() {
+                    let mut block = blocks.block(k);
+                    assert_eq!(block.len(), if b.run == 0 { 0 } else { b.rows });
+                    let mark = (2 * u + k) as u32 + 1;
+                    block.rows_mut().for_each(|row| row.iter_mut().for_each(|x| *x += mark));
+                }
+            });
+            assert_eq!(calls.unwrap().iter().sum::<usize>(), areas.len().div_ceil(2));
+            for (k, (buf, b)) in areas.iter().enumerate() {
+                for row in 0..b.rows {
+                    let run = &bufs[*buf][b.at + row * shapes[*buf].0..][..b.run];
+                    assert!(run.iter().all(|&x| x == k as u32 + 1), "block {k} on {budget}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn areas_that_do_not_fit_are_refused() {
+        let _busy = busy();
+        let block = |at, run, rows| Block { at, run, rows };
+        let refused = |areas: &[(usize, Block)]| {
+            let (mut a, mut b) = ([0u16; 12], [0u16; 6]);
+            let bufs = &mut [(a.as_mut_slice(), 4), (b.as_mut_slice(), 3)];
+            for_units_into_areas(bufs, areas, 1, 2, || (), |(), _, _| ()).is_none()
+        };
+        assert!(!refused(&[(0, block(0, 4, 3)), (1, block(0, 3, 2))]), "the same elements of two buffers");
+        assert!(refused(&[(0, block(0, 3, 2)), (1, block(0, 3, 2)), (0, block(6, 2, 1))]), "two that share an element");
+        assert!(refused(&[(1, block(0, 3, 3))]), "past the end of its buffer");
+        assert!(refused(&[(0, block(2, 3, 1))]), "past the end of its row");
+        assert!(refused(&[(2, block(0, 1, 1))]), "in no buffer");
     }
 
     #[test]

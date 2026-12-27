@@ -22,6 +22,7 @@
 //! writing it decodes differently each time.
 
 use std::cell::RefCell;
+use std::ops::{Deref, DerefMut};
 
 /// The most a thread keeps, in bytes.
 const KEEP_BYTES: usize = 8 << 20;
@@ -30,7 +31,55 @@ const KEEP_BYTES: usize = 8 << 20;
 const KEEP_COUNT: usize = 12;
 
 thread_local! {
-    static KEPT: RefCell<Vec<Vec<i32>>> = const { RefCell::new(Vec::new()) };
+    static KEPT: RefCell<Vec<Plane>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Samples from the start of a cache line on.
+///
+/// The wavelet moves 32 bytes at a time, and in a buffer that starts 16 bytes
+/// off, as an allocation may, half of those moves touch two lines. A tile walk
+/// then took 3% longer.
+#[derive(Default)]
+pub(crate) struct Plane {
+    held: Vec<i32>,
+    /// Where in `held` the samples start.
+    at: usize,
+}
+
+impl Plane {
+    /// Samples a cache line holds.
+    const LINE: usize = 64 / size_of::<i32>();
+
+    /// `n` zeros.
+    pub(crate) fn zeroed(n: usize) -> Self {
+        let held = vec![0; n + Self::LINE];
+        Plane { at: Self::first_line(&held), held }
+    }
+
+    /// Make it at least `n` long. What it holds may move.
+    fn grow(&mut self, n: usize) {
+        if self.len() < n {
+            self.held.resize(n + Self::LINE, 0);
+            self.at = Self::first_line(&self.held);
+        }
+    }
+
+    fn first_line(held: &[i32]) -> usize {
+        held.as_ptr().align_offset(64).min(Self::LINE)
+    }
+}
+
+impl Deref for Plane {
+    type Target = [i32];
+    fn deref(&self) -> &[i32] {
+        &self.held[self.at..]
+    }
+}
+
+impl DerefMut for Plane {
+    fn deref_mut(&mut self) -> &mut [i32] {
+        &mut self.held[self.at..]
+    }
 }
 
 /// A buffer at least `n` long whose first `n` elements the caller writes
@@ -39,7 +88,7 @@ thread_local! {
 /// It is the shortest kept buffer that is long enough, else the longest kept
 /// one grown to `n`, so only the part past its old length is zeroed, else a
 /// new one.
-pub(crate) fn take(n: usize) -> Vec<i32> {
+pub(crate) fn take(n: usize) -> Plane {
     let kept = KEPT
         .try_with(|k| {
             let mut k = k.try_borrow_mut().ok()?;
@@ -50,9 +99,7 @@ pub(crate) fn take(n: usize) -> Vec<i32> {
         .ok()
         .flatten();
     let mut v = kept.unwrap_or_default();
-    if v.len() < n {
-        v.resize(n, 0);
-    }
+    v.grow(n);
     #[cfg(any(debug_assertions, petunia_poison_reuse))]
     {
         use std::sync::atomic::{AtomicI32, Ordering};
@@ -65,8 +112,8 @@ pub(crate) fn take(n: usize) -> Vec<i32> {
 
 /// Keep `v` for a later [`take`] on this thread, or free it when it is larger
 /// than [`KEEP_BYTES`]. To make room, the shortest kept buffers go first.
-pub(crate) fn give(v: Vec<i32>) {
-    let bytes = |v: &Vec<i32>| v.len() * size_of::<i32>();
+pub(crate) fn give(v: Plane) {
+    let bytes = |v: &Plane| v.held.len() * size_of::<i32>();
     if v.is_empty() || bytes(&v) > KEEP_BYTES {
         return;
     }
@@ -101,7 +148,25 @@ mod tests {
     #[test]
     fn a_buffer_over_the_budget_is_not_kept() {
         give(take(KEEP_BYTES / size_of::<i32>() + 1));
-        // Nothing was kept, so this one is new and exactly as long as asked.
-        assert_eq!(take(16).len(), 16);
+        // Nothing was kept, so this one is new and no longer than one made for
+        // sixteen samples.
+        assert!(take(16).len() <= 16 + Plane::LINE);
+    }
+
+    #[test]
+    fn a_plane_starts_on_a_cache_line_however_it_was_made() {
+        let on_a_line = |p: &Plane| p.as_ptr().align_offset(64) == 0;
+        let mut kept = Vec::new();
+        for n in (0..60).map(|i| 1 + i * 37) {
+            // The small allocations between shift where the next one starts.
+            kept.push(vec![0u8; 24 + n % 5 * 16]);
+            let new = Plane::zeroed(n);
+            assert!(on_a_line(&new) && new.len() >= n, "a new plane of {n}");
+            let mut grown = take(n);
+            assert!(on_a_line(&grown) && grown.len() >= n, "a plane taken for {n}");
+            grown.grow(3 * n);
+            assert!(on_a_line(&grown) && grown.len() >= 3 * n, "a plane grown to {}", 3 * n);
+            give(grown);
+        }
     }
 }

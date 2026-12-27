@@ -1314,10 +1314,10 @@ mod tests {
         }
     }
 
-    /// A parallel walk with fewer jobs than threads gives each worker's decode
-    /// an even share of them, whether its jobs are chunks or tiles.
+    /// A parallel walk gives a decode all of its threads once fewer jobs are
+    /// left to start than there are threads, whether they are chunks or tiles.
     #[test]
-    fn a_tile_walk_shares_its_threads_among_its_jobs() {
+    fn a_tile_walk_gives_its_last_jobs_every_thread() {
         let walk = |size: u32, tile: u32, threads: usize| {
             let scan = budget_scan(size, tile);
             let seen = std::sync::Mutex::new(Vec::new());
@@ -1330,15 +1330,16 @@ mod tests {
                 })
                 .unwrap();
             let mut seen = seen.into_inner().unwrap();
-            seen.dedup();
+            seen.sort_unstable();
             seen
         };
         // One 8-px chunk cropped into four tiles, so one worker with all six threads.
-        assert_eq!(walk(8, 8, 6), [6]);
-        // Four 4-px stored tiles, so four workers with two threads each.
-        assert_eq!(walk(8, 4, 8), [2]);
-        // Sixteen tiles on eight threads, so every worker decodes alone.
-        assert_eq!(walk(16, 4, 8), [1]);
+        assert_eq!(walk(8, 8, 6), [6; 4]);
+        // Four 4-px stored tiles, so four of the eight threads have none.
+        assert_eq!(walk(8, 4, 8), [8; 4]);
+        // Sixteen tiles on eight threads. The last seven start with a thread
+        // left over, and the nine before them on one thread each.
+        assert_eq!(walk(16, 4, 8), [[1; 9].as_slice(), &[8; 7]].concat());
     }
 
     #[test]
