@@ -218,7 +218,7 @@ impl Level {
                 let rgb = self.jpeg_channels;
                 let spare = petunia_core::concurrency::inner_parallelism();
                 return with_range(&*self.source, offset, count, |bytes| {
-                    petunia_codec::jpeg::Jpeg::new(bytes, rgb, JPEG_DIM_LIMIT)
+                    petunia_codec::jpeg::Jpeg::new(bytes, rgb, tw.max(th) as usize)
                         .tables(&self.jpeg_prefix)
                         .threads(spare)
                         .decode_rect(job.src, dst)?;
@@ -383,7 +383,9 @@ impl Level {
         // (`jpeg_channels`). The quant / Huffman tables live in a shared
         // `JPEGTables` prefix.
         let rgb = self.jpeg_channels;
-        let img = petunia_codec::jpeg::Jpeg::new(tile_bytes, rgb, JPEG_DIM_LIMIT).tables(&self.jpeg_prefix).decode()?;
+        // A frame larger than the tile it fills is refused before it decodes.
+        let limit = self.info.tile_width.max(self.info.tile_height) as usize;
+        let img = petunia_codec::jpeg::Jpeg::new(tile_bytes, rgb, limit).tables(&self.jpeg_prefix).decode()?;
         // A JPEG-compressed SVS tile is expected to be 3-channel; if the level
         // declared a grayscale or RGBA layout alongside JPEG, the decoded shape
         // would contradict `c.size` and mis-stride downstream - reject cleanly.

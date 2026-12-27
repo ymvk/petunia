@@ -442,13 +442,18 @@ impl CodecChain {
         if let Some(order) = transposed {
             SCRATCH.with(|s| -> Result<()> {
                 let mut enc = s.borrow_mut();
-                enc.clear();
+                // Every byte is written, or the decode is an error.
                 enc.resize(out.len(), 0);
-                decode_bytes(&self.bytes, stored, &mut enc, budget)?;
-                if swap {
-                    swap_bytes(&mut enc, size);
+                let put = decode_bytes(&self.bytes, stored, &mut enc, budget).and_then(|()| {
+                    if swap {
+                        swap_bytes(&mut enc, size);
+                    }
+                    untranspose(&enc, out, shape, order, size)
+                });
+                if enc.capacity() > SCRATCH_KEPT {
+                    *enc = Vec::new();
                 }
-                untranspose(&enc, out, shape, order, size)
+                put
             })
         } else {
             decode_bytes(&self.bytes, stored, out, budget)?;
@@ -459,6 +464,9 @@ impl CodecChain {
         }
     }
 }
+
+/// The most bytes of [`SCRATCH`] a thread keeps for its next chunk.
+const SCRATCH_KEPT: usize = 16 << 20;
 
 thread_local! {
     /// A thread's buffer for a transposed chunk before it is put in order.
@@ -803,6 +811,25 @@ mod tests {
         assert_eq!(got, want);
         *stored.last_mut().unwrap() ^= 1;
         assert!(chain.decode(&stored, &shape, DataType::UInt16, &mut out).is_err());
+    }
+
+    #[test]
+    fn a_thread_keeps_no_more_scratch_than_its_limit() {
+        let chain = CodecChain { transpose: Some(vec![1, 0]), to_bytes: ToBytes::Bytes(None), bytes: vec![] };
+        let kept = || SCRATCH.with(|s| s.borrow().capacity());
+        let decode = |columns: usize| {
+            let stored: Vec<u8> = (0..2 * columns).map(|i| (i / 2 * 3 + i % 2) as u8).collect();
+            let mut out = vec![0; stored.len()];
+            chain.decode(&stored, &[2, columns as u64], DataType::UInt8, &mut out).unwrap();
+            let (one, two) = out.split_at(columns);
+            assert!(one.iter().zip(two).enumerate().all(|(i, (&a, &b))| a == (3 * i) as u8 && b == a.wrapping_add(1)));
+        };
+        decode(1000);
+        assert!(kept() >= 2000);
+        // A chunk smaller than the last leaves nothing of it behind.
+        decode(10);
+        decode(SCRATCH_KEPT / 2 + 1);
+        assert_eq!(kept(), 0);
     }
 
     #[test]

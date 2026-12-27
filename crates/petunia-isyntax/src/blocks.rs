@@ -257,6 +257,10 @@ impl BlockIndex {
     ) -> Result<BlockIndex> {
         let count = blocks.len();
         let top_scale = blocks.iter().map(|b| b.scale).max().unwrap_or(0);
+        // A size is divided by a power of two one past it.
+        if top_scale > 30 {
+            return Err(Error::InvalidFormat(format!("iSyntax: a codeblock of scale {top_scale}")));
+        }
         let mut bands: BTreeMap<(u32, u32, bool), Band> = BTreeMap::new();
         for b in blocks {
             let too_large = |what: &str| {
@@ -916,6 +920,37 @@ pub fn subband_index(coord: i64, scale: u32) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A level the header states and no codeblock is of has no pixels, and a
+    /// scale past what a size can be halved by is no scale.
+    #[test]
+    fn levels_and_scales_the_index_cannot_have_are_errors() {
+        use crate::wsi::{BandOrder, BlockCache, Blocks, Geometry, read_region_into};
+
+        struct Nothing;
+        impl Blocks for Nothing {
+            fn bytes(&self, _: u64, _: u64) -> Result<Vec<u8>> {
+                panic!("nothing to read")
+            }
+        }
+        let block = |scale| Codeblock { offset: 0, length: 1, x: 0, y: 0, component: 0, scale, is_ll: false, template: 0 };
+        let template = || BlockTemplate { width: 128, height: 128, component: 0, scale: 0, is_ll: false };
+        let index = |scale| BlockIndex::new(vec![block(scale)], vec![template()], Compressor::V1, 0);
+        assert!(index(30).is_ok());
+        for scale in [31, 32, u32::MAX] {
+            assert!(matches!(index(scale), Err(Error::InvalidFormat(_))), "scale {scale}");
+        }
+        let index = index(2).unwrap();
+        let geom = Geometry { padded_width: 4096, padded_height: 4096, scales: 9 };
+        for level in 3..9 {
+            let mut out = [0u8; 48];
+            let layout = petunia_core::ChannelStorage::Interleaved;
+            let got = read_region_into(
+                &Nothing, &index, geom, BandOrder::default(), 255, &BlockCache::default(), level, 0, 0, 4, 4, (0, 3), layout, &mut out,
+            );
+            assert!(matches!(got, Err(Error::InvalidFormat(_))), "level {level}: {got:?}");
+        }
+    }
 
     #[test]
     fn a_subband_index_is_the_floor_division_by_its_step() {

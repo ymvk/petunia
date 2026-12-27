@@ -28,11 +28,16 @@ use petunia_core::{LevelRect, SampleType, Source};
 use crate::error::{Error, Result};
 use crate::tiff::{tags, Ifd, TiffReader};
 
-/// Tile dimensions limit.
-///
-/// SCN tiles are 512x512 in practice; cap well above the spec maximum so a
-/// malformed SOF can't push the decoder into a multi-GB allocation.
-const TILE_DIM_LIMIT: usize = 65_536;
+/// The bytes `w x h` pixels of `samples` take, for a buffer sized from the
+/// header alone. More than 4 GiB is an error: no tile or macro image comes near
+/// it, and a damaged header may claim any size.
+pub(crate) fn image_bytes(w: u32, h: u32, samples: u32, sample_type: SampleType) -> Result<usize> {
+    (u64::from(w) * u64::from(h))
+        .checked_mul(u64::from(samples) * sample_type.bytes() as u64)
+        .filter(|&n| n <= 1 << 32)
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(|| Error::InvalidFormat(format!("SCN IFD: {w}x{h} pixels of {samples} samples are more than petunia decodes at once")))
+}
 
 /// Layout of a single TIFF IFD's tiled JPEG payload.
 pub struct TileReader {
@@ -118,6 +123,9 @@ impl TileReader {
             .map(|e| reader.entry_scalar_u32(e).map(|v| v as u16))
             .transpose()?
             .unwrap_or(1);
+        if samples_per_pixel == 0 {
+            return Err(Error::InvalidFormat("SCN IFD: SamplesPerPixel = 0".into()));
+        }
 
         // BitsPerSample is per-sample and may be an array (one entry per
         // channel); SCN never mixes widths within an IFD, so the first entry
@@ -137,6 +145,8 @@ impl TileReader {
                 )));
             }
         };
+
+        image_bytes(tile_width, tile_height, u32::from(samples_per_pixel), sample_type)?;
 
         let jpeg_tables = if let Some(t) = ifd.get(tags::JPEG_TABLES) {
             Some(reader.entry_bytes(t)?)
@@ -309,7 +319,7 @@ impl TileReader {
         // The threads a read's tiles leave over go to the tile's own bands.
         let spare = petunia_core::concurrency::inner_parallelism();
         let (w, h) = with_range(&*self.source, offset, count, |raw| {
-            petunia_codec::jpeg::Jpeg::new(raw, channels, TILE_DIM_LIMIT)
+            petunia_codec::jpeg::Jpeg::new(raw, channels, self.tile_width.max(self.tile_height) as usize)
                 .tables(tables)
                 .threads(spare)
                 .decode_rect(src, dst)
@@ -391,7 +401,7 @@ impl TileReader {
         };
         // The threads a read's tiles leave over go to the tile's own bands.
         let spare = petunia_core::concurrency::inner_parallelism();
-        let img = petunia_codec::jpeg::Jpeg::new(bytes, channels, TILE_DIM_LIMIT).tables(tables).threads(spare).decode().map_err(|e| {
+        let img = petunia_codec::jpeg::Jpeg::new(bytes, channels, self.tile_width.max(self.tile_height) as usize).tables(tables).threads(spare).decode().map_err(|e| {
             Error::InvalidFormat(format!("SCN tile JPEG decode failed: {e}"))
         })?;
         let dec_w = img.width();
@@ -558,6 +568,26 @@ mod tests {
             .map(|p| u16::from_le_bytes([p[0], p[1]]))
             .collect();
         assert_eq!(got, values, "sample values were truncated or byte-swapped");
+    }
+
+    /// A header may claim no samples, two, or a tile past counting. Each is an
+    /// error, where a macro image was pasted from a tile that held less than it
+    /// took.
+    #[test]
+    fn samples_and_sizes_a_macro_cannot_have_are_errors() {
+        let parse = |bytes: Vec<u8>| {
+            let (reader, ifds) = TiffReader::from_source(Arc::new(MemSource::new(bytes))).expect("parse tiff");
+            TileReader::from_ifd(&reader, &ifds[0])
+        };
+        assert!(parse(tiff_with_tile(8, 0, &[1, 2, 3, 4])).is_err());
+        let two = parse(tiff_with_tile(8, 2, &[0; 8])).expect("two samples parse");
+        assert!(crate::scan::decode_full_image_to_rgb(&two).is_err());
+        let three = parse(tiff_with_tile(8, 3, &[7; 12])).expect("three samples parse");
+        assert_eq!(crate::scan::decode_full_image_to_rgb(&three).unwrap().as_slice(), [7; 12]);
+
+        assert_eq!(image_bytes(1 << 16, 1 << 15, 1, SampleType::U16).unwrap(), 1 << 32);
+        assert!(image_bytes(1 << 16, 1 << 16, 3, SampleType::U8).is_err());
+        assert!(image_bytes(u32::MAX, u32::MAX, 0xFFFF, SampleType::U16).is_err());
     }
 
     /// The 8-bit path must be untouched by the change.

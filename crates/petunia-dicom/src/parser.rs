@@ -223,6 +223,23 @@ pub fn parse(bytes: &[u8]) -> Result<DicomFile<'_>> {
     Ok(parse_from(Cursor::new(bytes), &mut 0)?.0)
 }
 
+/// [`parse`], leaving the coordinates and measurements of annotations in
+/// `bytes`, each an [`ElementData::Native`] range of them.
+pub(crate) fn parse_in_place(bytes: &[u8]) -> Result<DicomFile<'_>> {
+    let mut cursor = Cursor::new(bytes);
+    cursor.in_place = true;
+    Ok(parse_from(cursor, &mut 0)?.0)
+}
+
+/// The SOP class of the DICOM file in `source`, from its file-meta block, or
+/// `None` when it is not a DICOM file or its block is not at its start.
+pub(crate) fn media_storage_class(source: &dyn Source) -> Option<String> {
+    let head = source.range(0, source.len().min(4096) as usize).ok()?;
+    let mut cursor = Cursor::new(&head);
+    cursor.expect_preamble().ok()?;
+    parse_file_meta(&mut cursor).ok()?.0.get(&0x0002_0002)?.as_string()
+}
+
 /// Parse the head of the DICOM file in `source`, up to and including the
 /// basic offset table of its `PixelData`.
 ///
@@ -325,6 +342,7 @@ fn parse_from<'a>(mut cursor: Cursor<'a>, need: &mut usize) -> Result<(DicomFile
     dataset_cursor.absolute_offset = meta_end;
     dataset_cursor.head_only = cursor.head_only;
     dataset_cursor.keep = cursor.keep;
+    dataset_cursor.in_place = cursor.in_place;
 
     let encoding = encoding_for(&transfer_syntax)?;
     let dataset = parse_dataset(&mut dataset_cursor, encoding, None);
@@ -368,6 +386,9 @@ fn encoding_for(uid: &str) -> Result<Encoding> {
         | "1.2.840.10008.1.2.4.81" // JPEG-LS Lossy
         | "1.2.840.10008.1.2.4.90" // JPEG 2000 Lossless Only
         | "1.2.840.10008.1.2.4.91" // JPEG 2000
+        | "1.2.840.10008.1.2.4.201" // HTJ2K Lossless Only
+        | "1.2.840.10008.1.2.4.202" // HTJ2K Lossless Only, RPCL
+        | "1.2.840.10008.1.2.4.203" // HTJ2K
         => Ok(Encoding {
             explicit_vr: true,
             encapsulated: true,
@@ -546,6 +567,15 @@ fn guess_implicit_vr(tag: Tag) -> Vr {
         0x0048_0105 => Vr::SQ, // OpticalPathSequence
         0x0048_0207 => Vr::SQ, // OpticalPathIdentificationSequence
         0x0048_0102 => Vr::DS, // ImageOrientationSlide
+        // Annotations, and the images they refer to.
+        0x0008_1140 => Vr::SQ, // ReferencedImageSequence
+        0x006A_0002 => Vr::SQ, // AnnotationGroupSequence
+        0x006A_0009 => Vr::SQ, // AnnotationPropertyCategoryCodeSequence
+        0x006A_000A => Vr::SQ, // AnnotationPropertyTypeCodeSequence
+        0x0066_0121 => Vr::SQ, // MeasurementsSequence
+        0x0066_0132 => Vr::SQ, // MeasurementValuesSequence
+        0x0040_A043 => Vr::SQ, // ConceptNameCodeSequence
+        0x0040_08EA => Vr::SQ, // MeasurementUnitsCodeSequence
         // Per-frame plane position (TILED_SPARSE).
         0x0048_021A => Vr::SQ, // PlanePositionSlideSequence
         0x0048_021E => Vr::SL, // ColumnPositionInTotalImagePixelMatrix
@@ -646,6 +676,12 @@ fn read_value(
             vr,
             data: ElementData::Native(FrameRange { offset: abs_offset, length: len }),
         }));
+    }
+
+    if cursor.in_place && crate::annotations::BULK.contains(&tag) {
+        let range = FrameRange { offset: cursor.absolute_offset + cursor.pos(), length: length as usize };
+        cursor.read_n(range.length)?;
+        return Ok(Some(Element { tag, vr, data: ElementData::Native(range) }));
     }
 
     let bytes = cursor.read_n(length as usize)?.to_vec();
@@ -920,6 +956,9 @@ struct Cursor<'a> {
     /// The sequences to build, or `None` for all of them; any other is
     /// stepped over ([`parse_source_keeping`]).
     keep: Option<&'static [Tag]>,
+    /// Leave the values of the elements in [`crate::annotations::BULK`] where
+    /// they are, as the range they take ([`parse_in_place`]).
+    in_place: bool,
     /// The file offset a read that ran past the bytes needed to reach.
     need: usize,
 }
@@ -933,6 +972,7 @@ impl<'a> Cursor<'a> {
             stopped: false,
             absolute_offset: 0,
             keep: None,
+            in_place: false,
             need: 0,
         }
     }
@@ -1110,6 +1150,16 @@ impl Element {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn htj2k_frames_are_encapsulated() {
+        for uid in ["1.2.840.10008.1.2.4.201", "1.2.840.10008.1.2.4.202", "1.2.840.10008.1.2.4.203"] {
+            let encoding = encoding_for(uid).expect(uid);
+            assert!(encoding.explicit_vr && encoding.encapsulated, "{uid}");
+        }
+        // The file names a server that holds the frames, and has none itself.
+        assert!(matches!(encoding_for("1.2.840.10008.1.2.4.204"), Err(Error::UnsupportedFormat(_))));
+    }
 
     /// Build a minimal DICOM file with file-meta + a tiny dataset
     /// in Explicit VR LE so the parser has something to chew on

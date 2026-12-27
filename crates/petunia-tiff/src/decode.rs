@@ -25,7 +25,7 @@ use petunia_core::source::OffsetTable;
 use petunia_core::{Array, Axes, AxisExtent, ChannelStorage, DimensionOrder, Error, LevelInfo, LevelRect, Result, SampleType, Source};
 
 use crate::layout;
-use crate::photometric;
+use crate::photometric::{self, ColorMap};
 use crate::predictor::{self, Predictor};
 use crate::tiff::{ByteOrder, Entry, Ifd, TiffReader, tags};
 
@@ -84,11 +84,29 @@ pub struct InnerLevel {
     jpeg_prefix: Vec<u8>,
     planar_config: u16,
     big_endian: bool,
+    /// The page of indices and the colours they stand for, when this level is
+    /// a palette page read as RGB. Its units decode through here.
+    palette: Option<Arc<Palette>>,
     /// When set, a tile whose `TileByteCount` is 0 (an omitted / sparse tile)
     /// decodes to a solid tile of this byte value instead of erroring.
     ///
     /// Philips TIFF uses this for background-only regions (fill = 255 = white).
     background: Option<u8>,
+}
+
+/// What a palette page's units decode through.
+struct Palette {
+    indices: InnerLevel,
+    colours: Arc<ColorMap>,
+}
+
+/// What a palette page reads as.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PaletteAs {
+    /// The colours its indices stand for.
+    Rgb,
+    /// The indices it stores.
+    Indices,
 }
 
 impl InnerLevel {
@@ -119,22 +137,32 @@ impl InnerLevel {
         self.info.downsample = downsample;
     }
 
+    /// The decoder of `ifd`. A palette page reads as 8-bit RGB, each index as
+    /// the colour the page's `ColorMap` gives it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::MissingField`], [`Error::InvalidFormat`] or
+    /// [`Error::UnsupportedFormat`] for a page this reader cannot decode.
     pub fn from_ifd(source: Arc<dyn Source>, reader: &TiffReader, ifd: &Ifd) -> Result<Self> {
-        Self::build(source, reader, ifd, false)
+        Self::build(source, reader, ifd, PaletteAs::Rgb)
     }
 
     /// [`InnerLevel::from_ifd`] for a dialect whose own metadata says what the
     /// samples mean, where a palette page reads as the indices it stores.
     ///
     /// An OME-TIFF channel can carry a colour map as its display table while
-    /// its samples stay the measurement. Such a page decodes as any other
-    /// page of its sample count does, and [`InnerLevel::from_ifd`] refuses it.
+    /// its samples stay the measurement.
+    ///
+    /// # Errors
+    ///
+    /// As [`InnerLevel::from_ifd`].
     pub fn from_ifd_unmapped(source: Arc<dyn Source>, reader: &TiffReader, ifd: &Ifd) -> Result<Self> {
-        Self::build(source, reader, ifd, true)
+        Self::build(source, reader, ifd, PaletteAs::Indices)
     }
 
-    /// The decoder of `ifd`. A palette page is refused unless `unmapped`.
-    fn build(source: Arc<dyn Source>, reader: &TiffReader, ifd: &Ifd, unmapped: bool) -> Result<Self> {
+    /// The decoder of `ifd`, a palette page reading as `palette` says.
+    fn build(source: Arc<dyn Source>, reader: &TiffReader, ifd: &Ifd, palette: PaletteAs) -> Result<Self> {
         let width = reader.entry_scalar_u32(require(ifd, tags::IMAGE_WIDTH)?)?;
         let height = reader.entry_scalar_u32(require(ifd, tags::IMAGE_LENGTH)?)?;
         let compression = optional_scalar(reader, ifd, tags::COMPRESSION, 1)? as u16;
@@ -159,11 +187,11 @@ impl InnerLevel {
         let big_endian = reader.byte_order() == ByteOrder::Big;
 
         let (sample_type, channels) = layout::sample_layout(sample_format, bits, samples)?;
-        let (photo, invert) = if unmapped && photometric == tags::PHOTO_PALETTE {
-            (petunia_core::Photometric::from_samples(channels), false)
-        } else {
-            layout::derive_photometric(photometric, channels)?
-        };
+        let rgb_codec = matches!(
+            compression,
+            tags::COMP_JPEG | tags::COMP_WEBP | tags::COMP_JPEG_2000 | tags::COMP_JPEG_2000_RGB | tags::COMP_JPEG_2000_STANDARD
+        );
+        let (photo, invert) = layout::derive_photometric(photometric, channels, rgb_codec);
         // A level stores its channels apart when each sample is its own plane
         // (`PlanarConfiguration` 2), and that is the layout it serves without
         // a transpose. Planar colour is the exception: an RGB or YCbCr image
@@ -213,7 +241,7 @@ impl InnerLevel {
             })
             .unwrap_or_default();
 
-        Ok(InnerLevel {
+        let level = InnerLevel {
             source,
             info: LevelInfo {
                 width,
@@ -237,8 +265,54 @@ impl InnerLevel {
             jpeg_prefix,
             planar_config,
             big_endian,
+            palette: None,
             background: None,
-        })
+        };
+        if photometric != tags::PHOTO_PALETTE || palette == PaletteAs::Indices {
+            return Ok(level);
+        }
+        if samples != 1 || !matches!(sample_type, SampleType::U8 | SampleType::U16) {
+            return Err(Error::UnsupportedFormat(format!(
+                "a TIFF palette page of {samples} samples of {sample_type}: one 8-bit or 16-bit index is read"
+            )));
+        }
+        let colours = ColorMap::new(&reader.entry_u32(require(ifd, tags::COLOR_MAP)?)?, bits)?;
+        Ok(level.coloured(Arc::new(colours)))
+    }
+
+    /// This level of indices as the RGB level of their `colours`.
+    fn coloured(self, colours: Arc<ColorMap>) -> InnerLevel {
+        let info = LevelInfo {
+            sample_type: SampleType::U8,
+            channel_storage: ChannelStorage::Interleaved,
+            photometric: petunia_core::Photometric::Rgb,
+            axes: Axes { c: AxisExtent::of(3), ..self.info.axes },
+            ..self.info.clone()
+        };
+        InnerLevel {
+            info,
+            samples_per_pixel: 3,
+            bits_per_sample: 8,
+            planar_config: 1,
+            jpeg_prefix: Vec::new(),
+            palette: Some(Arc::new(Palette { indices: self.clone(), colours })),
+            ..self
+        }
+    }
+
+    /// The colour a palette page's map ramps up to from black, when it does
+    /// so in a straight line ([`ColorMap::ramp`]).
+    pub(crate) fn palette_ramp(&self) -> Option<[u8; 3]> {
+        self.palette.as_ref()?.colours.ramp()
+    }
+
+    /// The level of the indices of a palette page, and any other level as it
+    /// is.
+    pub(crate) fn unmapped(self) -> InnerLevel {
+        match &self.palette {
+            Some(p) => p.indices.clone(),
+            None => self,
+        }
     }
 
     /// Where this page's samples start and how many bytes they take, when its
@@ -246,6 +320,9 @@ impl InnerLevel {
     /// pages follow each other puts the next page that far on. `None` for any
     /// other page.
     pub(crate) fn contiguous_span(&self) -> Option<(u64, u64)> {
+        if let Some(p) = &self.palette {
+            return p.indices.contiguous_span();
+        }
         if self.tiled() || self.compression != tags::COMP_NONE || self.planar_separate() || self.offsets.is_empty() {
             return None;
         }
@@ -258,12 +335,15 @@ impl InnerLevel {
             end = end.checked_add(count)?;
         }
         let pixels = u64::from(self.info.width) * u64::from(self.info.height);
-        let page = pixels * u64::from(self.samples_per_pixel) * self.info.sample_type.bytes() as u64;
+        let page = pixels.checked_mul(u64::from(self.samples_per_pixel) * self.info.sample_type.bytes() as u64)?;
         (end - start == page).then_some((start, page))
     }
 
     /// This page with every stored unit `by` bytes further into the file.
     pub(crate) fn shifted(&self, by: u64) -> Result<InnerLevel> {
+        if let Some(p) = &self.palette {
+            return Ok(p.indices.shifted(by)?.coloured(Arc::clone(&p.colours)));
+        }
         let offsets = self
             .offsets
             .iter()
@@ -398,7 +478,7 @@ impl InnerLevel {
         // An omitted (sparse) tile has a zero byte-count. With a background
         // fill configured it decodes to a solid tile; otherwise it is an error.
         if self.unit_len(idx)? == 0 {
-            return self.blank_tile(tw, th);
+            return self.blank_tile(self.samples_per_pixel, tw, th);
         }
         self.decode_unit(self.full_spec(), idx, tw, th)
     }
@@ -408,6 +488,12 @@ impl InnerLevel {
     /// straight into the buffer that becomes its pixels; any other is read
     /// where the source keeps it or into the thread's scratch.
     fn decode_unit(&self, spec: UnitSpec, idx: usize, tw: u32, th: u32) -> Result<Array> {
+        if let Some(Palette { indices, colours }) = self.palette.as_deref() {
+            let stored = indices.decode_unit(indices.full_spec(), idx, tw, th)?;
+            let mut out = vec![0; unit_bytes(tw, th, 3, 1)?];
+            colours.expand(stored.as_slice(), indices.info.sample_type, &mut out);
+            return Array::from_raw(out, [1, 1, th, tw, 3], ChannelStorage::Interleaved, SampleType::U8);
+        }
         if self.compression == tags::COMP_NONE {
             let mut raw = Vec::new();
             self.source.read_append(self.unit_offset(idx)?, self.unit_len(idx)?, &mut raw)?;
@@ -419,6 +505,17 @@ impl InnerLevel {
     /// [`InnerLevel::decode_unit`] into `out`, which holds exactly the decoded
     /// unit.
     fn decode_unit_into(&self, spec: UnitSpec, idx: usize, tw: u32, th: u32, out: &mut [u8]) -> Result<()> {
+        if let Some(Palette { indices, colours }) = self.palette.as_deref() {
+            // The indices go to the end of `out`, where their colours do not
+            // overwrite them before they are read.
+            let from = out.len().checked_sub(indices.raw_tile_len(tw, th)).filter(|_| out.len() == self.raw_tile_len(tw, th));
+            let Some(from) = from else {
+                return petunia_core::backend::fill_from(out, self.decode_unit(spec, idx, tw, th)?.as_slice());
+            };
+            indices.decode_unit_into(indices.full_spec(), idx, tw, th, &mut out[from..])?;
+            colours.expand_within(indices.info.sample_type, out);
+            return Ok(());
+        }
         if self.compression == tags::COMP_NONE
             && out.len() == self.raw_tile_len_spec(spec.spp, tw, th)
             && self.unit_len(idx)? >= out.len()
@@ -445,14 +542,13 @@ impl InnerLevel {
         })
     }
 
-    /// A solid tile for an omitted / sparse tile position.
-    fn blank_tile(&self, tw: u32, th: u32) -> Result<Array> {
-        let spp = self.samples_per_pixel as u32;
+    /// A solid tile of `spp` samples for an omitted / sparse tile position.
+    fn blank_tile(&self, spp: u8, tw: u32, th: u32) -> Result<Array> {
         let fill = self.sparse_fill()?;
         let len = unit_bytes(tw, th, spp as usize, self.info.sample_type.bytes())?;
         Array::from_raw(
             vec![fill; len],
-            [1, 1, th, tw, spp],
+            [1, 1, th, tw, spp as u32],
             ChannelStorage::Interleaved,
             self.info.sample_type,
         )
@@ -460,9 +556,9 @@ impl InnerLevel {
 
     /// Fill `out` directly with the configured sparse background byte without
     /// allocating an intermediate tile buffer.
-    fn fill_blank_into(&self, tw: u32, th: u32, out: &mut [u8]) -> Result<()> {
+    fn fill_blank_into(&self, spp: u8, tw: u32, th: u32, out: &mut [u8]) -> Result<()> {
         let fill = self.sparse_fill()?;
-        let expected = self.raw_tile_len(tw, th);
+        let expected = self.raw_tile_len_spec(spp, tw, th);
         if out.len() != expected {
             return Err(Error::InvalidOperation {
                 operation: "LevelBackend::decode_into",
@@ -494,6 +590,9 @@ impl InnerLevel {
     /// channel wide.
     fn decode_tile_plane(&self, col: u32, row: u32, sample: u32) -> Result<Array> {
         let (idx, tw, th) = self.plane_unit(col, row, sample)?;
+        if self.unit_len(idx)? == 0 {
+            return self.blank_tile(1, tw, th);
+        }
         self.decode_unit(self.plane_spec(), idx, tw, th)
     }
 
@@ -501,6 +600,9 @@ impl InnerLevel {
     /// plane's samples.
     fn decode_tile_plane_into(&self, col: u32, row: u32, sample: u32, out: &mut [u8]) -> Result<()> {
         let (idx, tw, th) = self.plane_unit(col, row, sample)?;
+        if self.unit_len(idx)? == 0 {
+            return self.fill_blank_into(1, tw, th, out);
+        }
         self.decode_unit_into(self.plane_spec(), idx, tw, th, out)
     }
 
@@ -510,7 +612,7 @@ impl InnerLevel {
         let (cols, _, tw, th) = self.unit_size(col, row)?;
         let idx = row as usize * cols as usize + col as usize;
         if self.unit_len(idx)? == 0 {
-            return self.fill_blank_into(tw, th, out);
+            return self.fill_blank_into(self.samples_per_pixel, tw, th, out);
         }
         self.decode_unit_into(self.full_spec(), idx, tw, th, out)
     }
@@ -901,7 +1003,7 @@ impl InnerLevel {
                 // Float predictor already emits host byte order - do NOT swab.
             }
             Predictor::None => {
-                self.swab_if_big_endian(raw);
+                self.swab_to_host(raw);
             }
         }
 
@@ -911,8 +1013,8 @@ impl InnerLevel {
         Ok(())
     }
 
-    fn swab_if_big_endian(&self, raw: &mut [u8]) {
-        if self.big_endian && cfg!(target_endian = "little") {
+    fn swab_to_host(&self, raw: &mut [u8]) {
+        if self.big_endian != cfg!(target_endian = "big") {
             match self.info.sample_type.bytes() {
                 2 => {
                     for chunk in raw.as_chunks_mut::<2>().0 {
@@ -978,6 +1080,7 @@ impl InnerLevel {
     /// samples, which the decoder makes as luma or RGB.
     fn jpeg_into(&self, bpp: usize) -> bool {
         self.compression == tags::COMP_JPEG
+            && self.palette.is_none()
             && !self.planar_separate()
             && self.info.sample_type == SampleType::U8
             && matches!(self.samples_per_pixel, 1 | 3)
@@ -1008,7 +1111,7 @@ impl InnerLevel {
         // The threads a read's tiles leave over go to the tile's own bands.
         let spare = petunia_core::concurrency::inner_parallelism();
         let (w, h) = self.with_unit(idx, |bytes| {
-            petunia_codec::jpeg::Jpeg::new(bytes, channels, 1 << 20).tables(&self.jpeg_prefix).threads(spare).decode_rect(src, dst)
+            petunia_codec::jpeg::Jpeg::new(bytes, channels, tw.max(th) as usize).tables(&self.jpeg_prefix).threads(spare).decode_rect(src, dst)
         })?;
         if (w, h) != (tw, th) {
             return Err(Error::InvalidFormat(format!("jpeg tile {w}x{h} doesn't match declared {tw}x{th}")));
@@ -1034,7 +1137,7 @@ impl InnerLevel {
             petunia_codec::jpeg::Channels::Luma
         };
         let spare = petunia_core::concurrency::inner_parallelism();
-        let img = petunia_codec::jpeg::Jpeg::new(bytes, channels, 1 << 20)
+        let img = petunia_codec::jpeg::Jpeg::new(bytes, channels, tw.max(th) as usize)
             .tables(&self.jpeg_prefix)
             .threads(spare)
             .decode()?;
@@ -1434,4 +1537,87 @@ fn uniform(reader: &TiffReader, ifd: &Ifd, tag: u16, default: u32) -> Result<u32
         )));
     }
     Ok(first)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use petunia_core::source::MemSource;
+
+    /// The level of a 20 by 16 image of three samples, each a plane of two
+    /// 16 by 16 tiles, stored as they are. Every byte of tile `i` is
+    /// `10 * (i + 1)`, but for the tiles `left_out`, which store nothing.
+    fn planar(left_out: &[usize]) -> InnerLevel {
+        let entries: [(u16, u16, Vec<u32>); 10] = [
+            (tags::IMAGE_WIDTH, 4, vec![20]),
+            (tags::IMAGE_LENGTH, 4, vec![16]),
+            (tags::COMPRESSION, 4, vec![1]),
+            (tags::PHOTOMETRIC, 4, vec![tags::PHOTO_RGB.into()]),
+            (tags::SAMPLES_PER_PIXEL, 4, vec![3]),
+            (tags::PLANAR_CONFIG, 4, vec![2]),
+            (tags::TILE_WIDTH, 4, vec![16]),
+            (tags::TILE_LENGTH, 4, vec![16]),
+            (tags::TILE_OFFSETS, 4, (0..6).map(|i| 1000 + 256 * i).collect()),
+            (tags::TILE_BYTE_COUNTS, 4, (0..6).map(|i| if left_out.contains(&i) { 0 } else { 256 }).collect()),
+        ];
+        let mut file = b"II*\0\x08\0\0\0".to_vec();
+        file.extend((entries.len() as u16).to_le_bytes());
+        let mut lists = Vec::new();
+        for (tag, kind, values) in &entries {
+            file.extend([tag.to_le_bytes(), kind.to_le_bytes()].concat());
+            file.extend((values.len() as u32).to_le_bytes());
+            if let [one] = values[..] {
+                file.extend(one.to_le_bytes());
+            } else {
+                file.extend((500 + lists.len() as u32).to_le_bytes());
+                lists.extend(values.iter().flat_map(|v| v.to_le_bytes()));
+            }
+        }
+        file.resize(500, 0);
+        file.extend(lists);
+        file.resize(1000, 0);
+        file.extend((0..6u8).flat_map(|i| [10 * (i + 1); 256]));
+        let source: Arc<dyn Source> = Arc::new(MemSource::new(file));
+        let (reader, ifds) = TiffReader::from_source(Arc::clone(&source)).unwrap();
+        InnerLevel::from_ifd(source, &reader, &ifds[0]).unwrap()
+    }
+
+    /// A tile left out of one plane of a planar image is blank in that sample
+    /// and in no other, however it is read, and an error without a background.
+    #[test]
+    fn a_tile_left_out_of_one_plane_is_blank_in_that_sample() {
+        let mut level = planar(&[2]);
+        let all = LevelRect::new(0, 0, 20, 16);
+        for layout in [ChannelStorage::Interleaved, ChannelStorage::Planar] {
+            assert!(level.read_region(all, (0, 3), layout).is_err());
+        }
+        assert!(level.decode_tile(0, 0).is_err());
+        assert_eq!(level.decode_tile(1, 0).unwrap().as_slice()[..3], [20, 40, 60]);
+
+        level.set_background(Some(255));
+        assert!(level.decode_tile(0, 0).unwrap().as_slice().as_chunks().0.iter().all(|px| *px == [10, 255, 50]));
+        let pixels = level.read_region(all, (0, 3), ChannelStorage::Interleaved).unwrap();
+        let planes = level.read_region(all, (0, 3), ChannelStorage::Planar).unwrap();
+        for i in 0..20 * 16 {
+            let want = if i % 20 < 16 { [10, 255, 50] } else { [20, 40, 60] };
+            assert_eq!(pixels.as_slice()[3 * i..][..3], want, "pixel {i}");
+            assert_eq!([0, 1, 2].map(|c| planes.as_slice()[320 * c + i]), want, "pixel {i}");
+        }
+        let one = level.read_region(all, (1, 2), ChannelStorage::Planar).unwrap();
+        assert_eq!((one.as_slice()[0], one.as_slice()[19]), (255, 40));
+    }
+
+    /// The bytes of a page the header claims more of than 64 bits count are no
+    /// span.
+    #[test]
+    fn a_page_of_more_bytes_than_can_be_counted_has_no_span() {
+        let mut level = planar(&[]);
+        level.stored = Stored::Strips { rows: 16 };
+        level.planar_config = 1;
+        level.offsets = OffsetTable::held(vec![1000]);
+        level.byte_counts = OffsetTable::held(vec![20 * 16 * 3]);
+        assert_eq!(level.contiguous_span(), Some((1000, 20 * 16 * 3)));
+        (level.info.width, level.info.height) = (u32::MAX, u32::MAX);
+        assert_eq!(level.contiguous_span(), None);
+    }
 }

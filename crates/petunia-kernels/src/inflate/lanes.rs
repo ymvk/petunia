@@ -112,7 +112,7 @@ pub(super) unsafe fn run(
         while n >= LEAST && at + (LANES - 1) * apart(n) + (n + REACH) * TOKEN_BITS + 64 > bits {
             n = (n / 2) & !3;
         }
-        if n < LEAST || out.len() - op < 256 {
+        if n < LEAST || out.len() - op < super::tokens::LEAST_ROOM {
             return (Stop { at, op, ended: false }, false);
         }
         let start: [usize; LANES] = std::array::from_fn(|l| at + l * apart(n));
@@ -216,7 +216,9 @@ unsafe fn leg(
         assert!(s + TOKEN_BITS * n + 64 <= 8 * src.len());
     }
     #[cfg(all(target_arch = "x86_64", not(petunia_force_scalar)))]
-    if vectors {
+    // The kernel counts an address in bits, for which one with something in its
+    // top three, as a tagged pointer has, is too large.
+    if vectors && src.as_ptr().addr() >> 61 == 0 {
         // SAFETY: `vectors` says that the CPU has the features. A token takes
         // at most `TOKEN_BITS`, so by the asserts every lane ends 8 bytes
         // before the end of the input or earlier.

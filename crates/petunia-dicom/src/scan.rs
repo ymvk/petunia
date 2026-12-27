@@ -20,6 +20,7 @@ use petunia_core::{ChannelDesc, ChannelStorage, ImageDesc, ImageRole, LevelBacke
 use petunia_core::ImageParts;
 use petunia_core::LevelRect;
 use petunia_core::schedule::{self, copy_rect, Canvas, Job};
+use crate::annotations::{self, Instance};
 use crate::codec::{self, CodecHints, PaletteLut, TileDims};
 use crate::error::{Error, Result};
 use crate::frames::{build_sparse_index, FrameGrid, FrameTable, PartSpec};
@@ -71,6 +72,8 @@ pub struct Scan {
     properties: Metadata,
     /// The decoded-frame cache every level and associated image shares.
     frame_cache: Arc<SlideCache>,
+    /// What annotations of the slide refer to.
+    slide: Arc<annotations::Slide>,
 }
 
 /// The decoded-frame cache of a slide, which its levels and associated images
@@ -216,6 +219,13 @@ impl Scan {
             budget: Mutex::new(Budget::Walks),
             caller_set: std::sync::atomic::AtomicBool::new(false),
         });
+        let mut slide = annotations::Slide { folder: path.to_path_buf(), base: PathBuf::new(), instances: Vec::new() };
+        if let Some(base) = pyramid.levels.first() {
+            slide.base = base.probe().path.clone();
+        }
+        for level in &pyramid.levels {
+            slide.instances.extend(level.parts.iter().map(|part| Instance::new(part, 0, level.info.downsample)));
+        }
         let mut slot = 0u32;
         let mut next_slot = || {
             slot += 1;
@@ -272,6 +282,7 @@ impl Scan {
                 };
                 image_descs.push(desc.clone());
                 associated.push(AssociatedPyramid { desc, level });
+                slide.instances.push(Instance::new(probe, associated.len(), 1.0));
             }
         }
 
@@ -329,6 +340,7 @@ impl Scan {
             associated,
             properties,
             frame_cache,
+            slide: Arc::new(slide),
         })
     }
 
@@ -363,7 +375,8 @@ impl Scan {
                 default_plane: a.desc.middle_plane(),
             });
         }
-        petunia_core::Scan::from_parts(images, self.properties.clone(), 0)
+        let slide = Arc::clone(&self.slide);
+        petunia_core::Scan::from_parts(images, self.properties.clone(), 0).with_annotations(move || annotations::read(&slide))
     }
 }
 

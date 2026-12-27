@@ -68,6 +68,9 @@ pub(super) fn symbol(tab: &Buffer, mut bits: u64) -> (Result<Symbol, Fail>, usiz
     }
 }
 
+/// The least room in the output [`write`] writes anything with.
+pub(super) const LEAST_ROOM: usize = 2 * PAST;
+
 /// Write the output of lane `l`'s tokens `[from, to)` to `out[op..]`. Returns
 /// its end and the token it stopped before: `to`, or the first token of a
 /// symbol, after its link if it has one, that is no whole literal or match, that
@@ -86,7 +89,7 @@ pub(super) unsafe fn write(
     op: usize,
 ) -> (usize, usize) {
     assert!(op <= out.len() && from <= to && to < TOKENS + REACH + 4);
-    if out.len() - op < 2 * PAST {
+    if out.len() - op < LEAST_ROOM {
         return (op, from);
     }
     // What follows a length at the end is then no distance.

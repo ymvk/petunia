@@ -987,6 +987,7 @@ pub fn cached(scan: &crate::Scan, cache: Arc<TileCache>) -> crate::Scan {
         scan.default_image().map(|i| i.index()).unwrap_or(0),
     )
     .with_notes(scan.notes().to_vec())
+    .with_annotation_reader(scan.annotation_reader())
 }
 
 /// A value a backend builds on first use and keeps, until

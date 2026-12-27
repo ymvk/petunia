@@ -444,7 +444,8 @@ fn segments(data: &[u8]) -> Vec<(u8, usize, usize)> {
 /// A lenient decode of `data` succeeds and a strict one is refused.
 fn only_lenient(data: &[u8], what: &str) {
     let lenient = Options { strict: false, ..opts(Color::Rgb) };
-    assert!(decode(data, &lenient).is_ok(), "{what}: lenient");
+    let got = decode(data, &lenient);
+    assert!(got.is_ok(), "{what}: lenient: {got:?}");
     assert!(decode(data, &opts(Color::Rgb)).is_err(), "{what}: strict");
 }
 
@@ -478,6 +479,87 @@ fn strict_decoding_refuses_what_lenient_decoding_steps_over() {
     // The last scan of the multi-scan stream dropped: a component no scan codes.
     let last = MULTISCAN.windows(2).rposition(|w| w == [0xFF, 0xDA]).unwrap();
     only_lenient(&[&MULTISCAN[..last], &[0xFF, 0xD9]].concat(), "a component no scan codes");
+}
+
+/// A component named twice, in the frame or in every scan, leaves another that
+/// no scan codes.
+#[test]
+fn strict_decoding_refuses_a_component_named_twice() {
+    for (name, data) in [("ycc422", YCC422), ("prog420", PROG420), ("multiscan", MULTISCAN)] {
+        let (_, sof, _) = *segments(data).iter().find(|s| matches!(s.0, 0xC0 | 0xC2)).unwrap();
+        let (first, second) = (data[sof + 10], data[sof + 13]);
+        let mut scans = data.to_vec();
+        for sos in data.windows(2).enumerate().filter(|(_, w)| *w == [0xFF, 0xDA]).map(|(i, _)| i) {
+            for c in 0..usize::from(data[sos + 4]) {
+                let id = &mut scans[sos + 5 + 2 * c];
+                *id = if *id == second { first } else { *id };
+            }
+        }
+        assert_ne!(scans, data, "{name}");
+        assert!(decode(&scans, &opts(Color::Rgb)).is_err(), "{name}: in its scans");
+        scans[sof + 13] = first;
+        assert!(decode(&scans, &opts(Color::Rgb)).is_err(), "{name}: in its frame too");
+    }
+}
+
+/// `data` with its frame header stating `w` by `h` pixels.
+fn resized(data: &[u8], w: u16, h: u16) -> Vec<u8> {
+    let (_, sof, _) = *segments(data).iter().find(|s| matches!(s.0, 0xC0 | 0xC2)).unwrap();
+    let mut out = data.to_vec();
+    out[sof + 5..sof + 7].copy_from_slice(&h.to_be_bytes());
+    out[sof + 7..sof + 9].copy_from_slice(&w.to_be_bytes());
+    out
+}
+
+#[test]
+fn a_frame_its_data_cannot_begin_to_code_is_refused_before_it_is_made() {
+    for strict in [true, false] {
+        let opts = Options { color: Color::Rgb, max_dim: 65535, strict };
+        for (name, data) in [("gray", GRAY), ("ycc422", YCC422), ("prog420", PROG420), ("multiscan", MULTISCAN)] {
+            let huge = resized(data, 65535, 65535);
+            let mut asked = false;
+            let got = Decoder::new(&huge).decode_with(&opts, |_| {
+                asked = true;
+                Vec::new()
+            });
+            assert!(matches!(got, Err(Error::Truncated(_))), "{name}: {got:?}");
+            assert!(!asked, "{name}: a buffer was asked for");
+        }
+        // A window of several scans takes the whole frame's coefficients too.
+        let mut out = [0u8; 48];
+        let win = Window { x0: 0, y0: 0, x1: 4, y1: 4 };
+        let got = Decoder::new(&resized(PROG420, 65535, 65535)).decode_window(&opts, win, &mut out, 12);
+        assert!(matches!(got, Err(Error::Truncated(_))), "{got:?}");
+    }
+    // A window of one scan takes room for its own rows alone, and decodes.
+    let lenient = Options { color: Color::Rgb, max_dim: 65535, strict: false };
+    let mut out = [0u8; 48];
+    let win = Window { x0: 0, y0: 0, x1: 4, y1: 4 };
+    Decoder::new(&resized(GRAY, 65535, 65535)).decode_window(&lenient, win, &mut out, 12).unwrap();
+}
+
+/// A large frame of one colour takes about as few bytes as a frame can, and it
+/// decodes, whole and cut short.
+#[cfg(not(miri))]
+#[test]
+fn a_large_frame_of_one_colour_decodes() {
+    let (w, h) = (4200u32, 4100u32);
+    assert!(u64::from(w) * u64::from(h) > LARGE_FRAME);
+    let jpeg = encode(&vec![200u8; (w * h) as usize], w, h, 1, &EncodeOptions::default()).unwrap();
+    let opts = Options { color: Color::Luma, max_dim: 65535, strict: false };
+    let img = decode(&jpeg, &opts).unwrap();
+    assert!(img.pixels.iter().all(|&p| p.abs_diff(200) <= 1));
+    let part = decode(&jpeg[..jpeg.len() / 4], &opts).unwrap();
+    assert!(part.pixels[..w as usize * 64].iter().all(|&p| p.abs_diff(200) <= 1));
+}
+
+#[test]
+fn a_stride_past_any_buffer_is_refused() {
+    let win = Window { x0: 0, y0: 0, x1: 4, y1: 4 };
+    for stride in [usize::MAX, usize::MAX / 3 + 1, usize::MAX / 2] {
+        let got = Decoder::new(GRAY).decode_window(&opts(Color::Luma), win, &mut [0; 256], stride);
+        assert!(matches!(got, Err(Error::Output(_))), "{stride}: {got:?}");
+    }
 }
 
 /// The full decode `full` box-downsampled by `s`, each sample the rounded

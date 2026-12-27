@@ -299,7 +299,7 @@ fn detect_remote_backend(url: &str) -> Result<Backend> {
     let path = url.split(['?', '#']).next().unwrap_or(url);
     let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
     let lower = name.to_ascii_lowercase();
-    if lower.ends_with(".ome.tiff") || lower.ends_with(".ome.tif") {
+    if is_ome_tiff_name(&lower) {
         return Ok(Backend::OmeTiff);
     }
     if lower.ends_with(".ozx") || lower.ends_with(".ome.zarr") || lower.ends_with(".zarr") {
@@ -499,7 +499,7 @@ fn open_source(backend: Backend, source: Arc<dyn Source>, parsed: Option<ParsedT
     };
     match backend {
         #[cfg(feature = "svs")]
-        Backend::Svs => Ok(petunia_svs::Scan::from_source(source)?.to_scan()),
+        Backend::Svs => Ok(petunia_svs::Scan::from_source(source)?.at_path(path).to_scan()),
         #[cfg(feature = "ndpi")]
         Backend::Ndpi => Ok(petunia_ndpi::Scan::from_source(source)?.to_scan()),
         #[cfg(feature = "ome-tiff")]
@@ -512,6 +512,12 @@ fn open_source(backend: Backend, source: Arc<dyn Source>, parsed: Option<ParsedT
     }
 }
 
+/// Whether `name`, in lower case, is an OME-TIFF's. The last three extensions
+/// mark a BigTIFF.
+fn is_ome_tiff_name(name: &str) -> bool {
+    [".ome.tif", ".ome.tiff", ".ome.tf2", ".ome.tf8", ".ome.btf"].iter().any(|ext| name.ends_with(ext))
+}
+
 /// The backend `path`'s name decides, if it decides one.
 fn backend_by_name(path: &Path) -> ByName {
     let name_lower = path
@@ -519,7 +525,7 @@ fn backend_by_name(path: &Path) -> ByName {
         .and_then(|s| s.to_str())
         .map(|s| s.to_ascii_lowercase());
     if let Some(n) = &name_lower {
-        if n.ends_with(".ome.tiff") || n.ends_with(".ome.tif") {
+        if is_ome_tiff_name(n) || n.ends_with(".companion.ome") || n.ends_with(".ome.xml") {
             return ByName::Known(Backend::OmeTiff);
         }
         if n.ends_with(".ome.zarr") {

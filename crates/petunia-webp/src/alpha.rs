@@ -38,13 +38,14 @@ pub(crate) fn plane(data: &[u8], w: usize, h: usize) -> Result<Vec<u8>> {
         (1, 0 | 1, 0) => true,
         _ => return Err(Error::Invalid("ALPH header")),
     };
-    let mut plane = vec![0u8; w * h];
-    if !lossless {
-        let raw = body.get(..w * h).ok_or(Error::Truncated("ALPH chunk"))?;
-        plane.copy_from_slice(raw);
-    } else {
+    let mut plane = if lossless {
+        let mut plane = vec![0u8; w * h];
         crate::decode_lossless_headerless(body, w, h, Out::Green(&mut plane))?;
-    }
+        plane
+    } else {
+        // Taken before room is made for it: the size is the header's word.
+        body.get(..w * h).ok_or(Error::Truncated("ALPH chunk"))?.to_vec()
+    };
     unfilter(filter, &mut plane, w);
     Ok(plane)
 }

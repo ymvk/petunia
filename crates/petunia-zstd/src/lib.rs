@@ -169,6 +169,12 @@ impl Decoder {
                 if n > limit as u64 {
                     return Err(Error::LimitExceeded { needed: n, limit });
                 }
+                // A claim this far past the input is held to the blocks before
+                // memory is set aside for it. Blank tiles reach it too, and
+                // finding their block headers takes far less than filling them.
+                if n / 128 > input.len() as u64 && n > most(&h, input)? {
+                    return Err(Error::Corrupt("content size larger than the blocks can hold"));
+                }
                 spare::decode_declared(self, &h, input, out, n as usize)
             }
             None => self.frame_growing(&h, input, out, start, limit),
@@ -244,16 +250,18 @@ impl Decoder {
         let room = h.block_max() + 4096;
         let mut hash = h.has_checksum.then(Hasher::new);
         loop {
-            let want = (pos + room).min(limit);
+            // Taken before the block, which moves `pos` before it may fail.
+            let end = pos + room;
+            let want = end.min(limit);
             let last = match spare::block_growing(self, h, input, &mut ip, out, start, want, &mut pos) {
                 Ok(last) => last,
                 // With the full room a block that overflows is over the
                 // block maximum; with less, the limit cut the room short.
-                Err(Error::TargetTooSmall) if want == pos + room => {
+                Err(Error::TargetTooSmall) if want == end => {
                     return Err(Error::BlockTooLarge { size: room, max: h.block_max() });
                 }
                 Err(Error::TargetTooSmall) => {
-                    return Err(Error::LimitExceeded { needed: (pos + room) as u64, limit });
+                    return Err(Error::LimitExceeded { needed: end as u64, limit });
                 }
                 Err(e) => return Err(e),
             };
@@ -323,6 +331,27 @@ impl Decoder {
             _ => return Err(Error::Corrupt("reserved block type")),
         }
         Ok(last)
+    }
+}
+
+/// The most content the blocks of the frame `h` heads can hold, by their
+/// headers alone.
+fn most(h: &FrameHeader, input: &[u8]) -> Result<u64, Error> {
+    let (mut ip, mut sum) = (h.len, 0);
+    loop {
+        let b = input.get(ip..).and_then(|b| b.first_chunk::<3>()).ok_or(Error::Truncated("block header"))?;
+        let word = u32::from_le_bytes([b[0], b[1], b[2], 0]);
+        let size = (word >> 3) as usize;
+        let (stored, held) = match (word >> 1) & 3 {
+            0 => (size, size),
+            1 => (1, size),
+            _ => (size, h.block_max()),
+        };
+        ip += 3 + stored;
+        sum += held as u64;
+        if word & 1 != 0 {
+            return Ok(sum);
+        }
     }
 }
 
@@ -412,8 +441,40 @@ pub fn decode_to_vec(mut input: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::frame::MAX_BLOCK;
 
     const MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+
+    /// A frame of `blocks` RLE blocks of 128 KiB that declares `size` bytes.
+    fn blank(size: u64, blocks: usize) -> Vec<u8> {
+        // An 8-byte content size, a window of 128 KiB and no checksum.
+        let mut z = [&MAGIC[..], &[0xC0, 0x38], &size.to_le_bytes()].concat();
+        for i in 0..blocks {
+            let word = (MAX_BLOCK as u32) << 3 | 1 << 1 | u32::from(i + 1 == blocks);
+            z.extend_from_slice(&word.to_le_bytes()[..3]);
+            z.push(7);
+        }
+        z
+    }
+
+    /// A frame may declare any content size. One its blocks cannot hold is an
+    /// error with no memory set aside for it, and one they can still decodes,
+    /// however few bytes they are stored in.
+    #[test]
+    fn a_content_size_the_blocks_cannot_hold_is_an_error() {
+        let held = 40 * MAX_BLOCK;
+        let mut out = Vec::new();
+        assert_eq!(decode_frame_to_vec(&blank(held as u64, 40), &mut out, held), Ok(14 + 40 * 4));
+        assert!(out.len() == held && out.iter().all(|&b| b == 7));
+
+        for claimed in [held as u64 + 1, 1 << 40, u64::MAX] {
+            let mut out = Vec::new();
+            assert!(decode_frame_to_vec(&blank(claimed, 40), &mut out, usize::MAX).is_err(), "{claimed}");
+            assert_eq!(out.capacity(), 0, "{claimed}");
+        }
+        let cut = &blank(1 << 40, 40)[..100];
+        assert_eq!(decode_frame_to_vec(cut, &mut Vec::new(), usize::MAX), Err(Error::Truncated("block header")));
+    }
 
     /// Small frames from the reference encoder, as (frame, content length,
     /// FNV-1a of the content). Between them they hold raw, 1-stream and
@@ -704,6 +765,21 @@ mod tests {
         // and so the block maximum, and its block holds 3.
         g[5] = 2;
         assert_eq!(decode_frame(&g, &mut out), Err(Error::BlockTooLarge { size: 3, max: 2 }));
+    }
+
+    #[test]
+    fn a_block_past_its_maximum_is_not_blamed_on_the_limit() {
+        // A frame of no stated size with a window of 1 KiB, whose one block has
+        // 1,000 equal literals and one sequence, of 4 literals and a match of
+        // 4,099 + 100 at the last offset. The match fits the room a block has,
+        // and what overflows are the literals after it.
+        let literals = (1000u32 << 4 | 3 << 2 | 1).to_le_bytes();
+        let block = [&literals[..3], b"a", &[1, 0x54, 4, 0, 48, 100, 1 << 4]].concat();
+        let head = ((block.len() as u32) << 3 | 2 << 1 | 1).to_le_bytes();
+        let frame = [&MAGIC[..], &[0, 0], &head[..3], &block].concat();
+        let got = decode_to_vec(&frame, 1 << 20);
+        assert!(matches!(got, Err(Error::BlockTooLarge { max: 1024, .. })), "{got:?}");
+        assert!(matches!(decode_to_vec(&frame, 2000), Err(Error::LimitExceeded { limit: 2000, .. })));
     }
 
     #[test]

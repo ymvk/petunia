@@ -19,6 +19,13 @@ let image = slide.default_image().unwrap();
 let meta = slide.metadata();
 println!("{:?} {:?} {:?}", meta.mpp_x(), meta.objective_power(), meta.get("aperio.AppMag"));
 
+// Read what is drawn over the slide, in level 0 pixels of the image each group names
+for group in &slide.annotations()?.groups {
+    for annotation in group.iter() {
+        println!("{:?} {:?} {:?}", annotation.shape(), annotation.label(), annotation.bounds());
+    }
+}
+
 // List every image with its role, size and number of levels
 for img in slide.images() {
     println!("{:?} {:?} {} levels", img.role(), img.dimensions(), img.level_count());
@@ -111,7 +118,7 @@ Every feature but `remote` is on by default, and `all` names the same set.
 
 | Area | Features |
 | --- | --- |
-| Readers | `svs` (Aperio SVS), `ndpi` (Hamamatsu NDPI), `ome-tiff`, `ome-zarr` (`.ome.zarr`, `.zarr`, `.ozx`), `tiff` (generic and ImageJ), `philips`, `trestle`, `huron`, `ventana` (BIF), `qptiff`, `czi`, `zvi`, `vsi`, `kfbio`, `isyntax`, `dicom` (WSI folders), `vms`, `scn`, `mrxs`, `jpeg`, `png` |
+| Readers | `svs` (Aperio SVS), `ndpi` (Hamamatsu NDPI), `ome-tiff` (`.ome.tif`, `.companion.ome`), `ome-zarr` (`.ome.zarr`, `.zarr`, `.ozx`), `tiff` (generic and ImageJ), `philips`, `trestle`, `huron`, `ventana` (BIF), `qptiff`, `czi`, `zvi`, `vsi`, `kfbio`, `isyntax`, `dicom` (WSI folders), `vms`, `scn`, `mrxs`, `jpeg`, `png` |
 | Writers | `ome-zarr-write` (OME-Zarr, `.zarr`, `.ozx`, HCS plates), `ome-tiff-write` (pyramidal OME-TIFF), `image-write` (PNG, JPEG, plain TIFF) |
 | Extras | `icc` (ICC to sRGB), `remote` (http, https, s3, gs, azure, webdav; off by default) |
 

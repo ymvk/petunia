@@ -82,7 +82,7 @@ impl Scan {
         let mut pyramids: Vec<TiffPyramid> = Vec::with_capacity(plans.len());
         let mut image_descs: Vec<ImageDesc> = Vec::with_capacity(plans.len());
         for plan in &plans {
-            let pyr = TiffPyramid::build(Arc::clone(&source), &reader, plan)?;
+            let pyr = TiffPyramid::build(&source, &reader, plan, imagej.is_some())?;
             image_descs.push(pyr.desc.clone());
             pyramids.push(pyr);
         }
@@ -148,14 +148,14 @@ pub struct TiffPyramid {
 }
 
 impl TiffPyramid {
-    fn build(source: Arc<dyn Source>, reader: &TiffReader, level_ifds: &[Ifd]) -> Result<Self> {
+    fn build(source: &Arc<dyn Source>, reader: &TiffReader, level_ifds: &[Ifd], imagej: bool) -> Result<Self> {
         if level_ifds.is_empty() {
             return Err(Error::InvalidFormat("image has no IFDs".into()));
         }
 
         let mut inners: Vec<InnerLevel> = Vec::with_capacity(level_ifds.len());
         for ifd in level_ifds {
-            inners.push(InnerLevel::from_ifd(Arc::clone(&source), reader, ifd)?);
+            inners.push(if imagej { imagej::page(source, reader, ifd)? } else { InnerLevel::from_ifd(Arc::clone(source), reader, ifd)? });
         }
         // Largest resolution first; recompute each level's downsample from the
         // base width.

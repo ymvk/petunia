@@ -34,7 +34,7 @@ pub(crate) fn decode(src: &[u8], dst: &mut [u8]) -> Result<(), Error> {
         i += 1;
         let mut lit = usize::from(token >> 4);
         if lit == 15 {
-            lit += length(src, &mut i)?;
+            lit = length(src, &mut i)?.saturating_add(lit);
         }
         let from = src.get(i..).and_then(|s| s.get(..lit)).ok_or(Error::Truncated("LZ4 literals"))?;
         dst.get_mut(o..).and_then(|d| d.get_mut(..lit)).ok_or(BAD)?.copy_from_slice(from);
@@ -47,9 +47,9 @@ pub(crate) fn decode(src: &[u8], dst: &mut [u8]) -> Result<(), Error> {
         i += 2;
         let mut len = usize::from(token & 15);
         if len == 15 {
-            len += length(src, &mut i)?;
+            len = length(src, &mut i)?.saturating_add(len);
         }
-        len += 4;
+        len = len.saturating_add(4);
         if dist == 0 || dist > o || len > dst.len() - o {
             return Err(BAD);
         }
@@ -144,7 +144,7 @@ fn length(src: &[u8], i: &mut usize) -> Result<usize, Error> {
     loop {
         let b = *src.get(*i).ok_or(Error::Truncated("LZ4 length"))?;
         *i += 1;
-        n += usize::from(b);
+        n = n.saturating_add(usize::from(b));
         if b != 255 {
             return Ok(n);
         }

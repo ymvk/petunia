@@ -34,7 +34,7 @@ use crate::error::Result;
 const COMPLETED: u32 = 1 << 31;
 const VALUE_MASK: u32 = !COMPLETED;
 
-/// Maximum tree depth supported inline (16 levels covers up to 65536 x 65536
+/// Maximum tree depth supported inline (16 levels covers up to 32768 x 32768
 /// code-blocks in one precinct).
 const MAX_DEPTH: usize = 16;
 

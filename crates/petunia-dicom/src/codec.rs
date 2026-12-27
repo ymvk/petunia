@@ -15,6 +15,8 @@
 //! - `1.2.840.10008.1.2.4.51` JPEG Extended -> `petunia-codec`
 //! - `1.2.840.10008.1.2.4.90` JPEG 2000 Lossless -> `petunia-jpeg2000`
 //! - `1.2.840.10008.1.2.4.91` JPEG 2000 (lossy) -> `petunia-jpeg2000`
+//! - `1.2.840.10008.1.2.4.201` and `.202` HTJ2K Lossless -> `petunia-jpeg2000`
+//! - `1.2.840.10008.1.2.4.203` HTJ2K -> `petunia-jpeg2000`
 //!
 //! Each codec returns the decoded RGB / grayscale buffer with the
 //! tile's `(width, height, sample_type, n_channels)` already
@@ -194,9 +196,13 @@ pub fn decode_frame(
         "1.2.840.10008.1.2.4.50" | "1.2.840.10008.1.2.4.51" => {
             decode_jpeg_baseline(bytes, dims, hints, Vec::new())
         }
-        "1.2.840.10008.1.2.4.90" | "1.2.840.10008.1.2.4.91" => {
-            decode_jpeg2000(bytes, dims, hints)
-        }
+        // The codestream says which block coder it uses, so HTJ2K takes the
+        // same path.
+        "1.2.840.10008.1.2.4.90"
+        | "1.2.840.10008.1.2.4.91"
+        | "1.2.840.10008.1.2.4.201"
+        | "1.2.840.10008.1.2.4.202"
+        | "1.2.840.10008.1.2.4.203" => decode_jpeg2000(bytes, dims, hints),
         // Implicit / Explicit VR LE - native PixelData; bytes are
         // the raw pixel buffer.
         "1.2.840.10008.1.2" | "1.2.840.10008.1.2.1" => {
@@ -602,7 +608,7 @@ fn decode_jpeg_baseline(
     } else {
         petunia_codec::jpeg::Channels::Rgb
     };
-    let img = petunia_codec::jpeg::Jpeg::new(bytes, channels, 1 << 20).decode_reusing(buf)?;
+    let img = petunia_codec::jpeg::Jpeg::new(bytes, channels, dims.width.max(dims.height) as usize).decode_reusing(buf)?;
     if img.width() != dims.width || img.height() != dims.height {
         return Err(Error::InvalidFormat(format!(
             "DICOM JPEG frame {}x{} doesn't match declared {}x{}",
@@ -636,7 +642,7 @@ pub fn decode_jpeg_into(bytes: &[u8], dims: TileDims, hints: &CodecHints<'_>, sr
         petunia_codec::jpeg::Channels::Rgb
     };
     let spare = petunia_core::concurrency::inner_parallelism();
-    let (w, h) = petunia_codec::jpeg::Jpeg::new(bytes, channels, 1 << 20).threads(spare).decode_rect(src, dst)?;
+    let (w, h) = petunia_codec::jpeg::Jpeg::new(bytes, channels, dims.width.max(dims.height) as usize).threads(spare).decode_rect(src, dst)?;
     if (w, h) != (dims.width, dims.height) {
         return Err(Error::InvalidFormat(format!(
             "DICOM JPEG frame {w}x{h} doesn't match declared {}x{}",
@@ -826,6 +832,37 @@ mod tests {
             &hints,
         );
         assert!(matches!(r, Err(Error::UnsupportedFormat(_))));
+    }
+
+    #[test]
+    fn htj2k_frames_decode_under_each_of_their_syntaxes() {
+        // 8x8 RGB, reversible with the colour transform, whose pixel at (x, y)
+        // is (30x, 30y, 15x + 15y).
+        #[rustfmt::skip]
+        let stream = [
+            0xFF, 0x4F, 0xFF, 0x51, 0x00, 0x2F, 0x40, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x03, 0x07, 0x01, 0x01, 0x07, 0x01, 0x01, 0x07, 0x01, 0x01, 0xFF, 0x50, 0x00, 0x08, 0x00, 0x02, 0x00, 0x00, 0x00,
+            0x02, 0xFF, 0x52, 0x00, 0x0C, 0x00, 0x02, 0x00, 0x01, 0x01, 0x01, 0x04, 0x04, 0x40, 0x01, 0xFF, 0x5C, 0x00, 0x07, 0x20,
+            0x50, 0x50, 0x50, 0x50, 0xFF, 0x90, 0x00, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x9A, 0x00, 0x01, 0xFF, 0x93, 0xC0, 0x16,
+            0xA0, 0xFD, 0xDA, 0xE9, 0x43, 0x69, 0x3B, 0x3F, 0xA5, 0x2B, 0x3D, 0xCB, 0x43, 0x08, 0xB2, 0x0D, 0x00, 0x00, 0x01, 0xB6,
+            0x00, 0xC0, 0x16, 0x90, 0xBB, 0x6E, 0xD7, 0xE9, 0xFC, 0xF7, 0xDD, 0xEE, 0x3F, 0x14, 0xFE, 0x33, 0xBC, 0x20, 0x08, 0x2D,
+            0x77, 0x00, 0xC0, 0x16, 0xA0, 0x77, 0xBB, 0xBB, 0x9D, 0x9D, 0xFF, 0x7B, 0xBA, 0xBB, 0xFE, 0x82, 0x21, 0xC0, 0x32, 0xDC,
+            0x21, 0x88, 0x2D, 0x77, 0x00, 0xC0, 0x15, 0x10, 0x05, 0x54, 0x01, 0x38, 0x80, 0x28, 0xD1, 0x42, 0x9F, 0x39, 0x65, 0x00,
+            0x00, 0x93, 0x34, 0xE4, 0x00, 0x00, 0x7B, 0xCC, 0x66, 0x00, 0x00, 0xFC, 0x0D, 0x67, 0x99, 0xD5, 0x00, 0xC0, 0x13, 0xC0,
+            0x13, 0x80, 0xCC, 0xCC, 0xA0, 0xA7, 0xC2, 0x75, 0x00, 0xBD, 0xBB, 0xC1, 0xC9, 0xEC, 0xB5, 0x00, 0xC0, 0x15, 0x10, 0x05,
+            0x48, 0x5A, 0x6B, 0xFD, 0xAA, 0x70, 0x02, 0x75, 0x00, 0xFB, 0xDE, 0xFB, 0xC0, 0x00, 0x01, 0xEC, 0xB6, 0x00, 0xFF, 0xD9,
+        ];
+        let expected: Vec<u8> = (0..64u8).flat_map(|i| [i % 8 * 30, i / 8 * 30, (i % 8 + i / 8) * 15]).collect();
+        for transfer_syntax in ["1.2.840.10008.1.2.4.201", "1.2.840.10008.1.2.4.202", "1.2.840.10008.1.2.4.203"] {
+            let hints = CodecHints { transfer_syntax, photometric: "YBR_RCT", ..native_rgb_hints(0) };
+            let dims = TileDims { width: 8, height: 8 };
+            let img = decode_frame(&stream, dims, &hints).expect(transfer_syntax);
+            assert_eq!(img.as_slice(), expected, "{transfer_syntax}");
+            let img = decode_frame_reusing(&stream, dims, &hints, Vec::new()).expect(transfer_syntax);
+            assert_eq!(img.as_slice(), expected, "{transfer_syntax}");
+            assert!(decode_frame(&stream, TileDims { width: 16, height: 8 }, &hints).is_err(), "{transfer_syntax}");
+        }
     }
 
     #[test]

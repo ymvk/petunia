@@ -14,3 +14,6 @@ petunia-core = { path = "../petunia-core", version = "0.1.2" }
 # images, stitched onto the shared JPEGTables prefix), JPEG 2000 (compression
 # codes 33003 / 33005 / 34712) and LZW (LZW-compressed tiles / label images).
 petunia-codec = { path = "../petunia-codec", version = "0.1.2", features = ["jpeg", "jpeg2000", "lzw"] }
+
+# The annotation file kept beside a slide.
+quick-xml = "0.39.3"

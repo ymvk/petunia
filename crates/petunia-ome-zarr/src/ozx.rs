@@ -904,6 +904,16 @@ fn parse_cd_step(
     walker.cd.ensure(src, cd_end, pos, entry_len)?;
     let header = resolve_cd_header(&walker.cd, pos, header)?;
 
+    // A computed offset stands only while the archive goes on as its probed
+    // entries did: this header, of a file or a directory, must start where the
+    // entry before ended, plus the gap they showed. When it does not, the entry
+    // before may have been computed wrong too, so its header is read after all.
+    // Before the pause below, which leaves that entry ready to be read.
+    if walker.trust_cdfh && !follows(walker, header.local_header_offset) {
+        reread_prev(src, walker, map)?;
+        distrust(walker);
+    }
+
     // jsonFirst optimisation: pause without advancing on the first chunk-like
     // entry. Directory placeholders and zarr.json entries are always processed
     // in the eager phase.
@@ -931,26 +941,18 @@ fn parse_cd_step(
             ));
         }
         let lfh = header.local_header_offset;
-        // A computed offset stands only while the archive goes on as its
-        // probed entries did: this header must start where the entry before
-        // ended, plus the gap they showed. When it does not, the entry before
-        // may have been computed wrong too, so its header is read after all.
-        if walker.trust_cdfh && !follows(walker, lfh) {
-            reread_prev(src, walker, map)?;
+        let mut computed = walker.trust_cdfh;
+        let mut data_off = resolve_data_offset(src, walker, &header)?;
+        let ends = |data_off: u64| data_off.checked_add(header.compressed_size).filter(|&end| end <= src.len());
+        if computed && ends(data_off).is_none() {
+            // An extra field shorter than the probed ones: the header says.
             distrust(walker);
+            computed = false;
+            data_off = resolve_data_offset(src, walker, &header)?;
         }
-        let computed = walker.trust_cdfh;
-        let data_off = resolve_data_offset(src, walker, &header)?;
-        let data_end = data_off
-            .checked_add(header.compressed_size)
-            .ok_or_else(|| format!("ozx: entry {:?} data range overflows", header.name))?;
-        if data_end > src.len() {
-            return Err(format!(
-                "ozx: data for {:?} past EOF ({data_end} > {})",
-                header.name,
-                src.len()
-            ));
-        }
+        let data_end = ends(data_off).ok_or_else(|| {
+            format!("ozx: data for {:?} past EOF ({} bytes at {data_off} of {})", header.name, header.compressed_size, src.len())
+        })?;
         if !computed {
             // A header that was read says where its data is, so two in a row
             // show the gap between entries.
@@ -960,10 +962,7 @@ fn parse_cd_step(
                 _ => {}
             }
         }
-        let prev = walker.prev.get_or_insert_with(|| PrevEntry { name: String::new(), lfh: 0, end: 0, computed: false });
-        prev.name.clear();
-        prev.name.push_str(&header.name);
-        (prev.lfh, prev.end, prev.computed) = (lfh, data_end, computed);
+        set_prev(walker, &header.name, lfh, data_end, computed);
         map.insert(
             header.name.clone(),
             Entry {
@@ -977,11 +976,23 @@ fn parse_cd_step(
     }
 
     if is_dir_placeholder {
-        // A directory entry's header takes room too, of a length not read:
-        // the next entry has nothing to be checked against.
-        walker.prev = None;
-        if walker.trust_cdfh {
-            distrust(walker);
+        // A directory entry's header takes room too. While offsets are
+        // computed its length is as well, and the next header checks it as it
+        // checks a file's. Until then the header is not read, and the next
+        // entry has nothing to be checked against.
+        let lfh = header.local_header_offset;
+        let end = match walker.trust_cdfh {
+            true => resolve_data_offset(src, walker, &header)?.checked_add(header.compressed_size),
+            false => None,
+        };
+        match end.filter(|&end| end <= src.len()) {
+            Some(end) => set_prev(walker, &header.name, lfh, end, true),
+            None => {
+                walker.prev = None;
+                if walker.trust_cdfh {
+                    distrust(walker);
+                }
+            }
         }
     }
     walker.pos = header.next;
@@ -992,6 +1003,15 @@ fn parse_cd_step(
         reread_prev(src, walker, map)?;
     }
     Ok(StepResult::Advanced)
+}
+
+/// Keep what the check of the entry after `name` needs, in the string of the
+/// one before.
+fn set_prev(walker: &mut CdWalker, name: &str, lfh: u64, end: u64, computed: bool) {
+    let prev = walker.prev.get_or_insert_with(|| PrevEntry { name: String::new(), lfh: 0, end: 0, computed: false });
+    prev.name.clear();
+    prev.name.push_str(name);
+    (prev.lfh, prev.end, prev.computed) = (lfh, end, computed);
 }
 
 /// Whether something at `at` (the next local header, or the central directory)
@@ -1032,7 +1052,8 @@ fn reread_prev(src: &dyn Source, walker: &mut CdWalker, map: &mut HashMap<String
 
 /// The name and extra-field lengths of the local file header at `lfh`.
 fn read_lfh_lengths(src: &dyn Source, lfh: u64, name: &str) -> Result<(usize, usize), String> {
-    if lfh + 30 > src.len() {
+    // The offset is the file's own 64 bits.
+    if lfh.checked_add(30).is_none_or(|end| end > src.len()) {
         return Err(format!("ozx: LFH for {name:?} past EOF"));
     }
     let head = src
@@ -1177,7 +1198,7 @@ fn resolve_data_offset(
         let k = walker
             .probed_lfh_extra
             .expect("trust_cdfh implies probed_lfh_extra is set");
-        return Ok(lfh + 30 + header.name_len as u64 + k as u64);
+        return Ok(lfh.saturating_add(30 + header.name_len as u64 + k as u64));
     }
     let (lfh_name_len, lfh_extra_len) = read_lfh_lengths(src, lfh, &header.name)?;
     let name_matches = lfh_name_len == header.name_len;
@@ -1499,6 +1520,75 @@ mod tests {
         }
     }
 
+    /// The entry before the one the open pauses on, and the one before a
+    /// directory, have no file after them to show that their offset was
+    /// computed wrong.
+    #[test]
+    fn an_extra_that_changes_before_a_pause_or_a_directory_is_found() {
+        let comment = br#"{"ome":{"version":"0.5","zipFile":{"centralDirectory":{"jsonFirst":true}}}}"#;
+        let extra = [0x55u8, 0x54, 5, 0, 1, 2, 3, 4, 5];
+        let check = |entries: &[(String, Vec<u8>, bool)], json_first: bool, what: &str| {
+            let spec: Vec<(&str, &[u8], &[u8], &[u8])> = entries
+                .iter()
+                .map(|(name, data, odd)| (name.as_str(), data.as_slice(), if *odd { &extra[..] } else { &[] }, &b""[..]))
+                .collect();
+            let data = if json_first { build_archive_with_comment(&spec, comment).0 } else { build_archive(&spec).0 };
+            let store = store_of(&data);
+            for (name, data, _) in entries.iter().filter(|e| !e.0.ends_with('/')) {
+                let got = store.read_key(name).unwrap_or_else(|e| panic!("{what}: {name}: {e}"));
+                assert_eq!(got.as_ref(), Some(data), "{what}: {name}");
+            }
+        };
+        for json_first in [true, false] {
+            for (count, odd) in (1..9).flat_map(|n| (0..n).map(move |odd| (n, odd))) {
+                let meta = (0..count).map(|i| {
+                    let name = if i == 0 { "zarr.json".into() } else { format!("{i}/zarr.json") };
+                    (name, format!("{{\"i\":{i}}}").into_bytes(), i == odd)
+                });
+                let chunks = (0..4u8).map(|i| (format!("c/{i}"), vec![i; 9], false));
+                let entries: Vec<_> = meta.chain(chunks).collect();
+                check(&entries, json_first, &format!("{count} of metadata, extra on {odd}, json first {json_first}"));
+            }
+            // One of the files before the directory, or the directory itself.
+            for (at, odd) in (1..12).flat_map(|at| (0..=at).map(move |odd| (at, odd))) {
+                let mut entries: Vec<_> = (0..12u8)
+                    .map(|i| (if i == 0 { "zarr.json".into() } else { format!("c/{i}") }, vec![i + 1; 7], usize::from(i) == odd && odd < at))
+                    .collect();
+                entries.insert(at, ("c/".into(), vec![], odd == at));
+                check(&entries, json_first, &format!("directory at {at}, extra on {odd}, json first {json_first}"));
+            }
+        }
+    }
+
+    #[test]
+    fn an_offset_computed_past_the_end_is_read_from_its_header() {
+        let long = vec![0u8; 60_000];
+        let names: Vec<String> = (0..9).map(|i| format!("c/{i}")).collect();
+        let spec: Vec<(&str, &[u8], &[u8], &[u8])> = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| (name.as_str(), &b"payload"[..], if i < 8 { long.as_slice() } else { &[] }, &b""[..]))
+            .collect();
+        let store = store_of(&build_archive(&spec).0);
+        for name in &names {
+            assert_eq!(store.read_key(name).unwrap().as_deref(), Some(&b"payload"[..]), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_local_header_at_the_end_of_64_bits_is_refused() {
+        for offset in [u64::MAX, u64::MAX - 10, u64::MAX - 40, 1 << 63] {
+            // A ZIP64 extra field of the one offset, which its 32-bit field
+            // leaves to it.
+            let extra = [&[1, 0, 8, 0][..], &offset.to_le_bytes()].concat();
+            let (mut data, _) = build_archive(&[("zarr.json", b"{}", b"", &extra)]);
+            let header = data.windows(4).position(|w| w == SIG_CDFH.to_le_bytes()).unwrap();
+            data[header + 42..header + 46].fill(0xFF);
+            let err = parse(&data).err().expect("refused");
+            assert!(err.contains("past EOF"), "{offset:#x}: {err}");
+        }
+    }
+
     /// An archive of constant extras is still resolved from the directory
     /// alone once probed: the check that guards it reads nothing.
     #[test]
@@ -1516,12 +1606,19 @@ mod tests {
                 self.0.range(offset, len)
             }
         }
-        let (data, _) = chunks_with_extras(200, false, |_| Vec::new());
-        let src = Arc::new(Counting(MemSource::new(data), AtomicUsize::new(0)));
-        let store = OzxStore::from_source(src.clone()).expect("open");
-        assert_eq!(store.entry_count(), 201);
-        let headers = src.1.load(Ordering::Relaxed);
-        assert!(headers <= PROBE_THRESHOLD + 2, "{headers} local headers read for 201 entries");
+        let read = |data: Vec<u8>, count: usize| {
+            let src = Arc::new(Counting(MemSource::new(data), AtomicUsize::new(0)));
+            let store = OzxStore::from_source(src.clone()).expect("open");
+            assert_eq!(store.entry_count(), count);
+            let headers = src.1.load(Ordering::Relaxed);
+            assert!(headers <= PROBE_THRESHOLD + 2, "{headers} local headers read for {count} entries");
+        };
+        read(chunks_with_extras(200, false, |_| Vec::new()).0, 201);
+        // The same with a directory entry before every fourth file.
+        let names: Vec<String> = (0..200).map(|i| if i % 5 == 0 { format!("{i}/") } else { format!("{i}") }).collect();
+        let entries: Vec<(&str, &[u8], &[u8], &[u8])> =
+            names.iter().map(|n| (n.as_str(), if n.ends_with('/') { &b""[..] } else { b"payload" }, &b"\x55\x54\x01\0\x07"[..], &b""[..])).collect();
+        read(build_archive(&entries).0, 160);
     }
 
     /// A central directory that stops parsing part-way is an error for the

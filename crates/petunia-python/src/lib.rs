@@ -24,6 +24,7 @@
 
 use pyo3::prelude::*;
 
+mod annotation;
 mod convert;
 mod filter;
 mod icc;
@@ -181,6 +182,8 @@ fn petunia(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<parallel::ParTileIterator>()?;
     m.add_class::<parallel::BatchedParIterator>()?;
     m.add_class::<metadata::Metadata>()?;
+    m.add_class::<annotation::AnnotationGroup>()?;
+    m.add_class::<annotation::Annotation>()?;
     m.add_class::<resolution::Resolution>()?;
     m.add_class::<filter::Filter>()?;
     m.add_class::<icc::SrgbTransform>()?;

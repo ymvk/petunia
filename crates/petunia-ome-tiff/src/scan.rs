@@ -17,18 +17,26 @@
 //! one [`InnerLevel`], and a read of several channels gathers them from their
 //! planes with [`petunia_tiff::read_pages`]. What this module adds is which
 //! IFD is which plane of which series, and what the OME-XML says about it.
+//!
+//! A file that stores its planes in dimension order has every page's decoder
+//! made when it is opened. One whose metadata places them otherwise, or in the
+//! other files of a set (`planes`), makes a page's when it is read.
 
-use std::collections::HashMap;
-use std::path::Path;
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use petunia_core::{Array, Axes, AxisExtent, ChannelDesc, ChannelStorage, DimensionOrder, Error, ImageDesc, ImageRole, LevelBackend, LevelInfo, LevelRect, Photometric, Plane, Metadata, Result, Source, metadata};
-
-use petunia_core::ImageParts;
+use petunia_core::{
+    metadata, Array, Axes, AxisExtent, ChannelDesc, ChannelStorage, DimensionOrder, Error, ImageDesc, ImageParts, ImageRole, LevelBackend,
+    LevelInfo, LevelRect, Metadata, Note, Photometric, Plane, Result, Source,
+};
+use petunia_core::annotation::Annotations;
 use petunia_tiff::InnerLevel;
-use petunia_tiff::pyramid::is_reduced_resolution;
+
 use crate::ome_xml::{self, OmeImage, OmeMetadata};
-use crate::tiff::{Ifd, TiffReader, tags};
+use crate::planes::{self, FileSet, Home, Layout, PlaneAt, PlaneMap, TiffFile};
+use crate::roi::{self, Target};
+use crate::tiff::{tags, Ifd, TiffReader};
 
 
 /// An opened OME-TIFF container.
@@ -37,70 +45,215 @@ use crate::tiff::{Ifd, TiffReader, tags};
 /// declares. Builds a [`petunia_core::Scan`]; each series is reachable via
 /// its `images()` index.
 pub struct Scan {
-    #[allow(dead_code)]
-    source: Arc<dyn Source>,
+    /// Where the OME-XML is, for the regions drawn over the images.
+    document: Document,
+    /// What each series is in that document, in the scan's order.
+    targets: Arc<[Target]>,
     pyramids: Vec<SeriesPyramid>,
     properties: Metadata,
+    default_idx: usize,
+    notes: Vec<Note>,
+}
+
+/// The file whose OME-XML describes a scan.
+#[derive(Clone)]
+enum Document {
+    /// The one opened.
+    Here(Arc<dyn Source>),
+    /// Another of its set.
+    Beside(PathBuf),
+}
+
+impl Document {
+    /// The OME-XML, read from the file, or `None` when it holds none.
+    fn read(&self) -> Result<Option<String>> {
+        let source = match self {
+            Document::Here(source) => Arc::clone(source),
+            Document::Beside(path) => petunia_core::source::open_file(path)?,
+        };
+        match metadata_alone(&*source)? {
+            Some(text) => Ok(Some(text)),
+            None => Ok(Some(TiffFile::new(source)?.description()?).filter(|text| is_ome(text))),
+        }
+    }
 }
 
 impl Scan {
+    /// Open the OME-TIFF at `path`, or the set of files it is one of.
+    ///
+    /// Any file of a set opens the whole set, whether it is one of its TIFFs or
+    /// the `.companion.ome` or `.ome.xml` file that holds its metadata. The
+    /// other files are looked for in the same folder.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`] when the file cannot be opened, and
+    /// [`Error::InvalidFormat`] or [`Error::UnsupportedFormat`] when it is not
+    /// an OME-TIFF this reader can decode, or metadata alone with none of its
+    /// TIFFs beside it.
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
-        Self::from_source(petunia_core::source::open_file(path.as_ref())?)
+        let path = path.as_ref();
+        Self::parse(petunia_core::source::open_file(path)?, Some(path))
     }
 
     /// Parse an OME-TIFF over an already-open [`Source`], such as an in-memory
     /// buffer, positioned file reads, or another byte-range provider.
     ///
     /// [`Scan::open`] is this over the file ([`petunia_core::source::open_file`]).
+    /// A source has no folder, so of a set this reads the planes that `source`
+    /// itself holds.
+    ///
+    /// # Errors
+    ///
+    /// As [`Scan::open`].
     pub fn from_source(source: Arc<dyn Source>) -> Result<Self> {
-        let (reader, ifds) = TiffReader::from_source(Arc::clone(&source))?;
+        Self::parse(source, None)
+    }
 
-        // OME-XML lives in the first IFD's ImageDescription.
-        let description = ifds
-            .first()
-            .and_then(|ifd| ifd.get(tags::IMAGE_DESCRIPTION))
-            .map(|e| reader.entry_ascii(e))
-            .transpose()?
-            .unwrap_or_default();
-        let mut ome = if description.contains("<OME") || description.contains(":OME") {
-            ome_xml::parse(&description)?
-        } else {
-            // Not OME-XML - treat as a single synthetic series.
-            OmeMetadata::default()
+    fn parse(source: Arc<dyn Source>, path: Option<&Path>) -> Result<Self> {
+        let mut notes = Vec::new();
+        // OME-XML lives in the first IFD's ImageDescription, or is the file.
+        let (here, own) = match tiff_or_metadata(&source)? {
+            Stored::Metadata(text) => (None, ome_xml::parse(&text)?),
+            Stored::Tiff(file) => {
+                let description = file.description()?;
+                // A description that is not OME-XML makes one series.
+                let own = if is_ome(&description) { ome_xml::parse(&description)? } else { OmeMetadata::default() };
+                (Some(file), own)
+            }
+        };
+        let own_uuid = own.uuid.clone();
+        let mut document = Document::Here(Arc::clone(&source));
+        let (mut ome, home) = match own.binary_only.as_ref().map(|b| b.metadata_file.as_deref().unwrap_or_default()) {
+            Some(name) if own.images.is_empty() => match path.and_then(Path::parent).map(|dir| elsewhere(dir, name)) {
+                Some(Ok((found, home, path))) => {
+                    document = Document::Beside(path);
+                    (found, home)
+                }
+                failed => {
+                    let why = failed.and_then(Result::err).map_or_else(String::new, |e| format!(" ({e})"));
+                    notes.push(Note::material(format!(
+                        "This file's metadata is in {name}, which cannot be read from here{why}; reading its pages as one image without it"
+                    )));
+                    (own, Home::Here)
+                }
+            },
+            _ if here.is_none() => (own, Home::MetadataOnly),
+            _ => (own, Home::Here),
         };
 
-        let layout = build_series_ifds(&reader, &ifds, &ome)?;
-        // Reorder so the largest pyramid is series 0.
-        let series_ifds = reorder_series_main_first(
-            &reader,
-            &ifds,
-            &mut ome,
-            layout.series_ifds,
-        );
-        let legacy_pyramids = layout.legacy_pyramids;
-
-        let properties = build_root_properties(&ome);
-
-        // Build one SeriesPyramid per series.
-        let mut pyramids: Vec<SeriesPyramid> = Vec::with_capacity(series_ifds.len());
-        let mut image_descs: Vec<ImageDesc> = Vec::with_capacity(series_ifds.len());
-        for (series_idx, chain) in series_ifds.iter().enumerate() {
-            let img_meta = ome.images.get(series_idx);
-            let pyramid = SeriesPyramid::build(
-                Arc::clone(&source),
-                &reader,
-                &ifds,
-                &legacy_pyramids,
-                series_idx,
-                chain,
-                img_meta,
-            )?;
-            image_descs.push(pyramid.desc.clone());
-            pyramids.push(pyramid);
+        let declared = ome.images.len();
+        let in_order = |file: &TiffFile| chains(file, &ome).into_iter().zip(&ome.images).map(|(chain, im)| (sizes_of(im, chain.len()), chain)).collect();
+        let (here, layout) = planes::layout(&ome, home, here, own_uuid.as_deref(), path, in_order)?;
+        let mut plans: Vec<SeriesPlan> = Vec::new();
+        // The document's own number for each plan's image.
+        let mut numbers: Vec<usize> = Vec::new();
+        match layout {
+            Layout::InOrder(note) => {
+                notes.extend(note.map(Note::material));
+                let file = here.ok_or_else(|| Error::InvalidFormat("OME-XML that names no TIFF".into()))?;
+                plans.extend(chains(&file, &ome).into_iter().map(|chain| SeriesPlan::InOrder { file: Arc::clone(&file), chain }));
+                numbers.extend(0..plans.len());
+            }
+            Layout::Mapped { set, maps, absent } => {
+                if let Some(first) = absent.first() {
+                    let files = if absent.len() == 1 { "a file that is".to_owned() } else { format!("{} files that are", absent.len()) };
+                    notes.push(Note::material(format!("The metadata names {files} not there, such as {first}; the planes in them are left out")));
+                }
+                let mut kept = Vec::with_capacity(maps.len());
+                for ((k, mut image), map) in std::mem::take(&mut ome.images).into_iter().enumerate().zip(maps) {
+                    let Some(map) = map else {
+                        notes.push(Note::material(format!("Image {k} is left out, as no page of it is there")));
+                        continue;
+                    };
+                    if let Some(left_out) = map.left_out() {
+                        notes.push(Note::material(format!("Image {k} has pages for {left_out}, and reads as those")));
+                    }
+                    let channels = &mut image.pixels.channels;
+                    if channels.len() == map.declared[2] as usize {
+                        *channels = map.kept[2].iter().map(|&c| channels[c as usize].clone()).collect();
+                    }
+                    kept.push(image);
+                    numbers.push(k);
+                    plans.push(SeriesPlan::Mapped { set: Arc::clone(&set), map: Arc::new(map) });
+                }
+                ome.images = kept;
+                if plans.is_empty() {
+                    let named = absent.first().map_or_else(String::new, |name| format!(", such as {name}"));
+                    return Err(Error::InvalidFormat(format!("none of the pages this OME-XML names are there{named}")));
+                }
+            }
         }
 
-        Ok(Scan { source, pyramids, properties })
+        // One SeriesPyramid per series, the main one first.
+        let mut series = Vec::with_capacity(plans.len());
+        for (i, plan) in plans.iter().enumerate() {
+            let (pyramid, rank) = SeriesPyramid::build(i, plan, ome.images.get(i))?;
+            series.push((rank, i, pyramid));
+        }
+        series.sort_by_key(|(rank, i, _)| (*rank, *i));
+        // Of a set that holds an image per file, the one opened is meant.
+        let default_idx = series.iter().position(|(_, i, _)| plans[*i].is_in_file_opened()).unwrap_or(0);
+        let main = series.get(default_idx).and_then(|(_, i, _)| ome.images.get(*i));
+        let properties = build_root_properties(&ome, main);
+        let targets = series
+            .iter()
+            .filter(|(_, i, _)| numbers[*i] < declared)
+            .map(|(_, i, pyramid)| Target { xml: numbers[*i], kept: plans[*i].kept().cloned(), channels: pyramid.channel_planes })
+            .collect();
+        let pyramids = series.into_iter().enumerate().map(|(k, (_, _, pyramid))| pyramid.at(k)).collect();
+
+        Ok(Scan { document, targets, pyramids, properties, default_idx, notes })
     }
+}
+
+/// Whether `text` is an OME-XML document.
+fn is_ome(text: &str) -> bool {
+    text.contains("<OME") || text.contains(":OME")
+}
+
+/// What a file of a set is.
+enum Stored {
+    Tiff(TiffFile),
+    /// An OME-XML file, with its text.
+    Metadata(String),
+}
+
+/// Open `source` as a TIFF or, when it is none, as an OME-XML file.
+fn tiff_or_metadata(source: &Arc<dyn Source>) -> Result<Stored> {
+    TiffFile::new(Arc::clone(source)).map(Stored::Tiff).or_else(|e| match metadata_alone(&**source) {
+        Ok(Some(text)) => Ok(Stored::Metadata(text)),
+        _ => Err(e),
+    })
+}
+
+/// The text of `source` when it is an OME-XML file.
+fn metadata_alone(source: &dyn Source) -> Result<Option<String>> {
+    let head = source.range(0, source.len().min(4096) as usize)?;
+    let text = String::from_utf8_lossy(&head);
+    if !text.trim_start_matches('\u{feff}').trim_start().starts_with('<') || !is_ome(&text) {
+        return Ok(None);
+    }
+    let len = usize::try_from(source.len()).map_err(|_| Error::InvalidFormat("an OME-XML file too large to read".into()))?;
+    Ok(Some(String::from_utf8_lossy(&source.range(0, len)?).trim_start_matches('\u{feff}').to_owned()))
+}
+
+/// The metadata in the file `name` of `dir`, an OME-XML file or an OME-TIFF.
+fn elsewhere(dir: &Path, name: &str) -> Result<(OmeMetadata, Home, PathBuf)> {
+    let path: PathBuf = planes::sibling(dir, name).ok_or_else(|| Error::InvalidFormat("it is not there".into()))?;
+    let source = petunia_core::source::open_file(&path)?;
+    let (ome, home) = match tiff_or_metadata(&source)? {
+        Stored::Metadata(text) => (ome_xml::parse(&text)?, Home::MetadataOnly),
+        Stored::Tiff(file) => {
+            let ome = ome_xml::parse(&file.description()?)?;
+            let uuid = ome.uuid.clone();
+            (ome, Home::Sibling { path: path.clone(), uuid })
+        }
+    };
+    if ome.images.is_empty() {
+        return Err(Error::InvalidFormat("it describes no image".into()));
+    }
+    Ok((ome, home, path))
 }
 
 impl Scan {
@@ -125,7 +278,12 @@ impl Scan {
                 default_plane: p.plane_default(),
             })
             .collect();
-        petunia_core::Scan::from_parts(images, self.properties.clone(), 0)
+        let scan = petunia_core::Scan::from_parts(images, self.properties.clone(), self.default_idx).with_notes(self.notes.clone());
+        if self.targets.is_empty() {
+            return scan;
+        }
+        let (document, targets) = (self.document.clone(), Arc::clone(&self.targets));
+        scan.with_annotations(move || document.read()?.map_or_else(|| Ok(Annotations::default()), |xml| roi::read(&xml, &targets)))
     }
 }
 
@@ -186,6 +344,46 @@ pub struct SeriesPyramid {
     /// What the OME-XML says about each channel, empty when it says nothing.
     /// See [`channel_descs`].
     channels: Vec<ChannelDesc>,
+    /// Its channel planes, and the samples of each.
+    channel_planes: (u32, u32),
+    default_plane: Plane,
+}
+
+/// Where a series' planes are.
+enum SeriesPlan {
+    /// In the directories `chain` of `file`, in dimension order.
+    InOrder { file: Arc<TiffFile>, chain: Vec<usize> },
+    /// Where `map` says.
+    Mapped { set: Arc<FileSet>, map: Arc<PlaneMap> },
+}
+
+impl SeriesPlan {
+    /// The first page's file and directory, or `None` when there is none.
+    fn first_page(&self) -> Result<Option<(Arc<TiffFile>, usize)>> {
+        match self {
+            SeriesPlan::InOrder { file, chain } => Ok(chain.first().map(|&i| (Arc::clone(file), i))),
+            SeriesPlan::Mapped { set, map } => {
+                let file = set.file(map.model.file)?;
+                Ok(file.directory(map.model.page).map(|i| (file, i)))
+            }
+        }
+    }
+
+    /// The timepoints, focal planes and channel planes there are, where some
+    /// are missing.
+    fn kept(&self) -> Option<&[Vec<u32>; 3]> {
+        match self {
+            SeriesPlan::Mapped { map, .. } if map.sizes != map.declared => Some(&map.kept),
+            _ => None,
+        }
+    }
+
+    fn is_in_file_opened(&self) -> bool {
+        match self {
+            SeriesPlan::InOrder { .. } => true,
+            SeriesPlan::Mapped { map, .. } => map.pages.iter().any(|(_, page)| page.file == planes::HERE),
+        }
+    }
 }
 
 impl SeriesPyramid {
@@ -193,56 +391,32 @@ impl SeriesPyramid {
     ///
     /// Multi-Z fluorescence (Xenium morphology etc.) wants the middle Z;
     /// single-plane series fall back to ZERO via integer division. Time starts
-    /// at the first point, not the middle of the series.
+    /// at the first point, not the middle of the series. A series with planes
+    /// missing gives the first plane it holds when that one is not whole.
     ///
     /// Inherent because `Scan::to_scan` needs it while building `ImageParts`.
     pub(crate) fn plane_default(&self) -> Plane {
-        let axes = &self.desc.axes;
-        Plane { t: 0, z: axes.z.size / 2 }
+        self.default_plane
     }
 
-    fn build(
-        source: Arc<dyn Source>,
-        reader: &TiffReader,
-        ifds: &[Ifd],
-        legacy_pyramids: &HashMap<usize, Vec<usize>>,
-        series_idx: usize,
-        chain: &[usize],
-        img_meta: Option<&OmeImage>,
-    ) -> Result<Self> {
-        if chain.is_empty() {
+    /// The pyramid of `plan`, image `series_idx` of the metadata, and where it
+    /// ranks among the scan's.
+    fn build(series_idx: usize, plan: &SeriesPlan, img_meta: Option<&OmeImage>) -> Result<(Self, Rank)> {
+        let Some((file, first)) = plan.first_page()? else {
             return Err(Error::InvalidFormat(format!(
                 "series {series_idx} has no IFDs"
             )));
-        }
-
-        // Series axis extents (from OME-XML when available).
-        let (size_z, size_t, dim_order_str) = match img_meta {
-            Some(im) => (
-                im.pixels.size_z.max(1),
-                im.pixels.size_t.max(1),
-                im.pixels.dimension_order.as_str(),
-            ),
-            None => (1u32, 1u32, "XYZCT"),
         };
-        // Effective C-plane count = top-level IFDs in this series per (z, t),
-        // read from the actual chain rather than OME-XML `SizeC/SamplesPerPixel`.
-        // The two disagree for PlanarConfiguration=2 RGB (`SizeC=3` stored as a
-        // single planar IFD with `SamplesPerPixel=3`): the channels live inside
-        // one IFD, so `eff_c = 1` and the inner samples-per-pixel supply the 3
-        // channels - giving `total_c = eff_c * inner = 3`, not a double-counted 9.
-        // Sizes whose product passes the chain's length (or a u32) describe
-        // more planes than the file holds: the division is then 0, and one
-        // channel plane per (z, t) stands.
-        let per_stack = (size_z as u64).saturating_mul(size_t as u64);
-        let eff_c = ((chain.len() as u64 / per_stack) as u32).max(1);
-        let plane_count = (eff_c as u64).saturating_mul(per_stack);
-        if plane_count as usize != chain.len() {
-            // OME-XML's declared plane count doesn't match the IFD chain
-            // we found. Common with simple single-plane OME-TIFFs that
-            // skip the <Plane> elements entirely; trust the chain.
-        }
-        let dimension_order = parse_dim_order(dim_order_str);
+        // The levels of each plane made now, and those every plane is like.
+        let (per_plane, sizes): (Vec<Vec<InnerLevel>>, PlaneAt) = match plan {
+            SeriesPlan::InOrder { file, chain } => {
+                let sizes = img_meta.map_or([1, 1, chain.len() as u32], |im| sizes_of(im, chain.len()));
+                (chain.iter().map(|&i| file.pyramid(i)).collect::<Result<_>>()?, sizes)
+            }
+            SeriesPlan::Mapped { set, map } => (vec![set.levels(map.model)?.to_vec()], map.sizes),
+        };
+        let [size_t, size_z, eff_c] = sizes;
+        let dimension_order = parse_dim_order(img_meta.map_or("XYZCT", |im| im.pixels.dimension_order.as_str()));
         let plane_lookup = PlaneLookup {
             size_z,
             size_c: eff_c,
@@ -250,45 +424,9 @@ impl SeriesPyramid {
             dimension_order,
         };
 
-        // Parse per-plane pyramid chains. For each plane in the series, walk
-        // its top IFD's SubIFDs + any legacy reduced siblings to discover
-        // the resolution levels. Sort each plane's level list largest-first
-        // and assume all planes share the same pyramid structure (the
-        // standard OME-TIFF convention).
-        let mut per_plane_levels: Vec<Vec<InnerLevel>> = Vec::with_capacity(chain.len());
-        for (plane_idx, &top_idx) in chain.iter().enumerate() {
-            let top_ifd = &ifds[top_idx];
-            let mut level_ifds: Vec<Ifd> = vec![top_ifd.clone()];
-            if let Some(e) = top_ifd.get(tags::SUB_IFDS) {
-                let offsets = reader.entry_u64(e)?;
-                for off in offsets {
-                    // An offset of 0 is a slot a writer left unfilled, not an
-                    // IFD at the head of the file.
-                    if off == 0 {
-                        continue;
-                    }
-                    let (sub_ifd, _) = reader.read_ifd(off)?;
-                    level_ifds.push(sub_ifd);
-                }
-            }
-            if let Some(reduced) = legacy_pyramids.get(&top_idx) {
-                for &reduced_idx in reduced {
-                    level_ifds.push(ifds[reduced_idx].clone());
-                }
-            }
-            let mut parsed: Vec<InnerLevel> = Vec::with_capacity(level_ifds.len());
-            for ifd in &level_ifds {
-                // A palette page reads as the samples it stores. Its colour
-                // map is a channel's display table, not what was measured.
-                let lvl = InnerLevel::from_ifd_unmapped(Arc::clone(&source), reader, ifd)?;
-                parsed.push(lvl);
-            }
-            parsed.sort_by_key(|l| std::cmp::Reverse(l.info.width));
-            let _ = plane_idx;
-            per_plane_levels.push(parsed);
-        }
-        let n_resolutions = per_plane_levels[0].len();
-        for (p, levels) in per_plane_levels.iter().enumerate() {
+        // Every plane has the same pyramid (the standard OME-TIFF convention).
+        let n_resolutions = per_plane[0].len();
+        for (p, levels) in per_plane.iter().enumerate() {
             if levels.len() != n_resolutions {
                 return Err(Error::InvalidFormat(format!(
                     "series {series_idx} plane {p} has {} resolutions, expected {}",
@@ -298,22 +436,15 @@ impl SeriesPyramid {
             }
         }
 
+        let channel_planes = (eff_c, per_plane[0][0].info.axes.c.size.max(1));
         // Compute downsamples from the base level (largest).
-        let base_width = per_plane_levels[0][0].info.width as f64;
+        let base_width = per_plane[0][0].info.width as f64;
 
-        // Pivot into per-resolution Vec<InnerLevel>. Plane p's resolution
-        // r ends up at out[r].planes[p].
+        // Plane p's resolution r goes to level r's planes[p].
         let mut levels: Vec<Level> = Vec::with_capacity(n_resolutions);
+        let mut per_plane: Vec<_> = per_plane.into_iter().map(Vec::into_iter).collect();
         for r in 0..n_resolutions {
-            let mut planes: Vec<InnerLevel> = Vec::with_capacity(chain.len());
-            for plane in &per_plane_levels {
-                // Move out of per_plane_levels - but we can't move out of
-                // a borrowed Vec. Workaround: clone the InnerLevel (cheap
-                // - share Arc<dyn Source>, Vec<u64> offsets/byte_counts get
-                // cloned). Acceptable; the alternative is a much bigger
-                // restructure.
-                planes.push(plane[r].clone());
-            }
+            let planes: Vec<InnerLevel> = per_plane.iter_mut().filter_map(Iterator::next).collect();
             // Recompute downsample from this resolution's width.
             let mut info = planes[0].info.clone();
             info.downsample = base_width / info.width as f64;
@@ -322,9 +453,11 @@ impl SeriesPyramid {
             //   brightfield: eff_c=1, inner=3 -> 3 interleaved RGB channels
             //   fluorescence: eff_c=N, inner=1 -> N planar channels
             let inner_s = planes[0].info.axes.c.size.max(1);
-            let total_c = eff_c * inner_s;
+            let total_c = eff_c.checked_mul(inner_s).ok_or_else(|| {
+                Error::InvalidFormat(format!("series {series_idx} has {eff_c} channel planes of {inner_s} samples"))
+            })?;
             let (channel_storage, photometric) = if eff_c == 1 && inner_s > 1 {
-                (ChannelStorage::Interleaved, Photometric::from_samples(inner_s))
+                (ChannelStorage::Interleaved, planes[0].info.photometric)
             } else if total_c == 1 {
                 (ChannelStorage::Planar, Photometric::Grayscale)
             } else {
@@ -333,10 +466,13 @@ impl SeriesPyramid {
             info.channel_storage = channel_storage;
             info.photometric = photometric;
             info.axes = build_axes(size_z, total_c, size_t, dimension_order);
+            let pages = match plan {
+                SeriesPlan::InOrder { .. } => Pages::InOrder(planes, plane_lookup),
+                SeriesPlan::Mapped { set, map } => Pages::Mapped { set: Arc::clone(set), map: Arc::clone(map), resolution: r, resolutions: n_resolutions },
+            };
             levels.push(Level {
-                planes,
+                pages,
                 info,
-                plane_lookup,
                 samples: inner_s,
             });
         }
@@ -344,10 +480,14 @@ impl SeriesPyramid {
         // Embedded ICC color profile (TIFF tag 34675) lives in the base
         // full-resolution IFD. Scan this series's top-level plane IFDs and
         // take the first that carries it.
-        let icc = chain
+        let tops: &[usize] = match plan {
+            SeriesPlan::InOrder { chain, .. } => chain,
+            SeriesPlan::Mapped { .. } => &[first],
+        };
+        let icc = tops
             .iter()
-            .find_map(|&top_idx| ifds[top_idx].get(tags::INTER_COLOR_PROFILE))
-            .map(|e| reader.entry_profile(e))
+            .find_map(|&top_idx| file.ifds[top_idx].get(tags::INTER_COLOR_PROFILE))
+            .map(|e| file.reader.entry_profile(e))
             .transpose()?;
 
         let name = img_meta.and_then(|im| im.name.clone());
@@ -363,30 +503,79 @@ impl SeriesPyramid {
         };
 
         let channels = channel_descs(img_meta, desc.axes.c.size, desc.channel_storage);
+        let middle = Plane { t: 0, z: desc.axes.z.size / 2 };
+        let default_plane = match plan {
+            SeriesPlan::Mapped { map, .. } if (0..eff_c).any(|c| map.page([0, middle.z, c]).is_none()) => {
+                map.pages.first().map_or(middle, |([t, z, _], _)| Plane { t: *t, z: *z })
+            }
+            _ => middle,
+        };
 
         // Shared only once every level is final.
         let levels = levels.into_iter().map(std::sync::Arc::new).collect();
-        Ok(SeriesPyramid { desc, series_idx, levels, icc, channels })
+        let pyramid = SeriesPyramid { desc, series_idx, levels, icc, channels, channel_planes, default_plane };
+        Ok((pyramid, rank(&file.reader, &file.ifds[first])))
     }
+
+    /// This pyramid as the scan's series `series_idx`.
+    fn at(mut self, series_idx: usize) -> Self {
+        self.series_idx = series_idx;
+        self.desc.role = role_for(series_idx, self.desc.name.as_deref());
+        self
+    }
+}
+
+/// What puts one series before another. A full-size page comes before a reduced
+/// one, then one with levels, then the wider one.
+type Rank = (bool, bool, std::cmp::Reverse<u32>);
+
+/// The rank of the series whose first page is `ifd`.
+fn rank(reader: &TiffReader, ifd: &Ifd) -> Rank {
+    let value = |tag| ifd.get(tag).and_then(|e| reader.entry_scalar_u32(e).ok()).unwrap_or(0);
+    let is_reduced = (value(tags::NEW_SUBFILE_TYPE) & 0x1) != 0;
+    (is_reduced, ifd.get(tags::SUB_IFDS).is_none(), std::cmp::Reverse(value(tags::IMAGE_WIDTH)))
 }
 
 /// One resolution of one series, dispatching per-plane decodes through the
 /// series's [`DimensionOrder`].
 pub struct Level {
-    /// One [`InnerLevel`] per `(z, c, t)` plane at this resolution.
-    ///
-    /// Indexed by `plane_lookup.index_for(z, c, t)`.
-    planes: Vec<InnerLevel>,
+    pages: Pages,
     /// Shared LevelInfo (geometry identical across planes; axes mirrored
     /// from the parent series).
     info: LevelInfo,
-    plane_lookup: PlaneLookup,
     /// Inner chunky samples-per-pixel of one IFD plane (3 for brightfield RGB,
     /// 1 for fluorescence).
     ///
     /// Total logical channels = `eff_c * samples`, and logical channel `k` is
     /// sample `k % samples` of IFD plane `k / samples`.
     samples: u32,
+}
+
+/// The pages of one resolution.
+enum Pages {
+    /// One [`InnerLevel`] per `(z, c, t)` plane at this resolution, indexed by
+    /// [`PlaneLookup::index_for`].
+    InOrder(Vec<InnerLevel>, PlaneLookup),
+    /// Level `resolution` of the page that `map` gives for a plane, made when it
+    /// is first read.
+    Mapped { set: Arc<FileSet>, map: Arc<PlaneMap>, resolution: usize, resolutions: usize },
+}
+
+/// A plane's page, held by the level or shared with the file it is in.
+enum Page<'a> {
+    Held(&'a InnerLevel),
+    Shared(Arc<Vec<InnerLevel>>, usize),
+}
+
+impl Deref for Page<'_> {
+    type Target = InnerLevel;
+
+    fn deref(&self) -> &InnerLevel {
+        match self {
+            Page::Held(level) => level,
+            Page::Shared(levels, resolution) => &levels[*resolution],
+        }
+    }
 }
 
 /// Native `LevelBackend`.
@@ -415,7 +604,8 @@ impl LevelBackend for Level {
             return self.page(plane, e0)?.read_region(rect, within, layout);
         }
         // Spans multiple IFD planes (multichannel fluorescence).
-        petunia_tiff::read_pages(&self.pages(plane, e0, e1)?, s, within, rect, layout)
+        let pages = self.pages(plane, e0, e1)?;
+        petunia_tiff::read_pages(&pages.iter().map(Deref::deref).collect::<Vec<_>>(), s, within, rect, layout)
     }
 
     fn decode_into(
@@ -432,7 +622,8 @@ impl LevelBackend for Level {
         if e0 == e1 {
             return self.page(plane, e0)?.read_region_into(rect, within, layout, out);
         }
-        petunia_tiff::read_pages_into(&self.pages(plane, e0, e1)?, s, within, rect, layout, out)
+        let pages = self.pages(plane, e0, e1)?;
+        petunia_tiff::read_pages_into(&pages.iter().map(Deref::deref).collect::<Vec<_>>(), s, within, rect, layout, out)
     }
 }
 
@@ -442,19 +633,38 @@ impl Level {
     }
 
     /// The IFD plane that holds samples `e * samples..(e + 1) * samples` of
-    /// `plane`, found through the series's dimension order.
-    fn page(&self, plane: Plane, e: u32) -> Result<&InnerLevel> {
-        let plane_idx = self.plane_lookup.index_for(plane.z, e, plane.t);
-        self.planes.get(plane_idx).ok_or_else(|| {
-            Error::Parse(format!(
-                "plane_index {plane_idx} out of range for {} planes",
-                self.planes.len()
-            ))
-        })
+    /// `plane`, found through the series's dimension order or its plane map.
+    fn page(&self, plane: Plane, e: u32) -> Result<Page<'_>> {
+        match &self.pages {
+            Pages::InOrder(planes, lookup) => {
+                let plane_idx = lookup.index_for(plane.z, e, plane.t);
+                planes.get(plane_idx).map(Page::Held).ok_or_else(|| {
+                    Error::Parse(format!(
+                        "plane_index {plane_idx} out of range for {} planes",
+                        planes.len()
+                    ))
+                })
+            }
+            Pages::Mapped { set, map, resolution, resolutions } => {
+                let what = || format!("channel plane {e} at timepoint {} and focal plane {}", plane.t, plane.z);
+                let at = map
+                    .page([plane.t, plane.z, e])
+                    .ok_or_else(|| Error::InvalidFormat(format!("the OME-TIFF has no page for {}", what())))?;
+                let levels = set.levels(at)?;
+                let alike = levels.len() == *resolutions && {
+                    let (page, level) = (&levels[*resolution].info, &self.info);
+                    (page.width, page.height, page.sample_type, page.axes.c.size.max(1)) == (level.width, level.height, level.sample_type, self.samples)
+                };
+                if !alike {
+                    return Err(Error::InvalidFormat(format!("the page of {} is not of the image's size, samples and levels", what())));
+                }
+                Ok(Page::Shared(levels, *resolution))
+            }
+        }
     }
 
     /// IFD planes `e0..=e1` of `plane`, in channel order.
-    fn pages(&self, plane: Plane, e0: u32, e1: u32) -> Result<Vec<&InnerLevel>> {
+    fn pages(&self, plane: Plane, e0: u32, e1: u32) -> Result<Vec<Page<'_>>> {
         (e0..=e1).map(|e| self.page(plane, e)).collect()
     }
 }
@@ -496,7 +706,7 @@ fn build_axes(size_z: u32, size_c: u32, size_t: u32, order: DimensionOrder) -> A
     }
 }
 
-fn parse_dim_order(s: &str) -> DimensionOrder {
+pub(crate) fn parse_dim_order(s: &str) -> DimensionOrder {
     match s {
         "XYZCT" => DimensionOrder::XYZCT,
         "XYZTC" => DimensionOrder::XYZTC,
@@ -508,56 +718,26 @@ fn parse_dim_order(s: &str) -> DimensionOrder {
     }
 }
 
-#[derive(Debug, Default, Clone)]
-struct SeriesLayout {
-    series_ifds: Vec<Vec<usize>>,
-    legacy_pyramids: HashMap<usize, Vec<usize>>,
-}
-
-/// Walk the TIFF IFDs and group them into per-series pyramid chains
-/// (modern SubIFDs convention) plus legacy reduced-resolution siblings.
-fn build_series_ifds(
-    reader: &TiffReader,
-    ifds: &[Ifd],
-    ome: &OmeMetadata,
-) -> Result<SeriesLayout> {
+/// The full-size pages of each image of `ome` in `file`, when the images' planes
+/// are stored one after another. Without images, every page is one image's.
+fn chains(file: &TiffFile, ome: &OmeMetadata) -> Vec<Vec<usize>> {
+    let full = file.full_pages();
     if ome.images.is_empty() {
-        let mut series_ifds: Vec<usize> = Vec::new();
-        let mut legacy: HashMap<usize, Vec<usize>> = HashMap::new();
-        let mut current_main: Option<usize> = None;
-        for (i, ifd) in ifds.iter().enumerate() {
-            if is_reduced_resolution(reader, ifd) {
-                if let Some(main_idx) = current_main {
-                    legacy.entry(main_idx).or_default().push(i);
-                } else {
-                    series_ifds.push(i);
-                }
-            } else {
-                series_ifds.push(i);
-                current_main = Some(i);
-            }
-        }
-        return Ok(SeriesLayout {
-            series_ifds: vec![series_ifds],
-            legacy_pyramids: legacy,
-        });
+        // Reduced pages ahead of any full-size one are no copies of anything.
+        let ahead = 0..full.first().copied().unwrap_or(file.ifds.len());
+        return vec![ahead.chain(full).collect()];
     }
-
-    let mut series_ifds: Vec<Vec<usize>> = Vec::with_capacity(ome.images.len());
-    let mut legacy: HashMap<usize, Vec<usize>> = HashMap::new();
-    let mut next_ifd = 0usize;
+    let mut left = &full[..];
+    let mut chains = Vec::with_capacity(ome.images.len());
     for img in &ome.images {
         // A `Channel` that leaves `SamplesPerPixel` out says nothing of how the
         // samples are stored, and the series' first IFD does: an RGB page
         // holds its three channels in one IFD. Taking one sample a plane for
         // it would count three IFDs for the series and take the next series'.
-        let stored_samples = ifds
-            .get(next_ifd..)
-            .unwrap_or(&[])
-            .iter()
-            .find(|ifd| !is_reduced_resolution(reader, ifd))
-            .and_then(|ifd| ifd.get(tags::SAMPLES_PER_PIXEL))
-            .and_then(|e| reader.entry_scalar_u32(e).ok());
+        let stored_samples = left
+            .first()
+            .and_then(|&i| file.ifds[i].get(tags::SAMPLES_PER_PIXEL))
+            .and_then(|e| file.reader.entry_scalar_u32(e).ok());
         let samples_per_pixel = img
             .pixels
             .channels
@@ -572,37 +752,30 @@ fn build_series_ifds(
         let eff_c = (size_c / samples_per_pixel).max(1);
         // The XML's sizes are a file's own claim. No series holds more planes
         // than there are IFDs left, whatever it says.
-        let left = (ifds.len() - next_ifd.min(ifds.len())) as u64;
-        let plane_count = (eff_c as u64).saturating_mul(size_z as u64).saturating_mul(size_t as u64).min(left);
-
-        let mut chain: Vec<usize> = Vec::with_capacity(plane_count as usize);
-        while chain.len() < plane_count as usize && next_ifd < ifds.len() {
-            let i = next_ifd;
-            next_ifd += 1;
-            if is_reduced_resolution(reader, &ifds[i]) {
-                if let Some(&main_idx) = chain.last() {
-                    legacy.entry(main_idx).or_default().push(i);
-                }
-                continue;
-            }
-            chain.push(i);
-        }
-        series_ifds.push(chain);
+        let plane_count = (eff_c as u64).saturating_mul(size_z as u64).saturating_mul(size_t as u64).min(left.len() as u64);
+        let (chain, rest) = left.split_at(plane_count as usize);
+        chains.push(chain.to_vec());
+        left = rest;
     }
-    while next_ifd < ifds.len() && is_reduced_resolution(reader, &ifds[next_ifd]) {
-        if let Some(last_chain) = series_ifds.iter().rev().find(|c| !c.is_empty())
-            && let Some(&main_idx) = last_chain.last() {
-                legacy.entry(main_idx).or_default().push(next_ifd);
-            }
-        next_ifd += 1;
-    }
-    Ok(SeriesLayout {
-        series_ifds,
-        legacy_pyramids: legacy,
-    })
+    chains
 }
 
-/// Sort series so the main pyramid is at index 0.
+/// The timepoints, focal planes and channel planes of an image whose planes
+/// are `pages` pages.
+///
+/// The channel planes are read from the pages rather than from the OME-XML's
+/// `SizeC / SamplesPerPixel`. The two disagree for PlanarConfiguration=2 RGB
+/// (`SizeC=3` stored as a single planar IFD with `SamplesPerPixel=3`), as the
+/// channels live inside one IFD, so there is one channel plane and the inner
+/// samples-per-pixel supply the 3 channels, not a double-counted 9. Sizes whose
+/// product passes the number of pages (or a u32) describe more planes than the
+/// file holds. The division is then 0, and one channel plane per (z, t) stands.
+fn sizes_of(image: &OmeImage, pages: usize) -> PlaneAt {
+    let (size_z, size_t) = (image.pixels.size_z.max(1), image.pixels.size_t.max(1));
+    let per_stack = (size_z as u64).saturating_mul(size_t as u64);
+    [size_t, size_z, ((pages as u64 / per_stack) as u32).max(1)]
+}
+
 /// The role a series carries.
 ///
 /// OME-XML has no role attribute, so the *name* is the only place the
@@ -612,7 +785,7 @@ fn build_series_ifds(
 /// a slide's associated images.
 ///
 /// Series 0 is always the pyramid, whatever it is called.
-/// `reorder_series_main_first` has already put the largest non-reduced image
+/// [`rank`] has already put the largest non-reduced image
 /// there, so this is not a guess about ordering; it is what stops a file
 /// whose only image happens to be named "macro" from coming back with no
 /// pyramid at all.
@@ -633,54 +806,8 @@ fn role_for(series_idx: usize, name: Option<&str>) -> ImageRole {
     }
 }
 
-fn reorder_series_main_first(
-    reader: &TiffReader,
-    ifds: &[Ifd],
-    ome: &mut OmeMetadata,
-    series_ifds: Vec<Vec<usize>>,
-) -> Vec<Vec<usize>> {
-    if series_ifds.len() <= 1 {
-        return series_ifds;
-    }
-    let scores: Vec<(bool, bool, std::cmp::Reverse<u32>)> = series_ifds
-        .iter()
-        .map(|chain| {
-            let Some(&top_idx) = chain.first() else {
-                return (true, true, std::cmp::Reverse(0));
-            };
-            let ifd = &ifds[top_idx];
-            let width = ifd
-                .get(tags::IMAGE_WIDTH)
-                .and_then(|e| reader.entry_scalar_u32(e).ok())
-                .unwrap_or(0);
-            let new_subfile = ifd
-                .get(tags::NEW_SUBFILE_TYPE)
-                .and_then(|e| reader.entry_scalar_u32(e).ok())
-                .unwrap_or(0);
-            let is_reduced = (new_subfile & 0x1) != 0;
-            let no_subifds = ifd.get(tags::SUB_IFDS).is_none();
-            (is_reduced, no_subifds, std::cmp::Reverse(width))
-        })
-        .collect();
-
-    let mut order: Vec<usize> = (0..series_ifds.len()).collect();
-    order.sort_by(|&a, &b| scores[a].cmp(&scores[b]));
-    if order.iter().enumerate().all(|(i, &j)| i == j) {
-        return series_ifds;
-    }
-    let mut new_series = Vec::with_capacity(series_ifds.len());
-    let mut new_images = Vec::with_capacity(ome.images.len());
-    for &i in &order {
-        new_series.push(series_ifds[i].clone());
-        if i < ome.images.len() {
-            new_images.push(ome.images[i].clone());
-        }
-    }
-    ome.images = new_images;
-    new_series
-}
-
-fn build_root_properties(ome: &OmeMetadata) -> Metadata {
+/// The scan's properties, those of an image being `main`'s.
+fn build_root_properties(ome: &OmeMetadata, main: Option<&OmeImage>) -> Metadata {
     let mut p = Metadata::new();
     p.insert(metadata::VENDOR, "ome-tiff");
     // OME-XML carries an objective block, so unlike OME-Zarr this format can
@@ -688,7 +815,7 @@ fn build_root_properties(ome: &OmeMetadata) -> Metadata {
     if let Some(mag) = ome.nominal_magnification {
         p.insert(metadata::OBJECTIVE_POWER, mag.to_string());
     }
-    if let Some(img) = ome.images.first() {
+    if let Some(img) = main {
         // Already converted to micrometers from each axis's own
         // `PhysicalSize*Unit` at parse time.
         if let Some(mpp) = img.pixels.physical_size_x {

@@ -1124,6 +1124,16 @@ fn alone(block: &crate::ht_cleanup::PairBlock, out: &mut crate::ht_cleanup::Out,
     }
 }
 
+/// A coefficient of a region of interest coded with the shift `roishift`, at
+/// most 31, at its own magnitude (MAXSHIFT, Annex H.1). Only one of at least
+/// `2^roishift` was shifted up, and the rest already sit at theirs.
+#[inline(always)]
+pub(crate) fn unshift_roi(v: i32, roishift: u32) -> i32 {
+    // In 32 unsigned bits, which 2^31 and the magnitude of `i32::MIN` fit.
+    let mag = v.unsigned_abs();
+    if roishift > 0 && mag >= 1 << roishift { v.signum() * (mag >> roishift) as i32 } else { v }
+}
+
 /// Decode an HT code-block directly into the subband buffer `band_out` at
 /// `(bx0, by0)` with row stride `band_w`, writing every sample of its
 /// rectangle and applying optional `roishift` MAXSHIFT inline without
@@ -1143,17 +1153,6 @@ pub(crate) fn decode_ht_into_band(
     bx0: usize,
     by0: usize,
 ) -> Result<()> {
-    let apply_roi = |mut v: i32| -> i32 {
-        if roishift > 0 {
-            let thresh = 1i32 << roishift;
-            let mag = v.unsigned_abs() as i32;
-            if mag >= thresh {
-                v = v.signum() * (mag >> roishift);
-            }
-        }
-        v
-    };
-
     if z_blk < 2 && roishift == 0 && crate::recycle::two_scan_cleanup() {
         let mut scratch = crate::recycle::take_ht_cleanup();
         let done = crate::ht_cleanup::decode_cleanup_block(
@@ -1175,7 +1174,7 @@ pub(crate) fn decode_ht_into_band(
         return run_cleanup_scan(dcup, w, h, |x, y, mu, sgn| {
             let v = (mu << p_shift).wrapping_add(half_lsb) as i32;
             let signed = if sgn != 0 { v.wrapping_neg() } else { v };
-            band_out[(by0 + y) * band_w + bx0 + x] = apply_roi(signed);
+            band_out[(by0 + y) * band_w + bx0 + x] = unshift_roi(signed, roishift);
         });
     }
 
@@ -1225,7 +1224,7 @@ pub(crate) fn decode_ht_into_band(
                 }
                 let v = mag as i32;
                 let signed = if sc.sgn[i] != 0 { v.wrapping_neg() } else { v };
-                band_out[row_dst + x] = apply_roi(signed);
+                band_out[row_dst + x] = unshift_roi(signed, roishift);
             }
         }
     }

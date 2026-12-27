@@ -127,6 +127,16 @@ impl Compression {
     }
 }
 
+/// The bytes a `w x h` subblock of `pixel_type` decodes to. The directory may
+/// claim any size, so one past counting is an error.
+pub(crate) fn subblock_bytes(pixel_type: PixelType, w: u32, h: u32) -> Result<usize> {
+    let (st, ch) = pixel_type.layout()?;
+    (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|n| n.checked_mul(ch as usize * st.bytes()))
+        .ok_or_else(|| Error::InvalidFormat(format!("CZI: a {w}x{h} subblock of {pixel_type:?} pixels")))
+}
+
 /// Decode one subblock's stored bytes into a chunky `w x h` [`Array`].
 pub fn decode_subblock(
     data: &[u8],
@@ -136,7 +146,7 @@ pub fn decode_subblock(
     h: u32,
 ) -> Result<Array> {
     let (st, ch) = pixel_type.layout()?;
-    let expected = w as usize * h as usize * ch as usize * st.bytes();
+    let expected = subblock_bytes(pixel_type, w, h)?;
     let raw = match compression {
         Compression::Uncompressed => {
             let stored = data.get(..expected).unwrap_or(data);
@@ -279,7 +289,7 @@ pub(crate) fn paste_subblock_into(
     dst: &mut DstRows,
 ) -> Result<()> {
     let (st, ch) = pixel_type.layout()?;
-    let expected = w as usize * h as usize * ch as usize * st.bytes();
+    let expected = subblock_bytes(pixel_type, w, h)?;
     let clipped = LevelRect::new(src.x0.min(w), src.y0.min(h), src.x1.min(w), src.y1.min(h));
     if clipped.is_empty() {
         return Ok(());
@@ -344,7 +354,7 @@ pub fn decode_subblock_for_paste(
     part: LevelRect,
 ) -> Result<ForPaste> {
     let (st, ch) = pixel_type.layout()?;
-    let expected = w as usize * h as usize * ch as usize * st.bytes();
+    let expected = subblock_bytes(pixel_type, w, h)?;
     let part = LevelRect::new(part.x0.min(w), part.y0.min(h), part.x1.min(w), part.y1.min(h));
     let (stream, hilo) = match compression {
         Compression::JpegXr if part != LevelRect::new(0, 0, w, h) && !part.is_empty() => {
@@ -459,7 +469,7 @@ fn finish_uncompressed(
 ) -> Result<Vec<u8>> {
     let (_, ch) = pixel_type.layout()?;
     let bps = pixel_type.bytes_per_sample();
-    let expected = w as usize * h as usize * ch as usize * bps;
+    let expected = subblock_bytes(pixel_type, w, h)?;
     if buf.len() < expected {
         return Err(Error::InvalidFormat(format!(
             "CZI subblock has {} bytes, expected {expected} ({w}x{h}x{ch}@{bps})",
@@ -536,7 +546,9 @@ fn zstd_decode(data: &[u8], size: usize) -> Result<Vec<u8>> {
 /// [`zstd_decode`] into the end of `out`.
 fn zstd_decode_into(data: &[u8], size: usize, out: &mut Vec<u8>) -> Result<()> {
     let limit = size.saturating_mul(2).saturating_add(1 << 20);
-    out.reserve(size);
+    // A frame that declares its size sets aside what it needs. For one that
+    // does not, `size` is the directory's claim, which the stored bytes bound.
+    out.reserve(size.min(data.len().saturating_mul(128)));
     petunia_zstd::decode_frame_to_vec(data, out, limit)
         .map_err(|e| Error::InvalidFormat(format!("CZI {e}")))?;
     Ok(())
@@ -545,6 +557,21 @@ fn zstd_decode_into(data: &[u8], size: usize, out: &mut Vec<u8>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The directory may claim any size for a subblock. One its frame does not
+    /// fill is an error, with no memory set aside for the claim.
+    #[test]
+    fn a_subblock_larger_than_its_frame_is_an_error() {
+        let pixels: Vec<u8> = (0..32).collect();
+        let frame = petunia_zstd::encode(&pixels, 3, false);
+        let decode = |w, h| decode_subblock(&frame, Compression::Zstd0, PixelType::Gray16, w, h);
+        assert_eq!(decode(4, 4).unwrap().as_slice(), pixels);
+        for (w, h) in [(4, 5), (1 << 20, 1 << 24), (u32::MAX, u32::MAX)] {
+            assert!(decode(w, h).is_err(), "{w}x{h}");
+            let whole = LevelRect::new(0, 0, w, h);
+            assert!(decode_subblock_for_paste(&frame, Compression::Zstd0, PixelType::Gray16, w, h, whole).is_err(), "{w}x{h}");
+        }
+    }
 
     #[test]
     fn bgr_fast_paths_match_the_general_swap() {

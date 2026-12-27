@@ -414,7 +414,12 @@ fn rect_in_bands(
     if rows.len() < src.height() as usize || rows.iter().any(|r| r.len() != src.width() as usize * n) {
         return None;
     }
-    rows_in_bands(tables, body, channels, max_dim, &info, src, rows, budget)
+    let y1 = src.y1.min(u32::from(info.height));
+    if !splits(&info, src.y0 as usize, y1.saturating_sub(src.y0) as usize) {
+        return None;
+    }
+    let starts = every_start(body, &info)?;
+    rows_in_bands(tables, body, &starts, channels, max_dim, &info, src, rows, budget)
 }
 
 /// [`decode_with_tables`] on up to `budget` threads, the caller among them,
@@ -447,10 +452,13 @@ fn whole_in_bands(tables: &[u8], body: &[u8], channels: Channels, max_dim: usize
     if info.precision != 8 || w == 0 || h == 0 || w.max(h) > max_dim || !splits(&info, 0, h) {
         return None;
     }
+    // A stream that does not hold every interval its size states has no frame
+    // set aside for it.
+    let starts = every_start(body, &info)?;
     let mut pixels = frame(w * h * n);
     let mut rows: Vec<&mut [u8]> = pixels.chunks_exact_mut(w * n).collect();
     let src = LevelRect::new(0, 0, w as u32, h as u32);
-    rows_in_bands(tables, body, channels, max_dim, &info, src, &mut rows, budget)?;
+    rows_in_bands(tables, body, &starts, channels, max_dim, &info, src, &mut rows, budget)?;
     drop(rows);
     Array::from_raw(pixels, [1, 1, h as u32, w as u32, n as u32], ChannelStorage::Interleaved, SampleType::U8).ok()
 }
@@ -464,13 +472,22 @@ fn splits(info: &partial::JpegInfo, y0: usize, rows: usize) -> bool {
     info.restarts_per_row().is_some() && (y0 % step + rows).div_ceil(step) >= 2 * info.band_least(0) as usize
 }
 
+/// Where each restart interval of the tile `info` describes starts in `body`,
+/// or `None` when it does not hold as many as the frame's size makes.
+fn every_start(body: &[u8], info: &partial::JpegInfo) -> Option<Vec<u64>> {
+    let intervals = info.restarts_per_row()? as usize * info.mcu_rows() as usize;
+    petunia_jpeg::restart_starts(body).ok().filter(|starts| starts.len() == intervals)
+}
+
 /// Decode `src` of the tile `info` describes into `rows`, one for each row of
-/// `src`, in bands of MCU rows shared between `budget` threads. Returns the
-/// frame's size, or `None` when the tile does not divide or a band fails.
+/// `src`, in bands of MCU rows shared between `budget` threads, through the
+/// intervals at `starts`. The tile has to divide, as [`splits`] says. Returns
+/// the frame's size, or `None` when a band fails.
 #[allow(clippy::too_many_arguments)]
 fn rows_in_bands(
     tables: &[u8],
     body: &[u8],
+    starts: &Vec<u64>,
     channels: Channels,
     max_dim: usize,
     info: &partial::JpegInfo,
@@ -480,7 +497,7 @@ fn rows_in_bands(
 ) -> Option<(u32, u32)> {
     let (width, height) = (u32::from(info.width), u32::from(info.height));
     let (x1, y1) = (src.x1.min(width), src.y1.min(height));
-    if src.x0 >= x1 || src.y0 >= y1 || !splits(info, src.y0 as usize, (y1 - src.y0) as usize) {
+    if src.x0 >= x1 || src.y0 >= y1 {
         return None;
     }
     let step = info.mcu_h as usize;
@@ -488,7 +505,6 @@ fn rows_in_bands(
     let least = info.band_least(0) as usize;
     let inside = &mut rows[..(y1 - src.y0) as usize];
     let parsed = if tables.is_empty() { None } else { Some(Tables::parse(tables).ok()?) };
-    let starts = petunia_jpeg::restart_starts(body).ok()?;
     let opts = channels.options(max_dim);
     let failed = AtomicBool::new(false);
     pool::for_range_into(inside, lead, step, pool::Grain { align: 1, least }, budget, |units, part| {
@@ -501,7 +517,7 @@ fn rows_in_bands(
         if let Some(t) = &parsed {
             decoder = decoder.with_tables(t);
         }
-        if decoder.decode_segments_rows(&opts, &starts, win, part).is_err() {
+        if decoder.decode_segments_rows(&opts, starts, win, part).is_err() {
             failed.store(true, Ordering::Relaxed);
         }
     });
@@ -710,5 +726,26 @@ mod tests {
             assert_eq!(size, (40, 24), "threads {threads}");
             assert_eq!(out, want.as_slice(), "threads {threads}");
         }
+    }
+
+    /// A few bytes that state a frame of 65,535 pixels a side are refused, on
+    /// one thread and on several, before room for the frame is made.
+    #[test]
+    fn a_huge_frame_of_a_few_bytes_is_refused() {
+        let mut bytes = picture();
+        let sof = bytes.windows(2).position(|w| w == [0xFF, 0xC0]).unwrap();
+        bytes[sof + 5..sof + 9].fill(0xFF);
+        // A restart interval of one row of MCUs, so that the frame would divide.
+        let across = 65535u32.div_ceil(partial::parse(&bytes).unwrap().mcu_w) as u16;
+        let sos = bytes.windows(2).position(|w| w == [0xFF, 0xDA]).unwrap();
+        bytes.splice(sos..sos, [0xFF, 0xDD, 0, 4].into_iter().chain(across.to_be_bytes()));
+        let info = partial::parse(&bytes).unwrap();
+        assert!(splits(&info, 0, 65535));
+        assert_eq!(every_start(&bytes, &info), None);
+        for threads in [1, 8] {
+            assert!(Jpeg::new(&bytes, Channels::Rgb, 1 << 20).threads(threads).decode().is_err(), "threads {threads}");
+        }
+        // A tile's own size refuses the frame whatever its data.
+        assert!(Jpeg::new(&picture(), Channels::Rgb, 39).decode().is_err());
     }
 }

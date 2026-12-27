@@ -44,9 +44,9 @@ pub(crate) fn decode(src: &[u8], dst: &mut [u8]) -> Result<(), Error> {
                     lit = bytes.iter().rev().fold(0, |acc, &b| acc << 8 | usize::from(b));
                     i += n;
                 }
-                let lit = lit + 1;
-                let from = src.get(i..i + lit).ok_or(Error::Truncated("Snappy literal"))?;
-                dst.get_mut(o..o + lit).ok_or(BAD)?.copy_from_slice(from);
+                let lit = lit.saturating_add(1);
+                let from = src.get(i..).and_then(|s| s.get(..lit)).ok_or(Error::Truncated("Snappy literal"))?;
+                dst.get_mut(o..).and_then(|d| d.get_mut(..lit)).ok_or(BAD)?.copy_from_slice(from);
                 i += lit;
                 o += lit;
                 continue;

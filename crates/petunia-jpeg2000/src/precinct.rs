@@ -177,30 +177,15 @@ pub fn precinct_band_extent(
     let (x0, x1) = if x0 > x1 { (x0, x0) } else { (x0, x1) };
     let (y0, y1) = if y0 > y1 { (y0, y0) } else { (y0, y1) };
 
-    let cbw = 1u32 << precincts.cblk_x_exp;
-    let cbh = 1u32 << precincts.cblk_y_exp;
-    let tlcblkxstart = (x0 >> precincts.cblk_x_exp) * cbw;
-    let tlcblkystart = (y0 >> precincts.cblk_y_exp) * cbh;
-    let brcblkxend = x1.div_ceil(cbw) * cbw;
-    let brcblkyend = y1.div_ceil(cbh) * cbh;
-    let cw = if x0 == x1 {
-        0
-    } else {
-        (brcblkxend - tlcblkxstart) >> precincts.cblk_x_exp
-    };
-    let ch = if y0 == y1 {
-        0
-    } else {
-        (brcblkyend - tlcblkystart) >> precincts.cblk_y_exp
-    };
+    // Counted in code-blocks: the last one's far edge may lie past what 32
+    // bits hold.
+    let (first_x, first_y) = (x0 >> precincts.cblk_x_exp, y0 >> precincts.cblk_y_exp);
+    let cw = if x0 == x1 { 0 } else { x1.div_ceil(1 << precincts.cblk_x_exp) - first_x };
+    let ch = if y0 == y1 { 0 } else { y1.div_ceil(1 << precincts.cblk_y_exp) - first_y };
 
     // Block-grid offset within the band.
-    let band_cblk_origin_x =
-        (band_box.trx0 >> precincts.cblk_x_exp) << precincts.cblk_x_exp;
-    let band_cblk_origin_y =
-        (band_box.try0 >> precincts.cblk_y_exp) << precincts.cblk_y_exp;
-    let cblk_bx_start = (tlcblkxstart - band_cblk_origin_x) >> precincts.cblk_x_exp;
-    let cblk_by_start = (tlcblkystart - band_cblk_origin_y) >> precincts.cblk_y_exp;
+    let cblk_bx_start = first_x - (band_box.trx0 >> precincts.cblk_x_exp);
+    let cblk_by_start = first_y - (band_box.try0 >> precincts.cblk_y_exp);
     PrecinctBandExtent {
         x0,
         y0,
@@ -236,12 +221,12 @@ pub fn band_codeblock_grid(
     if band_box.width() == 0 || band_box.height() == 0 {
         return (0, 0);
     }
-    // Align band origin to code-block grid.
-    let tlx = (band_box.trx0 / cbw) * cbw;
-    let tly = (band_box.try0 / cbh) * cbh;
-    let brx = band_box.trx1.div_ceil(cbw) * cbw;
-    let bry = band_box.try1.div_ceil(cbh) * cbh;
-    ((brx - tlx) / cbw, (bry - tly) / cbh)
+    // Counted in code-blocks: the last one's far edge may lie past what 32
+    // bits hold.
+    (
+        band_box.trx1.div_ceil(cbw) - band_box.trx0 / cbw,
+        band_box.try1.div_ceil(cbh) - band_box.try0 / cbh,
+    )
 }
 
 /// Translate a band-local (bx, by) pair + the precinct that owns it
@@ -278,8 +263,8 @@ pub fn codeblock_size_in_band(
     let partition_y0 = (band_box.try0 / cbh) * cbh + by * cbh;
     let real_x0 = partition_x0.max(band_box.trx0);
     let real_y0 = partition_y0.max(band_box.try0);
-    let real_x1 = (partition_x0 + cbw).min(band_box.trx1);
-    let real_y1 = (partition_y0 + cbh).min(band_box.try1);
+    let real_x1 = partition_x0.saturating_add(cbw).min(band_box.trx1);
+    let real_y1 = partition_y0.saturating_add(cbh).min(band_box.try1);
     (real_x1 - real_x0, real_y1 - real_y0)
 }
 

@@ -12,9 +12,11 @@
 //! more, and histology reading needs a strict subset of it. That subset is the
 //! list of `<Image>` blocks, each of which maps to a petunia "series", the
 //! `<Pixels>` child of each with its size, dimension order, pixel type and
-//! physical sizes, and the channel names and counts. This parser ignores
+//! physical sizes, the channel names and counts, and the `<TiffData>` entries
+//! that say which page of which file holds each plane. This parser ignores
 //! everything else.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use petunia_core::{Error, Result};
@@ -58,6 +60,34 @@ pub struct OmePixels {
     ///
     /// Optional, and not always present.
     pub channels: Vec<OmeChannel>,
+    /// Where the planes are stored, one per `<TiffData>` element.
+    pub tiff_data: Vec<TiffData>,
+}
+
+/// One `<TiffData>` element, a run of planes and the pages that hold them.
+///
+/// The planes run from `first` in the image's dimension order, and the pages
+/// from `ifd` on. An attribute the file leaves out is `None`, or zero in
+/// `first`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TiffData {
+    /// The first page, counted from the file's first.
+    pub ifd: Option<u32>,
+    /// `FirstT`, `FirstZ` and `FirstC`.
+    pub first: [u32; 3],
+    pub plane_count: Option<u32>,
+    /// `<UUID>`'s text, the identifier of the file that holds the pages.
+    pub uuid: Option<String>,
+    /// `<UUID>`'s `FileName`.
+    pub file: Option<String>,
+}
+
+/// `<BinaryOnly>`, which stands in for the metadata in a file of a set that
+/// keeps it elsewhere.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BinaryOnly {
+    /// The file that holds the metadata, an `.ome.xml` file or an OME-TIFF.
+    pub metadata_file: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -105,6 +135,9 @@ pub struct OmeMetadata {
     /// standard metadata. It is frequently absent all the same, since plenty of
     /// writers emit no `<Instrument>` at all.
     pub nominal_magnification: Option<f64>,
+    /// The identifier of the file the metadata is in, from the root element.
+    pub uuid: Option<String>,
+    pub binary_only: Option<BinaryOnly>,
     pub raw_length: usize,
 }
 
@@ -148,18 +181,44 @@ pub fn parse(xml: &str) -> Result<OmeMetadata> {
 
     let mut in_image: Option<OmeImage> = None;
     let mut in_pixels = false;
+    // Whether the next text is a `<TiffData>`'s `<UUID>`.
+    let mut in_uuid = false;
 
     loop {
         match reader.read_event() {
             Ok(Event::Eof) => break,
             Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
-                let tag = local_name(&e);
-                let attrs = attrs_map(&e)?;
-                match tag.as_str() {
+                let tag = local_name_of(e.name());
+                in_uuid = false;
+                // Most of a document's elements are ones nothing here reads.
+                if !READ.contains(&&*tag) {
+                    continue;
+                }
+                let attrs = Attributes::of(&e)?;
+                match &*tag {
+                    "OME" if meta.uuid.is_none() => meta.uuid = attrs.owned("UUID"),
+                    "BinaryOnly" => {
+                        meta.binary_only = Some(BinaryOnly { metadata_file: attrs.owned("MetadataFile") });
+                    }
+                    "TiffData" if in_pixels => {
+                        let number = |key: &str| attrs.get(key).and_then(|s| s.trim().parse::<u32>().ok());
+                        let first = ["FirstT", "FirstZ", "FirstC"].map(|key| number(key).unwrap_or(0));
+                        let entry =
+                            TiffData { ifd: number("IFD"), first, plane_count: number("PlaneCount"), uuid: None, file: None };
+                        if let Some(img) = in_image.as_mut() {
+                            img.pixels.tiff_data.push(entry);
+                        }
+                    }
+                    "UUID" if in_pixels => {
+                        if let Some(entry) = in_image.as_mut().and_then(|img| img.pixels.tiff_data.last_mut()) {
+                            entry.file = attrs.owned("FileName");
+                            in_uuid = true;
+                        }
+                    }
                     "Image" => {
                         in_image = Some(OmeImage {
-                            id: attrs.get("ID").cloned().unwrap_or_default(),
-                            name: attrs.get("Name").cloned(),
+                            id: attrs.owned("ID").unwrap_or_default(),
+                            name: attrs.owned("Name"),
                             pixels: OmePixels {
                                 size_x: 0,
                                 size_y: 0,
@@ -172,6 +231,7 @@ pub fn parse(xml: &str) -> Result<OmeMetadata> {
                                 physical_size_y: None,
                                 physical_size_z: None,
                                 channels: Vec::new(),
+                                tiff_data: Vec::new(),
                             },
                         });
                     }
@@ -194,11 +254,11 @@ pub fn parse(xml: &str) -> Result<OmeMetadata> {
                                 img.pixels.size_t = v;
                             }
                             if let Some(v) = attrs.get("DimensionOrder") {
-                                img.pixels.dimension_order = v.clone();
+                                img.pixels.dimension_order = v.to_owned();
                             }
                             if let Some(v) = attrs.get("Type").or_else(|| attrs.get("PixelType"))
                             {
-                                img.pixels.pixel_type = v.clone();
+                                img.pixels.pixel_type = v.to_owned();
                             }
                             // Each PhysicalSize carries its own optional unit and
                             // they need not agree. A value whose unit we don't
@@ -221,7 +281,7 @@ pub fn parse(xml: &str) -> Result<OmeMetadata> {
                                     continue;
                                 };
                                 let Some(factor) =
-                                    unit_to_um(attrs.get(unit_attr).map(String::as_str))
+                                    unit_to_um(attrs.get(unit_attr))
                                 else {
                                     continue;
                                 };
@@ -247,15 +307,15 @@ pub fn parse(xml: &str) -> Result<OmeMetadata> {
                     "Channel" if in_pixels => {
                         if let Some(img) = in_image.as_mut() {
                             let ch = OmeChannel {
-                                id: attrs.get("ID").cloned(),
-                                name: attrs.get("Name").cloned(),
+                                id: attrs.owned("ID"),
+                                name: attrs.owned("Name"),
                                 samples_per_pixel: attrs
                                     .get("SamplesPerPixel")
                                     .and_then(|s| s.parse().ok()),
                                 color: attrs
                                     .get("Color")
-                                    .and_then(|s| parse_ome_color(s)),
-                                fluor: attrs.get("Fluor").cloned(),
+                                    .and_then(parse_ome_color),
+                                fluor: attrs.owned("Fluor"),
                             };
                             img.pixels.channels.push(ch);
                         }
@@ -263,9 +323,18 @@ pub fn parse(xml: &str) -> Result<OmeMetadata> {
                     _ => {}
                 }
             }
+            Ok(Event::Text(text)) if in_uuid => {
+                let text = String::from_utf8_lossy(&text).trim().to_owned();
+                if let Some(entry) = in_image.as_mut().and_then(|img| img.pixels.tiff_data.last_mut())
+                    && !text.is_empty()
+                {
+                    entry.uuid = Some(text);
+                }
+            }
             Ok(Event::End(e)) => {
+                in_uuid = false;
                 let tag = local_name_of(e.name());
-                match tag.as_str() {
+                match &*tag {
                     "Image" => {
                         if let Some(img) = in_image.take() {
                             meta.images.push(img);
@@ -289,21 +358,44 @@ pub fn parse(xml: &str) -> Result<OmeMetadata> {
     Ok(meta)
 }
 
-fn local_name<'a>(e: &'a BytesStart<'a>) -> String {
-    local_name_of(e.name())
+/// The elements [`parse`] reads.
+const READ: [&str; 8] = ["OME", "BinaryOnly", "TiffData", "UUID", "Image", "Pixels", "Objective", "Channel"];
+
+/// An element's attributes, borrowed from the document where they need no
+/// unescaping.
+struct Attributes<'a>(Vec<(&'a [u8], Cow<'a, str>)>);
+
+impl<'a> Attributes<'a> {
+    fn of(e: &'a BytesStart<'a>) -> Result<Self> {
+        let mut out = Vec::with_capacity(8);
+        for attr in e.attributes() {
+            let attr = attr.map_err(|err| Error::InvalidFormat(format!("OME-XML attribute parse error: {err}")))?;
+            let value = attr.unescape_value().map_err(|err| Error::InvalidFormat(format!("OME-XML attribute value error: {err}")))?;
+            out.push((attr.key.into_inner(), value));
+        }
+        Ok(Attributes(out))
+    }
+
+    fn get(&self, key: &str) -> Option<&str> {
+        self.0.iter().find(|(k, _)| *k == key.as_bytes()).map(|(_, v)| &**v)
+    }
+
+    fn owned(&self, key: &str) -> Option<String> {
+        self.get(key).map(str::to_owned)
+    }
 }
 
-fn local_name_of(q: QName<'_>) -> String {
-    let bytes = q.as_ref();
+pub(crate) fn local_name_of(q: QName<'_>) -> Cow<'_, str> {
+    let bytes = q.into_inner();
     // Strip namespace prefix if present (e.g., `ome:Image` -> `Image`).
     let name = match bytes.iter().rposition(|&b| b == b':') {
         Some(idx) => &bytes[idx + 1..],
         None => bytes,
     };
-    String::from_utf8_lossy(name).into_owned()
+    String::from_utf8_lossy(name)
 }
 
-fn attrs_map<'a>(e: &'a BytesStart<'a>) -> Result<HashMap<String, String>> {
+pub(crate) fn attrs_map<'a>(e: &'a BytesStart<'a>) -> Result<HashMap<String, String>> {
     let mut out = HashMap::new();
     for attr in e.attributes() {
         let attr = attr.map_err(|err| {
@@ -356,6 +448,36 @@ mod tests {
         assert_eq!(b.id, "Image:1");
         assert_eq!(b.pixels.size_c, 1);
         assert_eq!(b.pixels.pixel_type, "uint16");
+    }
+
+    /// The plane map as the file writes it, with what is left out left unset.
+    #[test]
+    fn tiff_data_names_its_pages_and_its_file() {
+        let m = parse(
+            r#"<OME UUID="urn:uuid:aa"><Image ID="Image:0"><Pixels SizeX="8" SizeY="8" SizeZ="2" SizeC="2" SizeT="1"
+               DimensionOrder="XYZCT" Type="uint8">
+                 <TiffData/>
+                 <TiffData IFD="4" FirstC="1" FirstZ="2" FirstT="3" PlaneCount="1"/>
+                 <TiffData IFD="0" FirstC="1"><UUID FileName="b &amp; c.ome.tif"> urn:uuid:bb </UUID></TiffData>
+                 <TiffData IFD="1"><UUID FileName="d.ome.tif"/></TiffData>
+                 <Plane TheC="0" TheT="0" TheZ="0"/>
+               </Pixels></Image></OME>"#,
+        )
+        .unwrap();
+        assert_eq!((m.uuid.as_deref(), &m.binary_only), (Some("urn:uuid:aa"), &None));
+        let file = |uuid: Option<&str>, file: &str| (uuid.map(str::to_owned), Some(file.to_owned()));
+        let (b, d) = (file(Some("urn:uuid:bb"), "b & c.ome.tif"), file(None, "d.ome.tif"));
+        let want = [
+            TiffData::default(),
+            TiffData { ifd: Some(4), first: [3, 2, 1], plane_count: Some(1), ..TiffData::default() },
+            TiffData { ifd: Some(0), first: [0, 0, 1], plane_count: None, uuid: b.0, file: b.1 },
+            TiffData { ifd: Some(1), first: [0; 3], plane_count: None, uuid: d.0, file: d.1 },
+        ];
+        assert_eq!(m.images[0].pixels.tiff_data, want);
+
+        let m = parse(r#"<OME UUID="urn:uuid:cc"><BinaryOnly MetadataFile="set.companion.ome" UUID="urn:uuid:dd"/></OME>"#).unwrap();
+        assert_eq!(m.binary_only, Some(BinaryOnly { metadata_file: Some("set.companion.ome".into()) }));
+        assert_eq!((m.uuid.as_deref(), m.images.len()), (Some("urn:uuid:cc"), 0));
     }
 
     /// A physical size that is zero, negative or not a number is left unset,

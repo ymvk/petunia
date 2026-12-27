@@ -12,7 +12,7 @@
 //! the main tile pyramid, plus role-tagged single-level pyramids for any label,
 //! macro or thumbnail associated images Aperio stored.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use petunia_core::{Array, Axes, ChannelStorage, Error, ImageDesc, ImageRole, Photometric, Metadata, Result, SampleType, Source, metadata};
@@ -34,6 +34,8 @@ pub struct Scan {
     properties: Metadata,
     raw_description: String,
     total_ifds: usize,
+    /// The slide's own path, beside which its annotations are.
+    path: Option<PathBuf>,
 }
 
 struct MainPyramid {
@@ -68,7 +70,17 @@ struct AssociatedSource {
 impl Scan {
     /// Open and parse an SVS file from disk.
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
-        Self::from_source(petunia_core::source::open_file(path.as_ref())?)
+        let path = path.as_ref();
+        Ok(Self::from_source(petunia_core::source::open_file(path)?)?.at_path(path))
+    }
+
+    /// The same slide as the file at `path`, for one opened from a source.
+    ///
+    /// A slide's annotations are in a file beside it, named after it, so a
+    /// slide without a path has none.
+    pub fn at_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.path = Some(path.into());
+        self
     }
 
     /// Parse an SVS slide over an already-open [`Source`], such as an in-memory
@@ -186,6 +198,7 @@ impl Scan {
             associated,
             properties,
             raw_description,
+            path: None,
         })
     }
 
@@ -234,7 +247,11 @@ impl Scan {
                 default_plane: a.desc.middle_plane(),
             });
         }
-        petunia_core::Scan::from_parts(images, self.properties.clone(), 0)
+        let scan = petunia_core::Scan::from_parts(images, self.properties.clone(), 0);
+        match self.path.clone() {
+            Some(path) => scan.with_annotations(move || crate::annotations::beside(&path)),
+            None => scan,
+        }
     }
 }
 
@@ -335,8 +352,9 @@ fn decode_associated_lzw(
 ) -> Result<Array> {
     let (sample_type, n_channels) = sample_layout(src.samples_per_pixel, src.bits_per_sample)?;
     let bpp = sample_type.bytes() * n_channels as usize;
-    let expected = width as usize * height as usize * bpp;
-    let mut out: Vec<u8> = Vec::with_capacity(expected);
+    let expected = (width as usize * height as usize).saturating_mul(bpp);
+    // Grown as the strips decode, since the header may claim any size.
+    let mut out: Vec<u8> = Vec::new();
     for (&off, &cnt) in src.strip_offsets.iter().zip(&src.strip_byte_counts) {
         let bytes = source.range(off, cnt as usize)?;
         out.extend_from_slice(&petunia_codec::lzw::decode_tiff(&bytes)?);
@@ -425,14 +443,14 @@ fn decode_associated_uncompressed(
 ) -> Result<Array> {
     let (sample_type, n_channels) = sample_layout(src.samples_per_pixel, src.bits_per_sample)?;
     let bpp = sample_type.bytes() * n_channels as usize;
-    let expected = width as usize * height as usize * bpp;
+    let expected = (width as usize * height as usize).saturating_mul(bpp);
     let total: u64 = src.strip_byte_counts.iter().sum();
     if total as usize != expected {
         return Err(Error::InvalidFormat(format!(
             "uncompressed associated strips total {total} != expected {expected}",
         )));
     }
-    let mut data = Vec::with_capacity(expected);
+    let mut data = Vec::with_capacity(expected.min(source.len() as usize));
     for (&o, &n) in src.strip_offsets.iter().zip(&src.strip_byte_counts) {
         data.extend_from_slice(&source.range(o, n as usize)?);
     }
@@ -492,6 +510,37 @@ fn require(ifd: &Ifd, tag: u16) -> Result<&crate::tiff::Entry> {
 mod tests {
     use super::*;
     use petunia_core::MemSource;
+
+    /// A label's header may claim any size. One its strips do not fill is an
+    /// error, with no memory set aside for the claim.
+    #[test]
+    fn an_associated_image_larger_than_its_strips_is_an_error() {
+        let pixels: Vec<u8> = (0..12).collect();
+        let decode = |compression, stored: &[u8], claimed, width, height| {
+            let src = AssociatedSource {
+                compression,
+                samples_per_pixel: 3,
+                bits_per_sample: 8,
+                width,
+                height,
+                strip_offsets: vec![0],
+                strip_byte_counts: vec![claimed],
+                jpeg_tables_prefix: Vec::new(),
+                jpeg_channels: petunia_codec::jpeg::Channels::Rgb,
+            };
+            decode_associated_source(&MemSource::new(stored.to_vec()), width, height, &src)
+        };
+        let lzw = petunia_codec::lzw::encode_tiff(&pixels).unwrap();
+        for (compression, stored) in [(tags::COMP_LZW, &lzw), (tags::COMP_NONE, &pixels)] {
+            let len = stored.len() as u64;
+            assert_eq!(decode(compression, stored, len, 2, 2).unwrap().as_slice(), pixels);
+            for (w, h) in [(2, 3), (1 << 20, 1 << 24), (u32::MAX, u32::MAX)] {
+                assert!(decode(compression, stored, len, w, h).is_err(), "{w}x{h}");
+            }
+        }
+        // A strip that claims every byte the size does, past the end of the file.
+        assert!(decode(tags::COMP_NONE, &pixels, 3 << 44, 1 << 20, 1 << 24).is_err());
+    }
 
     /// Every one of these is a byte sequence a corrupt or misnamed file could
     /// hand the reader, and none may panic.

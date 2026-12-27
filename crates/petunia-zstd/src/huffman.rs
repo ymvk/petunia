@@ -150,6 +150,9 @@ fn read_weights(src: &[u8], weights: &mut [u8; 256], cells: &mut Vec<Cell>) -> R
     let mask = cells.len() - 1;
     let mut s1 = br.read(log) as usize & mask;
     let mut s2 = br.read(log) as usize & mask;
+    if br.bits_left() < 0 {
+        return Err(Error::Corrupt("Huffman weights end within their first states"));
+    }
     let mut count = 0usize;
     // Eight weights take at most 48 of the 57 bits a reload leaves, and end
     // no stream that has another 8 bytes before them.
@@ -1070,6 +1073,30 @@ fn finish(s: &Backward<'_>) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weights_that_end_within_their_first_states_are_refused() {
+        // Every distribution of two bytes, and after it a stream of each count
+        // of bits, all zeros, under the bit that marks its end.
+        let (mut weights, mut cells) = ([0; 256], Vec::new());
+        let mut tried = 0;
+        for word in 0..=if cfg!(miri) { 300 } else { u16::MAX } {
+            let bytes = word.to_le_bytes();
+            let Ok((dist, 2)) = fse::read_distribution(&bytes, 6, 12) else { continue };
+            for bits in 0..16 {
+                let stream = &(1u32 << bits).to_le_bytes()[..bits / 8 + 1];
+                let src = [&[2 + stream.len() as u8][..], &bytes, stream].concat();
+                let got = read_weights(&src, &mut weights, &mut cells);
+                if bits < 2 * dist.log as usize {
+                    assert!(got.is_err(), "{word:#06x}, {bits} bits");
+                    tried += 1;
+                } else if let Err(e) = got {
+                    assert!(!format!("{e:?}").contains("first states"), "{word:#06x}, {bits} bits");
+                }
+            }
+        }
+        assert!(tried > 0 || cfg!(miri));
+    }
 
     /// The tree of `weights`, the last symbol's left out, with both tables.
     fn tree(weights: &[u8]) -> Result<Huffman, Error> {

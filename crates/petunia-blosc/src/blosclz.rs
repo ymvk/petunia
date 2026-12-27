@@ -48,7 +48,7 @@ pub(crate) fn decode(src: &[u8], dst: &mut [u8]) -> Result<(), Error> {
                 loop {
                     more(i)?;
                     let b = next(&mut i)?;
-                    len += b;
+                    len = len.saturating_add(b);
                     if b != 255 {
                         break;
                     }
@@ -56,10 +56,10 @@ pub(crate) fn decode(src: &[u8], dst: &mut [u8]) -> Result<(), Error> {
             }
             more(i)?;
             let low = next(&mut i)?;
-            len += 3;
+            len = len.saturating_add(3);
             let mut dist = high + low + 1;
             if low == 255 && high == 31 << 8 {
-                more(i)?;
+                more(i + 1)?;
                 let far = next(&mut i)? << 8 | next(&mut i)?;
                 dist = far + NEAR + 1;
             }
@@ -299,6 +299,21 @@ mod tests {
         src.push(0x00);
         let mut dst = [0u8; 64];
         assert!(matches!(decode(&src, &mut dst), Err(Error::Truncated(_))));
+    }
+
+    #[test]
+    fn a_far_distance_with_nothing_after_it_is_cut_short() {
+        // A run of 9,000 equal bytes, then a match 8,192 + 1 back, and one
+        // literal. The input ends within the match, right after it, or whole.
+        let run = [&[0, b'a', 7 << 5][..], &[255; 35], &[65, 0]].concat();
+        let block = [&run[..], &[4 << 5 | 31, 255, 0, 1, 0, b'z']].concat();
+        let mut out = vec![0; 1 + 9 + 8990 + 6 + 1];
+        decode(&block, &mut out).unwrap();
+        assert!(out.ends_with(b"aaaaaaz"));
+        for cut in 1..=5 {
+            let got = decode(&block[..block.len() - cut], &mut out);
+            assert!(matches!(got, Err(Error::Truncated(_))), "{cut}: {got:?}");
+        }
     }
 
     #[test]

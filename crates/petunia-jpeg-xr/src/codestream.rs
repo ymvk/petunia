@@ -29,6 +29,7 @@ pub fn decode_codestream(
     if !ci.image.frequency_mode {
         return Err(DecodeError::Unsupported("spatial-mode codestream (TILE_SPATIAL)".into()));
     }
+    has_room(&ci, codestream.len())?;
 
     let window = match rect {
         Some(rect) => reconstruct::Window::around(&ci, rect)?,
@@ -59,6 +60,21 @@ pub fn decode_codestream(
     let samples = reconstruct::reconstruct_and_format_window(&ci, &coeffs, &window, le16)?;
     drop(coeffs);
     Ok((samples, ci.primary.num_components))
+}
+
+/// Refuse an image whose macroblocks a codestream of `bytes` bytes cannot
+/// hold, before room is made for them. The DC band alone codes each in a bit
+/// or more, for every component or jointly for three.
+fn has_room(ci: &CodedImage, bytes: usize) -> crate::error::Result<()> {
+    let macroblocks = u64::from(ci.image.mb_width) * u64::from(ci.image.mb_height);
+    if macroblocks / 8 > bytes as u64 {
+        return Err(DecodeError::Truncated { at: "coded tiles, too few bytes for the image's size", pos: bytes });
+    }
+    // Their samples, 256 a component in 32 bits, take what `usize` counts.
+    if macroblocks.saturating_mul(256 * 4 * ci.primary.num_components as u64) > isize::MAX as u64 {
+        return Err(DecodeError::Unsupported(format!("an image of {macroblocks} macroblocks")));
+    }
+    Ok(())
 }
 
 /// The coefficients of every tile `packets` holds, in planes that lie on the

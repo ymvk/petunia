@@ -93,10 +93,14 @@ pub fn tile_component_box(
     tile_y: u32,
 ) -> ComponentTileBox {
     // Reference-grid tile rectangle (Annex B.3).
-    let tx0 = (siz.xtosiz + tile_x * siz.xtsiz).max(siz.xosiz);
-    let ty0 = (siz.ytosiz + tile_y * siz.ytsiz).max(siz.yosiz);
-    let tx1 = (siz.xtosiz + (tile_x + 1) * siz.xtsiz).min(siz.xsiz);
-    let ty1 = (siz.ytosiz + (tile_y + 1) * siz.ytsiz).min(siz.ysiz);
+    // The last tile's far edge may lie past what 32 bits hold.
+    let edge = |origin: u32, size: u32, tile: u64, end: u32| {
+        (u64::from(origin) + tile * u64::from(size)).min(u64::from(end)) as u32
+    };
+    let tx0 = edge(siz.xtosiz, siz.xtsiz, u64::from(tile_x), siz.xsiz).max(siz.xosiz);
+    let ty0 = edge(siz.ytosiz, siz.ytsiz, u64::from(tile_y), siz.ysiz).max(siz.yosiz);
+    let tx1 = edge(siz.xtosiz, siz.xtsiz, u64::from(tile_x) + 1, siz.xsiz);
+    let ty1 = edge(siz.ytosiz, siz.ytsiz, u64::from(tile_y) + 1, siz.ysiz);
     let comp = &siz.components[component_idx];
     let xrsiz = comp.xrsiz as u32;
     let yrsiz = comp.yrsiz as u32;
@@ -197,8 +201,8 @@ pub fn codeblock_size(
     let y1 = sb.try1;
     let partition_x0 = (x0 / cbw) * cbw + bx * cbw;
     let partition_y0 = (y0 / cbh) * cbh + by * cbh;
-    let partition_x1 = partition_x0 + cbw;
-    let partition_y1 = partition_y0 + cbh;
+    let partition_x1 = partition_x0.saturating_add(cbw);
+    let partition_y1 = partition_y0.saturating_add(cbh);
     let real_x0 = partition_x0.max(x0);
     let real_y0 = partition_y0.max(y0);
     let real_x1 = partition_x1.min(x1);

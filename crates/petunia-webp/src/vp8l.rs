@@ -154,7 +154,7 @@ impl<'a> Stream<'a> {
 
     /// The main image: transforms, then the coded pixels, untransformed into
     /// `out`.
-    fn image(&mut self, w: usize, h: usize, out: Out<'_>) -> Result<()> {
+    fn image(&mut self, w: usize, h: usize, mut out: Out<'_>) -> Result<()> {
         let mut transforms = Vec::new();
         let mut seen = [false; 4];
         let mut row_width = w;
@@ -268,19 +268,26 @@ impl<'a> Stream<'a> {
         let packed = row_width == w;
         let alpha = groups[0].alpha.filter(|&a| groups.iter().all(|g| g.alpha == Some(a)));
         let mut undo = Untransform::new(w, transforms);
+        if let (Out::Rgb(bytes), true, Some(alpha)) = (&mut out, packed, alpha) {
+            let start = self.bits;
+            let mut coded = Packed::<3> { px: bytes.as_chunks_mut::<3>().0, alpha, strayed: false };
+            let read = self.pixels::<_, false>(&mut coded, w * h, w, &groups, meta.as_ref(), cache, &mut |_, _| {});
+            if !coded.strayed {
+                read?;
+                self.check()?;
+                undo.in_place::<3>(coded.px.as_flattened_mut(), alpha);
+                return Ok(());
+            }
+            // A pixel had another alpha, which three bytes cannot hold: decode
+            // again below, from the same place, with all of each pixel kept.
+            self.bits = start;
+        }
         match out {
             Out::Rgba(bytes) if packed => {
-                let mut coded = Packed::<4> { px: bytes.as_chunks_mut::<4>().0, alpha: 0 };
+                let mut coded = Packed::<4> { px: bytes.as_chunks_mut::<4>().0, alpha: 0, strayed: false };
                 self.pixels::<_, false>(&mut coded, w * h, w, &groups, meta.as_ref(), cache, &mut |_, _| {})?;
                 self.check()?;
                 undo.in_place::<4>(coded.px.as_flattened_mut(), 0);
-            }
-            Out::Rgb(bytes) if packed && alpha.is_some() => {
-                let alpha = alpha.unwrap_or(0);
-                let mut coded = Packed::<3> { px: bytes.as_chunks_mut::<3>().0, alpha };
-                self.pixels::<_, false>(&mut coded, w * h, w, &groups, meta.as_ref(), cache, &mut |_, _| {})?;
-                self.check()?;
-                undo.in_place::<3>(coded.px.as_flattened_mut(), alpha);
             }
             mut out => {
                 let mut coded = vec![0u32; row_width * h];
@@ -531,6 +538,8 @@ impl<'a> Stream<'a> {
         };
         let whole_image = load(0, 0);
         let (mut pos, mut col, mut row) = (0usize, 0usize, 0usize);
+        // The bits every pixel taken from the colour cache has.
+        let mut hits = u32::MAX;
         while pos < total {
             // A stretch of one row inside one block: every pixel in it has
             // the same group. Literals and cache hits run to its end; a
@@ -576,8 +585,10 @@ impl<'a> Stream<'a> {
                     // The green alphabet only holds keys the cache has. The
                     // pixel goes back in like any other, which matters only
                     // for a key whose slot was never filled: its zero lands
-                    // in slot 0.
-                    cache[(code - LITERALS - LENGTH_CODES) as usize]
+                    // in slot 0. Encoders use that for transparent black.
+                    let argb = cache[(code - LITERALS - LENGTH_CODES) as usize];
+                    hits &= argb;
+                    argb
                 };
                 out.put(at, argb);
                 if cache_bits > 0 {
@@ -591,6 +602,9 @@ impl<'a> Stream<'a> {
             col += at - pos;
             pos = at;
             if col == width {
+                if out.strays(hits) {
+                    break;
+                }
                 col = 0;
                 row += 1;
                 flush(out, row);
@@ -631,6 +645,8 @@ impl<'a> Stream<'a> {
                 flush(out, row);
             }
         }
+        // Once more, for a last row that a copy ended.
+        out.strays(hits);
         Ok(())
     }
 }
@@ -648,6 +664,12 @@ fn copy_value(symbol: u32, bits: &mut Bits<'_>) -> usize {
 
 /// Holds coded pixels while the stream is read.
 trait Coded {
+    /// Whether a pixel from the colour cache could not be stored whole, given
+    /// the bits all of them have. The rest always can.
+    #[inline(always)]
+    fn strays(&mut self, _hits: u32) -> bool {
+        false
+    }
     /// Store pixel `pos`.
     fn put(&mut self, pos: usize, argb: u32);
     /// Pixel `pos`, once stored.
@@ -682,10 +704,12 @@ impl Coded for [u32] {
 
 /// Coded pixels kept in the output, `N` bytes each in the output's order:
 /// red, green, blue and, for `N = 4`, alpha. With `N = 3` every pixel codes
-/// the same `alpha`.
+/// the same `alpha`, but a slot of the colour cache that was never filled gives
+/// one with none: when that is not `alpha`, the pixels have `strayed`.
 struct Packed<'o, const N: usize> {
     px: &'o mut [[u8; N]],
     alpha: u32,
+    strayed: bool,
 }
 
 /// An ARGB word as red, green, blue, alpha bytes: the bytes reversed puts
@@ -696,6 +720,12 @@ fn to_rgba(argb: u32) -> [u8; 4] {
 }
 
 impl<const N: usize> Coded for Packed<'_, N> {
+    #[inline(always)]
+    fn strays(&mut self, hits: u32) -> bool {
+        self.strayed = N == 3 && hits & self.alpha != self.alpha;
+        self.strayed
+    }
+
     #[inline(always)]
     fn put(&mut self, pos: usize, argb: u32) {
         self.px[pos] = to_rgba(argb)[..N].try_into().unwrap();
@@ -823,6 +853,78 @@ impl Untransform {
                 *px = to_rgba(p)[..N].try_into().unwrap();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Channels, decode};
+
+    /// A 4x1 file with a 2-bit colour cache, opaque but for what the cache
+    /// gives: a literal, which lands in slot 1, then slot 0, never filled and
+    /// so transparent black, then a copy of that pixel, then slot 1. Were the
+    /// copied pixel taken for opaque, it would go into slot 1.
+    fn a_file_that_reads_an_empty_slot() -> Vec<u8> {
+        let mut bits = Vec::new();
+        let mut put = |n: u32, value: u32| bits.extend((0..n).map(|i| value >> i & 1));
+        put(8, 0x2f);
+        put(14, 4 - 1); // width less one
+        put(14, 0); // height less one
+        put(1, 1); // alpha is used
+        put(3, 0);
+        put(1, 0); // no transform
+        put(1, 1); // a colour cache...
+        put(4, 2); // ...of two bits
+        put(1, 0); // no meta prefix codes
+        // Green, 256 + 24 + 4 symbols: 1, 256 (a copy of one pixel), 280 and
+        // 281 (slots 0 and 1) have length 2. The code-length code: 18 is `0`,
+        // 0 is `10` and 2 is `11`, first bit first.
+        put(1, 0);
+        put(4, 5 - 4); // lengths for 17, 18, 0, 1, 2
+        for len in [0, 1, 2, 0, 2] {
+            put(3, len);
+        }
+        put(1, 0); // every symbol
+        put(2, 0b01); // 0
+        put(2, 0b11); // 1
+        for zeros in [138, 116] {
+            put(1, 0);
+            put(7, zeros - 11);
+        }
+        put(2, 0b11); // 256
+        put(1, 0);
+        put(7, 23 - 11);
+        put(4, 0b1111); // 280, 281
+        put(4, 0b0101); // 282, 283
+        // Red, blue: one symbol, 0. Alpha: 255. Distance: 1, the pixel before.
+        for (n, symbol) in [(1, 0), (1, 0), (8, 255), (1, 1)] {
+            put(1, 1);
+            put(1, 0);
+            put(1, u32::from(n == 8));
+            put(n, symbol);
+        }
+        // The literal, slot 0, the copy and slot 1: `00`, `10`, `01`, `11`.
+        put(8, 0b11_10_01_00);
+        let body: Vec<u8> = bits.chunks(8).map(|b| b.iter().rev().fold(0, |v, &bit| v << 1 | bit as u8)).collect();
+        let padded = body.len().next_multiple_of(2);
+        let mut file = b"RIFF".to_vec();
+        file.extend((12 + padded as u32).to_le_bytes());
+        file.extend(b"WEBPVP8L");
+        file.extend((body.len() as u32).to_le_bytes());
+        file.extend(&body);
+        file.resize(20 + padded, 0);
+        file
+    }
+
+    /// RGB output keeps no alpha while it decodes, and is the RGBA output
+    /// without it all the same.
+    #[test]
+    fn rgb_of_a_file_that_reads_an_empty_cache_slot() {
+        let file = a_file_that_reads_an_empty_slot();
+        let (_, rgba) = decode(&file, Channels::Rgba).unwrap();
+        assert_eq!(rgba, [0, 1, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 255]);
+        let (_, rgb) = decode(&file, Channels::Rgb).unwrap();
+        assert_eq!(rgb, [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]);
     }
 }
 }

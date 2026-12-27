@@ -67,10 +67,15 @@ thread_local! {
 /// the two levels of parallelism compose instead of oversubscribing. Restores
 /// the previous budget on return.
 pub fn with_threads<R>(threads: usize, f: impl FnOnce() -> R) -> R {
-    let prev = THREADS.with(|c| c.replace(threads.max(1)));
-    let result = f();
-    THREADS.with(|c| c.set(prev));
-    result
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            THREADS.with(|c| c.set(self.0));
+        }
+    }
+    // Put back as this returns, or as a panic of `f` unwinds through it.
+    let _restore = Restore(THREADS.with(|c| c.replace(threads.max(1))));
+    f()
 }
 
 /// The budget [`with_threads`] set on this thread.

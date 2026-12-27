@@ -15,6 +15,13 @@ let slide = Scan::open("slide.svs")?.to_scan();
 let meta = slide.metadata();
 println!("{:?} {:?} {:?}", meta.mpp_x(), meta.objective_power(), meta.get("aperio.AppMag"));
 
+// Read the annotations of `slide.xml` beside the slide; none when there is no such file
+for group in &slide.annotations()?.groups {
+    for annotation in group.iter() {
+        println!("{:?} {:?} {:?}", annotation.shape(), annotation.label(), annotation.bounds());
+    }
+}
+
 // List the main pyramid, label, macro and thumbnail with their sizes
 for image in slide.images() {
     println!("{:?} {:?} {} levels", image.role(), image.dimensions(), image.level_count());
@@ -37,7 +44,8 @@ image.par_tiles(Tiles::size(256, 256).level(0), |tile| {
 })?;
 ```
 
-`Scan::from_source` opens a slide from any `petunia_core::Source`, such as an in-memory buffer.
+`Scan::from_source` opens a slide from any `petunia_core::Source`, such as an in-memory buffer. `annotations::read`
+reads an annotation file kept elsewhere.
 
 ## Coverage
 
@@ -48,7 +56,8 @@ image.par_tiles(Tiles::size(256, 256).level(0), |tile| {
 | Pixels | 8-bit gray, RGB and RGBA, 16-bit gray, chunky layout |
 | Metadata | Aperio `ImageDescription` (MPP, AppMag, header, comment), ICC profile |
 | Associated images | Label, macro and thumbnail, as JPEG or LZW strips |
+| Annotations | Layers of the `.xml` file beside the slide, with their regions, colours, labels and excluded areas |
 
 ## Dependencies
 
-`petunia-core`, `petunia-codec` (JPEG, LZW) and `petunia-jpeg2000`.
+`petunia-core`, `petunia-codec` (JPEG, LZW), `petunia-jpeg2000` and `quick-xml` (annotations).

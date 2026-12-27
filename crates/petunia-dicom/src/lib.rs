@@ -29,7 +29,7 @@
 //! basic offset table, and an image may span several SOP instances sharing a
 //! `ConcatenationUID`, stitched back into one frame sequence. Native planar
 //! frames are de-planarised to interleaved, and frame decode dispatches on the
-//! transfer syntax to the JPEG, JPEG 2000, native or RLE paths.
+//! transfer syntax to the JPEG, JPEG 2000 (HTJ2K included), native or RLE paths.
 //!
 //! # API
 //!
@@ -44,6 +44,13 @@
 //! present; pixels are raw device RGB.
 //! [`Scan::set_frame_cache_budget`] tunes the decoded-frame cache, one for the
 //! whole slide.
+//!
+//! [`petunia_core::Scan::annotations`] reads the Microscopy Bulk Simple
+//! Annotations instances (PS3.3 C.37) in the folder. Their coordinates are
+//! pixels of any level or of one frame, or millimetres in the slide coordinate
+//! system, and come out in pixels of level 0. An instance is of the slide when
+//! it refers to one of the slide's own, or, where it is in slide coordinates,
+//! shares its frame of reference.
 //!
 //! # Axes
 //!
@@ -68,6 +75,7 @@
 //! surfaced. The crate is read-only, with no write paths and no DIMSE
 //! networking.
 
+mod annotations;
 pub mod codec;
 pub mod error;
 pub mod frames;

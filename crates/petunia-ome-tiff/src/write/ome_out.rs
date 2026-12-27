@@ -160,10 +160,7 @@ pub fn build(images: &[XmlImage], detail: MetadataDetail, objective_power: Optio
             s.push_str("/>");
         }
 
-        // Contiguous IFD run, so one TiffData covers the whole image. The
-        // reader ignores this and derives plane order positionally, but every
-        // other consumer reads it, and writing it is what makes a multi-image
-        // file unambiguous rather than merely conventional.
+        // Contiguous IFD run, so one TiffData covers the whole image.
         s.push_str(&format!(
             "\n   <TiffData IFD=\"{}\" PlaneCount=\"{}\"/>",
             img.first_ifd, img.plane_count

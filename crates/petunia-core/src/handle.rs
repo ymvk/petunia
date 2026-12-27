@@ -24,6 +24,7 @@
 
 use std::sync::Arc;
 
+use crate::annotation::Annotations;
 use crate::array::Array;
 use crate::backend::LevelBackend;
 use crate::container::{ImageDesc, ImageRole};
@@ -35,6 +36,10 @@ use crate::resample::Filter;
 use crate::resolution::{resolve_levels, LevelGeometry, Resolution, Target};
 use crate::tiles::{par_tiles, Serve, Tile, TileIter, TilePlan, Tiles};
 use crate::{Axes, Error, Result};
+
+/// The most pixels a level may be padded to past a smaller base. No scanner's
+/// tiles are as wide.
+const WIDEST_PADDING: u32 = 8192;
 
 /// The lowered form of a [`Region`] against one [`Image`].
 ///
@@ -123,7 +128,11 @@ pub struct Scan {
     metadata: Arc<Metadata>,
     default: usize,
     notes: Arc<[Note]>,
+    annotations: Option<Arc<ReadAnnotations>>,
 }
+
+/// How a reader reads the annotations of the file it opened.
+pub(crate) type ReadAnnotations = dyn Fn() -> Result<Annotations> + Send + Sync;
 
 impl Scan {
     /// Build a [`Scan`] directly from a reader's own parts.
@@ -140,7 +149,7 @@ impl Scan {
             .map(|(index, parts)| Image::assemble(parts, Arc::clone(&metadata), index))
             .collect();
         let default = if default < images.len() { default } else { 0 };
-        Scan { images: images.into(), metadata, default, notes: Arc::new([]) }
+        Scan { images: images.into(), metadata, default, notes: Arc::new([]), annotations: None }
     }
 
     /// The same scan, carrying what its reader noticed while opening it.
@@ -152,6 +161,38 @@ impl Scan {
     pub fn with_notes(mut self, notes: Vec<Note>) -> Scan {
         self.notes = notes.into();
         self
+    }
+
+    /// The same scan, whose [`annotations`](Scan::annotations) `read` reads.
+    ///
+    /// A reader hands over the reading rather than the annotations, so that
+    /// opening a slide pays nothing for the ones it holds.
+    pub fn with_annotations(mut self, read: impl Fn() -> Result<Annotations> + Send + Sync + 'static) -> Scan {
+        self.annotations = Some(Arc::new(read));
+        self
+    }
+
+    pub(crate) fn annotation_reader(&self) -> Option<Arc<ReadAnnotations>> {
+        self.annotations.clone()
+    }
+
+    pub(crate) fn with_annotation_reader(mut self, read: Option<Arc<ReadAnnotations>>) -> Scan {
+        self.annotations = read;
+        self
+    }
+
+    /// Read what has been drawn over the scan's images, in its file or in one
+    /// kept beside it.
+    ///
+    /// Empty where there is nothing, and for a format whose annotations petunia
+    /// does not read. Each call reads them from the file again, and the scan
+    /// keeps nothing of them.
+    ///
+    /// # Errors
+    ///
+    /// When the file cannot be read, or what it holds is damaged.
+    pub fn annotations(&self) -> Result<Annotations> {
+        self.annotations.as_ref().map_or_else(|| Ok(Annotations::default()), |read| read())
     }
 
     /// What the reader noticed while opening, short of failing.
@@ -212,6 +253,7 @@ impl Scan {
             metadata,
             default: self.default,
             notes: Arc::clone(&self.notes),
+            annotations: self.annotations.clone(),
         }
     }
 
@@ -679,6 +721,7 @@ impl Image {
                 res.level
             }
         };
+        self.check_level(level)?;
         let backend = Arc::clone(&self.levels[level]);
         let info = backend.info();
         let (lw, lh) = (info.width, info.height);
@@ -779,6 +822,25 @@ impl Image {
         par_tiles(&plan, threads, f)
     }
 
+    /// An error where `level` is far larger than its base, which only a damaged
+    /// header claims. One row of the base would be millions of rows of such a
+    /// level, so a small read of it would set aside gigabytes.
+    ///
+    /// A level is its base or smaller, except that a small one may be padded to
+    /// whole tiles, so one is refused past four times the base and
+    /// [`WIDEST_PADDING`].
+    fn check_level(&self, level: usize) -> Result<()> {
+        let (g, base) = (&self.geometry[level], self.dimensions());
+        let larger = |level: u32, base: u32| level > WIDEST_PADDING && u64::from(level) > 4 * u64::from(base);
+        if larger(g.width, base.0) || larger(g.height, base.1) {
+            return Err(Error::InvalidFormat(format!(
+                "level {level} is {}x{}, larger than its {}x{} base",
+                g.width, g.height, base.0, base.1
+            )));
+        }
+        Ok(())
+    }
+
     /// The [`ReadPlan`] a request lowers to.
     ///
     /// Private, so a caller never has to reason about how a [`Region`]
@@ -855,6 +917,7 @@ impl Image {
             }
         };
 
+        self.check_level(level)?;
         let g = self.geometry[level];
         let (x0, w) = project_span(slide.x0, slide.x1, g.width, base.0);
         let (y0, h) = project_span(slide.y0, slide.y1, g.height, base.1);
@@ -1091,6 +1154,30 @@ mod tests {
         assert_eq!(crate::concurrency::inner_parallelism().min(255), ambient, "the budget ends with each read");
     }
 
+    /// A level far larger than its base is a damaged header. A small read or a
+    /// tile walk of it is an error before its pixels are asked for, and the
+    /// base still reads, as does a small level padded past a smaller base.
+    #[test]
+    fn a_level_far_larger_than_its_base_is_an_error() {
+        let scan = |level: (u32, u32)| scan_of(&[(64, 64), level], 8);
+        let tall = scan((16, 799_606_288));
+        let image = tall.default_image().unwrap();
+        let row = Region::bbox(0, 0, 64, 1);
+        let refused = |e: Option<Error>| {
+            let e = e.expect("an error").to_string();
+            assert!(e.contains("larger than its 64x64 base"), "{e}");
+        };
+        refused(image.read(row.level(1)).err());
+        refused(image.read_into(row.level(1), &mut [0; 64]).err());
+        refused(image.read_reduced(1, 1).err());
+        refused(image.tiles(Tiles::size(8, 8).level(1)).err());
+        refused(image.tiles(Tiles::size(8, 8).downsample(4.0).filter(crate::resample::Filter::Box)).err());
+        assert_eq!(image.read(row.level(0)).unwrap().shape(), [1, 1, 1, 64, 1]);
+
+        let padded = scan((32, 512));
+        assert_eq!(padded.default_image().unwrap().read(row.level(1)).unwrap().shape(), [1, 1, 8, 32, 1]);
+    }
+
     /// A slide whose pixels are not square is asked for one pixel size. A
     /// region and a tile grid read that target the same way, each axis by
     /// its own pixel size.
@@ -1167,14 +1254,19 @@ mod tests {
 
     /// A scan of one [`BudgetLevel`] of `size` pixels square stored in `tile`-pixel tiles.
     fn budget_scan(size: u32, tile: u32) -> Scan {
+        scan_of(&[(size, size)], tile)
+    }
+
+    /// A scan of one [`BudgetLevel`] for each of `dims`, the first the base.
+    fn scan_of(dims: &[(u32, u32)], tile: u32) -> Scan {
         let axes = crate::Axes { c: crate::AxisExtent::full(1), ..crate::Axes::default() };
         let photometric = crate::Photometric::from_samples(1);
-        let info = crate::LevelInfo {
-            width: size,
-            height: size,
+        let info = |&(width, height): &(u32, u32)| crate::LevelInfo {
+            width,
+            height,
             tile_width: tile,
             tile_height: tile,
-            downsample: 1.0,
+            downsample: f64::from(dims[0].0) / f64::from(width),
             sample_type: crate::SampleType::U8,
             channel_storage: ChannelStorage::Interleaved,
             photometric,
@@ -1183,8 +1275,8 @@ mod tests {
         let desc = crate::ImageDesc {
             role: crate::ImageRole::Pyramid,
             name: None,
-            base_dimensions: (size, size),
-            level_count: 1,
+            base_dimensions: dims[0],
+            level_count: dims.len(),
             sample_type: crate::SampleType::U8,
             channel_storage: ChannelStorage::Interleaved,
             photometric,
@@ -1192,7 +1284,7 @@ mod tests {
         };
         let parts = ImageParts {
             desc,
-            levels: vec![Arc::new(BudgetLevel(info))],
+            levels: dims.iter().map(|d| Arc::new(BudgetLevel(info(d))) as Arc<dyn LevelBackend>).collect(),
             channels: Vec::new(),
             icc_profile: None,
             default_plane: crate::axes::Plane::ZERO,

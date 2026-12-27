@@ -11,6 +11,7 @@ The types every petunia reader returns, and the `LevelBackend` trait a reader im
 | `Region` | Where to read in level-0 coordinates, at what resolution, how many pixels back, and which planes and channels |
 | `Tiles` | A tile grid to walk, built like a `Region` |
 | `Array` | A pixel buffer shaped `[T, Z, Y, X, C]`, interleaved or planar |
+| `Annotations` | What is drawn over a scan, as groups of points, lines, polygons, rectangles and ellipses |
 | `Metadata` | Standard keys under `petunia.*` and raw vendor fields under `<vendor>.*` |
 | `Source` | Where a reader's bytes come from, as `(offset, len)` ranges |
 | `LevelBackend` | The trait a reader implements once per pyramid level |
@@ -82,6 +83,33 @@ meta.assert_value(metadata::MPP_X, "0.25");
 meta.assert_value(metadata::MPP_Y, "0.25");
 let slide = slide.with_metadata(meta);
 assert!(slide.metadata().is_asserted(metadata::MPP_X));
+```
+
+### Annotations
+
+```rust
+use petunia_core::{Region, Shape};
+
+let slide = petunia_svs::Scan::open("slide.svs")?.to_scan();
+
+// Read what is drawn over the slide; opening it reads none of this
+let drawn = slide.annotations()?;
+for group in &drawn.groups {
+    // Take the image the group is drawn over, whose level 0 pixels its points are in
+    let Some(image) = group.image.and_then(|i| slide.image(i)) else { continue };
+    for polygon in group.iter().filter(|a| a.shape() == Shape::Polygon && !a.is_excluded()) {
+        // Read the box around each polygon
+        let Some([x0, y0, x1, y1]) = polygon.bounds() else { continue };
+        let region = Region::bbox(x0 as u32, y0 as u32, (x1 - x0).ceil() as u32, (y1 - y0).ceil() as u32);
+        let pixels = image.read(region.level(0))?;
+        println!("{:?} {}x{}", polygon.label(), pixels.width(), pixels.height());
+    }
+}
+
+// Print what was left out, such as a shape on a plane the slide does not have
+for note in &drawn.notes {
+    eprintln!("{note}");
+}
 ```
 
 ### Byte sources

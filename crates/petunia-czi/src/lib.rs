@@ -14,7 +14,13 @@
 //! type and compression. This reader targets the full model, covering both
 //! multi-dimensional fluorescence stacks and histology slides, mapping scenes
 //! to images, mosaic tiles to a stitched plane, and Z, C and T to axes.
+//!
+//! [`petunia_core::Scan::annotations`] reads the graphics of the metadata's
+//! layers, each over the scene it is drawn in. Text laid over the picture, such
+//! as a scale bar, is left out, and a graphic the file turns is read as it was
+//! before turning, with a note.
 
+mod annotations;
 pub mod decode;
 pub mod meta;
 pub mod scan;

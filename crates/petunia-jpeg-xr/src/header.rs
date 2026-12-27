@@ -291,15 +291,6 @@ impl ImageHeader {
         self.height + self.top_margin + self.bottom_margin
     }
 
-    /// `NumMBInTile[n]` (Table 26) in tile raster order.
-    pub fn num_mb_in_tile(&self, tile: usize) -> u32 {
-        let cols = self.num_tile_cols();
-        let (row, col) = (tile / cols, tile % cols);
-        let w = self.left_mb_index_of_tile[col + 1] - self.left_mb_index_of_tile[col];
-        let h = self.top_mb_index_of_tile[row + 1] - self.top_mb_index_of_tile[row];
-        w * h
-    }
-
     fn parse(r: &mut BitReader) -> Result<Self> {
         r.expect(64, GDI_SIGNATURE, "GDI_SIGNATURE")?;
 
@@ -383,8 +374,13 @@ impl ImageHeader {
             (0, 0, round_up(height), round_up(width))
         };
 
-        let extended_width = width + left_margin + right_margin;
-        let extended_height = height + top_margin + bottom_margin;
+        // The margins may take a size at the end of 32 bits past it.
+        let extended = |size: u32, before: u32, after: u32| {
+            size.checked_add(before + after)
+                .ok_or_else(|| DecodeError::OutOfRange(format!("extended size {size} + {before} + {after}")))
+        };
+        let extended_width = extended(width, left_margin, right_margin)?;
+        let extended_height = extended(height, top_margin, bottom_margin)?;
         if extended_width % 16 != 0 || extended_height % 16 != 0 {
             return Err(DecodeError::OutOfRange(format!(
                 "extended image {extended_width}x{extended_height} is not a whole \
@@ -525,6 +521,10 @@ impl ImagePlaneHeader {
             InternalClrFmt::Yuv420 | InternalClrFmt::Yuv422 | InternalClrFmt::Yuv444 => 3,
             InternalClrFmt::Yuvk => 4,
         };
+        // The lowpass band's coded block pattern holds a bit a component.
+        if num_components > 32 {
+            return Err(DecodeError::Unsupported(format!("{num_components} components")));
+        }
 
         let mut shift_bits = 0;
         if matches!(
@@ -532,6 +532,9 @@ impl ImagePlaneHeader {
             OutputBitDepth::Bd16 | OutputBitDepth::Bd16S | OutputBitDepth::Bd32S
         ) {
             shift_bits = r.u32(8, "SHIFT_BITS")?;
+            if shift_bits > 31 {
+                return Err(DecodeError::OutOfRange(format!("SHIFT_BITS {shift_bits}")));
+            }
         }
         let mut len_mantissa = 0;
         let mut exp_bias = 0;
@@ -631,6 +634,12 @@ impl CodedImage {
             };
             let n = image.num_tiles() * per_tile;
             r.expect(16, 0x0001, "INDEX_TABLE_STARTCODE")?;
+            // Each entry is a byte or more, so a table longer than the data
+            // left is refused before room is made for it.
+            let left = codestream.len().saturating_sub(r.byte_pos());
+            if n > left {
+                return Err(DecodeError::Truncated { at: "index table", pos: r.byte_pos() });
+            }
             let mut v = Vec::with_capacity(n);
             for i in 0..n {
                 // `VLW_ESC()` escape mode codes the value 0. It is how an
@@ -669,7 +678,7 @@ impl CodedImage {
             let i_bytes = r.byte_pos() - before;
             // valueAdditionalBytes is 0 in codestreams conforming to this
             // version, but decoders must honour whatever is signalled.
-            let additional = (subsequent_bytes as usize).saturating_sub(i_bytes);
+            let additional = usize::try_from(subsequent_bytes).unwrap_or(usize::MAX).saturating_sub(i_bytes);
             r.seek_byte(r.byte_pos().saturating_add(additional)); // RESERVED_A_BYTE run
         }
 

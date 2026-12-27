@@ -51,7 +51,7 @@ use crate::error::{DecodeError, Result};
 use crate::geometry::{self, ComponentTileBox, Orientation, ResolutionBox};
 use crate::packet::{self, CodeblockLayerState};
 use crate::precinct;
-use crate::quant::{self, StepParams};
+use crate::quant::StepParams;
 use crate::tag_tree::TagTree;
 use crate::tilepart;
 
@@ -224,7 +224,7 @@ fn decode_with<'b>(
         let hdr_end = tp.body_offset.saturating_sub(2);
         if hdr_end > hdr_start {
             let ov = tile_overrides.entry(tp.tile_index).or_default();
-            scan_tilepart_overrides(&codestream_bytes[hdr_start..hdr_end], ncomp, ov);
+            scan_tilepart_overrides(&codestream_bytes[hdr_start..hdr_end], ncomp, ov)?;
         }
     }
     // Scratch vec for the PCRL/RPCL/CPRL spatial walker. Reused across
@@ -337,14 +337,11 @@ fn decode_with<'b>(
     // p0_07's 12-bit signed samples unclamped and non-conformant.
     if !deferred.level {
         for c in comps.iter_mut() {
-            let bd = c.bit_depth as u32;
-            if c.is_signed {
+            // A signed depth of 32 is the whole of an `i32`.
+            if c.bit_depth < 32 {
+                let level = Level::of(c);
                 for s in c.samples.iter_mut() {
-                    *s = quant::clamp_signed(*s, bd);
-                }
-            } else {
-                for s in c.samples.iter_mut() {
-                    *s = quant::clamp_unsigned(quant::dc_level_shift_unsigned(*s, bd), bd);
+                    *s = level.apply(*s);
                 }
             }
         }
@@ -442,7 +439,8 @@ impl Level {
 
     #[inline(always)]
     fn apply(self, s: i32) -> i32 {
-        s.wrapping_add(self.offset).clamp(self.lo, self.hi)
+        // The clamp before the shift, so that the sum cannot overflow.
+        s.clamp(self.lo - self.offset, self.hi - self.offset) + self.offset
     }
 
     /// The level step followed by the clamp to a byte, as one clamp: both
@@ -1061,12 +1059,15 @@ fn tile_u8(img: &Image) -> Result<TileU8> {
 
 /// Decode a JPEG 2000 codestream into a 16-bit interleaved tile.
 ///
-/// Mirrors [`decode_tile_u8`] but preserves the codestream's bit depth, so
-/// samples
-/// are scaled from `[0, (1 << bd) - 1]` into `[0, 65535]` so a downstream
-/// uint16 consumer can interpret the bytes directly. Subsampled components are
-/// nearest-neighbour upsampled; signed sources are level-shifted into unsigned
-/// space.
+/// Mirrors [`decode_tile_u8`] but gives every sample the value the codestream
+/// stores, whatever its depth: a 12-bit sample is 0 to 4095, not stretched to
+/// 16 bits. A signed sample is its 16-bit two's complement. Subsampled
+/// components are nearest-neighbour upsampled.
+///
+/// # Errors
+///
+/// As [`decode_any`], and [`DecodeError::Unsupported`] for a component of more
+/// than 16 bits.
 pub fn decode_tile_u16(bytes: &[u8]) -> Result<TileU16> {
     // Bands decoded as the output reaches them meet a broken block late and
     // in their own order: a decode with such bands that fails runs again with
@@ -1098,7 +1099,8 @@ fn tile_u16_deferring(bytes: &[u8], lazy: bool) -> std::result::Result<TileU16, 
 }
 
 /// [`tile_u16`] with what [`decode_with`] deferred folded into the same pass,
-/// for one or three 16-bit components on the full grid; `None` otherwise.
+/// for one or three components of at most 16 bits on the full grid; `None`
+/// otherwise.
 fn fused_u16(img: &Image, deferred: &mut Deferred) -> Option<Result<TileU16>> {
     let w = img.width as usize;
     let h = img.height as usize;
@@ -1106,18 +1108,12 @@ fn fused_u16(img: &Image, deferred: &mut Deferred) -> Option<Result<TileU16>> {
     if w == 0 || h == 0 || !(ncomp == 1 || ncomp == 3) || !deferred.level || !rows_fit(img, &deferred.last, w, h) {
         return None;
     }
-    let wide: Option<Vec<Wide16>> =
-        img.components.iter().map(|c| Stretch::new(c.bit_depth as u32, c.is_signed).wide16()).collect();
-    let wide = wide?;
-    // A closure, not `Level::of` itself: in the x86-64-v3 copy that carries
-    // target features, and such a function is not `Fn`.
-    #[allow(clippy::redundant_closure)]
-    let level: Vec<Level> = img.components.iter().map(|c| Level::of(c)).collect();
+    let level = Level16::of(&img.components)?;
     let (rct, last) = (deferred.rct, std::mem::take(&mut deferred.last));
     let mut data = vec![0u8; w * h * ncomp * 2];
     let made = by_strips(&mut data, 2 * w * ncomp, h, |from, out| {
         let mut sources = row_sources(img, &last, w, h, from);
-        wide_rows_u16(&mut sources, &level, &wide, rct, w, from, out.chunks_exact_mut(2 * w * ncomp))
+        wide_rows_u16(&mut sources, &level, rct, w, from, out.chunks_exact_mut(2 * w * ncomp))
     });
     for l in last {
         l.recycle();
@@ -1127,44 +1123,67 @@ fn fused_u16(img: &Image, deferred: &mut Deferred) -> Option<Result<TileU16>> {
     Some(made.map(|()| tile))
 }
 
+/// The step from samples as the transforms leave them, centred on zero, to
+/// their stored values in 16 bits.
+enum Level16 {
+    /// Unsigned 16-bit components, whose step is [`centred16`].
+    Full,
+    /// Any others: each component's own.
+    Own(Vec<Level>),
+}
+
+impl Level16 {
+    /// `None` when a component has more than 16 bits.
+    fn of(comps: &[ImageComponent]) -> Option<Level16> {
+        if comps.iter().all(|c| c.bit_depth == 16 && !c.is_signed) {
+            return Some(Level16::Full);
+        }
+        comps.iter().all(|c| c.bit_depth <= 16).then(|| Level16::Own(comps.iter().map(Level::of).collect()))
+    }
+}
+
 /// [`fused_u16`]'s rows from `from` on: `sources`' rows into `rows`, of `w`
-/// pixels each, through the inverse RCT, level shift and clamp, and the
-/// stretch to 16 bits.
+/// pixels each, through the inverse RCT and `level`.
 fn wide_rows_u16<'o>(
     sources: &mut [RowSource<'_>],
-    level: &[Level],
-    wide: &[Wide16],
+    level: &Level16,
+    rct: bool,
+    w: usize,
+    from: usize,
+    rows: impl Iterator<Item = &'o mut [u8]>,
+) -> Result<()> {
+    match level {
+        Level16::Full => put_rows_u16(sources, |_| centred16, rct, w, from, rows),
+        Level16::Own(own) => put_rows_u16(sources, |c| { let k = own[c]; move |s| k.apply(s) as u16 }, rct, w, from, rows),
+    }
+}
+
+/// [`wide_rows_u16`] with component `c`'s step `step(c)`.
+#[inline(always)]
+fn put_rows_u16<'o, F: Fn(i32) -> u16>(
+    sources: &mut [RowSource<'_>],
+    step: impl Fn(usize) -> F,
     rct: bool,
     w: usize,
     from: usize,
     rows: impl Iterator<Item = &'o mut [u8]>,
 ) -> Result<()> {
     if let [c0] = sources {
-        let (l, k) = (level[0], wide[0]);
-        // At 16 bits the level step and the stretch are one clamp: an unsigned sample moves up before it, a signed one
-        // after it, when it can no longer overflow.
-        let (rise, lo) = (l.offset, l.lo);
+        let k0 = step(0);
         for (y, out) in (from..).zip(rows) {
-            let pixels = out.as_chunks_mut::<2>().0.iter_mut().zip(c0.row(y, w)?);
-            if lo == 0 {
-                for (px, &s) in pixels {
-                    *px = (s.wrapping_add(rise).clamp(0, 65535) as u16).to_le_bytes();
-                }
-            } else {
-                for (px, &s) in pixels {
-                    *px = k.apply(s).to_le_bytes();
-                }
+            for (px, &s) in out.as_chunks_mut::<2>().0.iter_mut().zip(c0.row(y, w)?) {
+                *px = k0(s).to_le_bytes();
             }
         }
     } else if let [c0, c1, c2] = sources {
-        let (l, k) = ([level[0], level[1], level[2]], [wide[0], wide[1], wide[2]]);
+        let (k0, k1, k2) = (step(0), step(1), step(2));
         for (y, out) in (from..).zip(rows) {
             let (r0, r1, r2) = (c0.row(y, w)?, c1.row(y, w)?, c2.row(y, w)?);
             for (px, ((&a, &b), &c)) in out.as_chunks_mut::<6>().0.iter_mut().zip(r0.iter().zip(r1).zip(r2)) {
                 let (a, b, c) = if rct { color::rct_inverse(a, b, c) } else { (a, b, c) };
-                let [a0, a1] = k[0].apply(l[0].apply(a)).to_le_bytes();
-                let [b0, b1] = k[1].apply(l[1].apply(b)).to_le_bytes();
-                let [c0, c1] = k[2].apply(l[2].apply(c)).to_le_bytes();
+                let [a0, a1] = k0(a).to_le_bytes();
+                let [b0, b1] = k1(b).to_le_bytes();
+                let [c0, c1] = k2(c).to_le_bytes();
                 *px = [a0, a1, b0, b1, c0, c1];
             }
         }
@@ -1172,43 +1191,45 @@ fn wide_rows_u16<'o>(
     Ok(())
 }
 
-/// [`decode_tile_u16`] of the codestream `cs` of several tiles of 16-bit
-/// components, as [`tiles_u8`] makes 8-bit ones.
+/// A sample of an unsigned 16-bit component as the transforms leave it, centred
+/// on zero, as its value. The level step adds 2^15, which after a clamp to the
+/// 16 signed bits is a flip of the top one.
+#[inline(always)]
+fn centred16(s: i32) -> u16 {
+    s.clamp(-0x8000, 0x7FFF) as i16 as u16 ^ 0x8000
+}
+
+/// [`decode_tile_u16`] of the codestream `cs` of several tiles of components
+/// of at most 16 bits, as [`tiles_u8`] makes 8-bit ones.
 fn tiles_u16(cs: &[u8]) -> Option<Result<TileU16>> {
-    // The output, the image's size, and each component's level step and
-    // stretch, made when the first tile arrives; none when a component is
-    // not 16-bit.
-    type Made = (Vec<u8>, (usize, usize), Vec<Level>, Vec<Wide16>);
+    // The output, the image's size and its components' steps, made when the
+    // first tile arrives; none when a component has more than 16 bits.
+    type Made = (Vec<u8>, (usize, usize), Level16);
     let mut made: Option<Option<Made>> = None;
     let mut sink = |comps: &[ImageComponent], t: Placed| -> Result<bool> {
         let made = made.get_or_insert_with(|| {
             let (w, h) = (comps[0].width as usize, comps[0].height as usize);
-            #[allow(clippy::redundant_closure)]
-            let level = comps.iter().map(|c| Level::of(c)).collect();
-            let wide: Option<Vec<Wide16>> =
-                comps.iter().map(|c| Stretch::new(c.bit_depth as u32, c.is_signed).wide16()).collect();
-            Some((vec![0u8; w * h * comps.len() * 2], (w, h), level, wide?))
+            Level16::of(comps).map(|level| (vec![0u8; w * h * comps.len() * 2], (w, h), level))
         });
-        let Some((data, (w, h), level, wide)) = made else {
+        let Some((data, (w, h), level)) = made else {
             return Ok(false);
         };
-        let n = level.len();
+        let n = comps.len();
         if !tile_fits(&t, *w, *h, n) {
             return Ok(false);
         }
         let stride = *w * n * 2;
         if t.last.is_empty() {
-            // Zero, through the level step and the stretch.
-            let px: Vec<u8> = level.iter().zip(wide.iter()).flat_map(|(l, k)| k.apply(l.apply(0)).to_le_bytes()).collect();
+            let grey: Vec<[u8; 2]> = comps.iter().map(|c| (Level::of(c).apply(0) as u16).to_le_bytes()).collect();
             for row in tile_rows(data, stride, 2 * n, &t) {
-                for out in row.chunks_exact_mut(2 * n) {
-                    out.copy_from_slice(&px);
+                for px in row.chunks_exact_mut(2 * n) {
+                    px.copy_from_slice(grey.as_flattened());
                 }
             }
             return Ok(true);
         }
         let mut sources: Vec<RowSource> = t.last.iter().map(|l| RowSource::Level(l.rows(0))).collect();
-        wide_rows_u16(&mut sources, level, wide, t.rct, t.w, 0, tile_rows(data, stride, 2 * n, &t))?;
+        wide_rows_u16(&mut sources, level, t.rct, t.w, 0, tile_rows(data, stride, 2 * n, &t))?;
         drop(sources);
         for l in t.last {
             l.recycle();
@@ -1227,7 +1248,8 @@ fn tiles_u16(cs: &[u8]) -> Option<Result<TileU16>> {
     Some(Ok(TileU16 { width, height, components, data, mct_applied }))
 }
 
-/// The body of [`decode_tile_u16`].
+/// The body of [`decode_tile_u16`]: `img`'s samples, which their level step
+/// has left at their stored values, in 16 bits.
 fn tile_u16(img: &Image) -> Result<TileU16> {
     let ncomp = img.components.len();
     if ncomp == 0 || (ncomp != 1 && ncomp != 3) {
@@ -1235,91 +1257,38 @@ fn tile_u16(img: &Image) -> Result<TileU16> {
             "jpeg2000 tile with {ncomp} components - only 1 (gray) or 3 (RGB) are handled here"
         )));
     }
+    if let Some(c) = img.components.iter().find(|c| c.bit_depth > 16) {
+        return Err(DecodeError::Unsupported(format!("jpeg2000 samples of {} bits as 16-bit ones", c.bit_depth)));
+    }
     let w = img.width as usize;
     let h = img.height as usize;
-    // Per-component stretch from the codestream's native bit depth into
-    // 16-bit, resolved once per tile, so a 16-bit sample pays no division.
-    let stretch: Vec<Stretch> = img.components.iter().map(|c| Stretch::new(c.bit_depth as u32, c.is_signed)).collect();
-    let scale_sample = |c: usize, s: i32| -> u16 { stretch[c].apply(s) };
-    // Fast path: every component covers the full image grid (common
-    // case for the Xenium morphology JPEG-2000 fixture and most
-    // OME-TIFF codestreams that don't sub-sample chroma). Skip the
-    // per-pixel division. Two writes of `to_le_bytes` per sample
-    // beats one fetch + division + bounds-min on every (y, x, c).
-    let no_subsample = img
-        .components
-        .iter()
-        .all(|c| c.width as usize == w && c.height as usize == h);
     let pixels = w * h;
-    let mut data = Vec::with_capacity(pixels * ncomp * 2);
-    // At 16 bits every component's stretch is a shift and a clamp, which the
-    // loops below do in 32 bits with nothing decided per sample, so they
-    // vectorise.
-    let wide: Option<Vec<Wide16>> = stretch.iter().map(|s| s.wide16()).collect();
-    if let (true, Some(wide)) = (no_subsample, wide) {
-        if ncomp == 1 {
-            let c0 = &img.components[0].samples[..pixels];
-            data.resize(pixels * 2, 0);
-            let k = wide[0];
-            for (px, &s) in data.as_chunks_mut::<2>().0.iter_mut().zip(c0) {
-                *px = k.apply(s).to_le_bytes();
+    let mut data = vec![0u8; pixels * ncomp * 2];
+    let on_grid = img.components.iter().all(|c| c.width as usize == w && c.height as usize == h);
+    match img.components.as_slice() {
+        [c0] if on_grid => {
+            for (px, &s) in data.as_chunks_mut::<2>().0.iter_mut().zip(&c0.samples[..pixels]) {
+                *px = (s as u16).to_le_bytes();
             }
-        } else {
-            let c0 = &img.components[0].samples[..pixels];
-            let c1 = &img.components[1].samples[..pixels];
-            let c2 = &img.components[2].samples[..pixels];
-            data.resize(pixels * 6, 0);
-            let [k0, k1, k2] = [wide[0], wide[1], wide[2]];
+        }
+        [c0, c1, c2] if on_grid => {
+            let (c0, c1, c2) = (&c0.samples[..pixels], &c1.samples[..pixels], &c2.samples[..pixels]);
             for (px, ((&a, &b), &c)) in data.as_chunks_mut::<6>().0.iter_mut().zip(c0.iter().zip(c1).zip(c2)) {
-                let [a0, a1] = k0.apply(a).to_le_bytes();
-                let [b0, b1] = k1.apply(b).to_le_bytes();
-                let [c0, c1] = k2.apply(c).to_le_bytes();
+                let [a0, a1] = (a as u16).to_le_bytes();
+                let [b0, b1] = (b as u16).to_le_bytes();
+                let [c0, c1] = (c as u16).to_le_bytes();
                 *px = [a0, a1, b0, b1, c0, c1];
             }
         }
-        return Ok(TileU16 {
-            width: img.width,
-            height: img.height,
-            components: ncomp as u8,
-            data,
-            mct_applied: img.mct_applied,
-        });
-    }
-    if no_subsample {
-        if ncomp == 1 {
-            let c0 = &img.components[0].samples[..pixels];
-            data.resize(pixels * 2, 0);
-            for (px, &s) in data.as_chunks_mut::<2>().0.iter_mut().zip(c0) {
-                *px = scale_sample(0, s).to_le_bytes();
-            }
-        } else {
-            let c0 = &img.components[0].samples[..pixels];
-            let c1 = &img.components[1].samples[..pixels];
-            let c2 = &img.components[2].samples[..pixels];
-            data.resize(pixels * 6, 0);
-            for (px, ((&a, &b), &c)) in data.as_chunks_mut::<6>().0.iter_mut().zip(c0.iter().zip(c1).zip(c2)) {
-                let [a0, a1] = scale_sample(0, a).to_le_bytes();
-                let [b0, b1] = scale_sample(1, b).to_le_bytes();
-                let [c0, c1] = scale_sample(2, c).to_le_bytes();
-                *px = [a0, a1, b0, b1, c0, c1];
-            }
+        comps => {
+            // Nearest-neighbour upsample, each component's column and row
+            // mapping tabled once rather than divided out per pixel.
+            let maps: Vec<Nearest> = comps.iter().map(|c| Nearest::new(c.width, c.height, w, h)).collect();
+            upsample_rows(comps, &maps, w, h, &mut data, |c, s, px| {
+                px[2 * c..2 * c + 2].copy_from_slice(&(s as u16).to_le_bytes())
+            });
         }
-        return Ok(TileU16 {
-            width: img.width,
-            height: img.height,
-            components: ncomp as u8,
-            data,
-            mct_applied: img.mct_applied,
-        });
     }
-
-    // Subsampled fallback: nearest-neighbour upsample, each component's
-    // column and row mapping tabled once rather than divided out per pixel.
-    let maps: Vec<Nearest> = img.components.iter().map(|c| Nearest::new(c.width, c.height, w, h)).collect();
-    data.resize(pixels * ncomp * 2, 0);
-    upsample_rows(&img.components, &maps, w, h, &mut data, |c, s, px| {
-        px[2 * c..2 * c + 2].copy_from_slice(&scale_sample(c, s).to_le_bytes())
-    });
     Ok(TileU16 {
         width: img.width,
         height: img.height,
@@ -1327,58 +1296,6 @@ fn tile_u16(img: &Image) -> Result<TileU16> {
         data,
         mct_applied: img.mct_applied,
     })
-}
-
-/// How one component's samples become 16-bit. Each is moved into unsigned
-/// range, clamped to the native maximum and stretched to `0..=65535` as
-/// `sample * 65535 / max`, rounding down.
-///
-/// `decode_any` already DC-shifts unsigned components into
-/// `[0, (1 << bd) - 1]`, while signed ones stay in
-/// `[-2^(bd-1), 2^(bd-1) - 1]` and are shifted up here. At 16 bits the
-/// stretch is the sample itself, so only other depths divide.
-struct Stretch {
-    /// Added to a sample to make it unsigned.
-    offset: i64,
-    max: u32,
-}
-
-impl Stretch {
-    fn new(bit_depth: u32, signed: bool) -> Self {
-        let max = if bit_depth >= 32 { u32::MAX } else { (1u32 << bit_depth) - 1 };
-        let offset = if signed && bit_depth < 32 && bit_depth > 0 { 1i64 << (bit_depth - 1) } else { 0 };
-        Stretch { offset, max }
-    }
-
-    #[inline(always)]
-    fn apply(&self, s: i32) -> u16 {
-        let v = (i64::from(s) + self.offset).clamp(0, i64::from(self.max)) as u32;
-        match self.max {
-            65535 => v as u16,
-            0 => 0,
-            m => ((u64::from(v) * 65535) / u64::from(m)) as u16,
-        }
-    }
-
-    /// The same mapping in 32 bits, for a 16-bit component.
-    fn wide16(&self) -> Option<Wide16> {
-        (self.max == 65535).then_some(Wide16 { offset: self.offset as i32 })
-    }
-}
-
-/// [`Stretch`] at 16 bits: `clamp(s + offset, 0, 65535)`, with the clamp taken
-/// before the add so the sum cannot overflow.
-#[derive(Clone, Copy)]
-struct Wide16 {
-    /// 0, or 32768 for a signed component.
-    offset: i32,
-}
-
-impl Wide16 {
-    #[inline(always)]
-    fn apply(self, s: i32) -> u16 {
-        (s.clamp(-self.offset, 65535 - self.offset) + self.offset) as u16
-    }
 }
 
 /// Nearest-neighbour addressing of a `cw x ch` component on the `w x h` image
@@ -1544,7 +1461,7 @@ impl TileOverrides {
 ///
 /// The `hdr` slice must span exactly the bytes strictly between the
 /// SOT segment and the SOD marker, excluding the SOT and the SOD themselves.
-fn scan_tilepart_overrides(hdr: &[u8], ncomp: usize, out: &mut TileOverrides) {
+fn scan_tilepart_overrides(hdr: &[u8], ncomp: usize, out: &mut TileOverrides) -> Result<()> {
     let wide_comp = ncomp >= 257;
     let mut i = 0usize;
     while i + 4 <= hdr.len() {
@@ -1556,16 +1473,10 @@ fn scan_tilepart_overrides(hdr: &[u8], ncomp: usize, out: &mut TileOverrides) {
         let content = &hdr[i + 4..i + 2 + lmar];
         match marker {
             crate::markers::COD => {
-                if let Ok(parsed) = codestream::parse_cod(content) {
-                    out.cod = Some(parsed);
-                }
+                out.cod = Some(codestream::parse_cod(content)?);
             }
             crate::markers::COC => {
-                // Layout (Annex A.6.2):
-                //   Ccoc (1 or 2) - component index
-                //   Scoc (1) - coding style (only bit 0 = precincts)
-                //   SPcoc - NL(1), cbw(1), cbh(1), cblk_style(1),
-                //     xform(1), precinct_sizes (NL+1 bytes if Scoc&1)
+                // Annex A.6.2: Ccoc is 1 or 2 bytes depending on ncomp.
                 let (ccoc, rest) = if !wide_comp {
                     if content.is_empty() {
                         i += 2 + lmar;
@@ -1579,36 +1490,10 @@ fn scan_tilepart_overrides(hdr: &[u8], ncomp: usize, out: &mut TileOverrides) {
                     }
                     (u16::from_be_bytes([content[0], content[1]]), &content[2..])
                 };
-                if rest.len() >= 6 {
-                    let scoc = rest[0];
-                    let nl = rest[1];
-                    let cbw = rest[2];
-                    let cbh = rest[3];
-                    let cbstyle = rest[4];
-                    let xform = rest[5];
-                    let prec_len = (nl as usize + 1).min(rest.len().saturating_sub(6));
-                    let precinct_sizes = if scoc & 0x01 != 0 {
-                        Some(rest[6..6 + prec_len].to_vec())
-                    } else {
-                        None
-                    };
-                    out.coc.insert(
-                        ccoc,
-                        CocOverride {
-                            num_decomposition_levels: nl,
-                            code_block_width_exp: cbw,
-                            code_block_height_exp: cbh,
-                            code_block_style: cbstyle,
-                            transform: xform,
-                            precinct_sizes,
-                        },
-                    );
-                }
+                out.coc.insert(ccoc, codestream::parse_coc(rest)?);
             }
             crate::markers::QCD => {
-                if let Ok(parsed) = codestream::parse_qcd(content) {
-                    out.qcd = Some(parsed);
-                }
+                out.qcd = Some(codestream::parse_qcd(content)?);
             }
             crate::markers::QCC => {
                 // Annex A.6.5: Cqcc is 1 or 2 bytes depending on ncomp.
@@ -1625,9 +1510,7 @@ fn scan_tilepart_overrides(hdr: &[u8], ncomp: usize, out: &mut TileOverrides) {
                     }
                     (u16::from_be_bytes([content[0], content[1]]), &content[2..])
                 };
-                if let Ok(parsed) = codestream::parse_qcd(rest) {
-                    out.qcc.insert(cqcc, parsed);
-                }
+                out.qcc.insert(cqcc, codestream::parse_qcd(rest)?);
             }
             crate::markers::RGN => {
                 if !wide_comp && content.len() >= 3 {
@@ -1662,6 +1545,7 @@ fn scan_tilepart_overrides(hdr: &[u8], ncomp: usize, out: &mut TileOverrides) {
         }
         i += 2 + lmar;
     }
+    Ok(())
 }
 
 fn check_supported(header: &CodestreamHeader) -> Result<()> {
@@ -1929,8 +1813,8 @@ fn decode_tile<'b>(
             .or_else(|| header.rgn.get(&(c_idx as u16)).copied())
             .unwrap_or(0) as u32;
         // `SPrgn` is a byte, so a crafted RGN can ask for a shift of up to 255.
-        // It is used below both as `1i32 << roishift` and as a right-shift
-        // amount; either overflows an i32 past 31, which panics in debug and
+        // It is used below both as `1u32 << roishift` and as a right-shift
+        // amount; either overflows 32 bits past 31, which panics in debug and
         // silently wraps the shift amount in release.
         if roishift > 31 {
             invalid = Some(DecodeError::OutOfRange(format!(
@@ -1967,7 +1851,8 @@ fn decode_tile<'b>(
     // With the RCT and level shift deferred, a single tile of one or three
     // 5-3 components, each the whole of its component, leaves each
     // component's last level for the caller to run a row at a time into its
-    // output, so no component's samples are ever held whole.
+    // output, so no component's samples are ever held whole. (A component of
+    // no samples, which subsampling can leave a thin image, has no level.)
     let to_last = defer_rct
         && (ncomp == 1 || ncomp == 3)
         && per_component.iter().zip(comps.iter()).enumerate().all(|(c_idx, (state, comp))| {
@@ -1979,6 +1864,8 @@ fn decode_tile<'b>(
                 && state.ctb.height() == comp.height;
             state.reversible
                 && state.nl >= 1
+                && state.ctb.width() > 0
+                && state.ctb.height() > 0
                 && comp.samples.is_empty()
                 && (whole || part)
                 && (1..=state.nl).all(|r| level_shape(state.ctb, state.nl, r).is_some())
@@ -2012,9 +1899,10 @@ fn decode_tile<'b>(
                 #[cfg(test)]
                 crate::recycle::LAZY_BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 // The RCT, as the transform below would choose it.
-                return Ok((mct && cod.reversible(), levels, Vec::new()));
+                return Ok((mct, levels, Vec::new()));
             }
         }
+        tile_scratch.return_pooled();
         return Err(DecodeError::Unsupported(
             "a multiple component transform over components of different sizes or wavelets".into(),
         ));
@@ -2123,7 +2011,7 @@ fn decode_tile<'b>(
                 }
             }
             // The RCT, as the transform below would choose it.
-            return Ok((mct && cod.reversible(), comp_last.into_iter().flatten().collect(), Vec::new()));
+            return Ok((mct, comp_last.into_iter().flatten().collect(), Vec::new()));
         }
         // A component left whole after all: every one is finished here.
         for (last, out) in comp_last.iter_mut().zip(comp_i32.iter_mut()) {
@@ -2134,23 +2022,24 @@ fn decode_tile<'b>(
     }
 
     // Per-tile MCT. Standard requires components 0, 1, 2 to share tile
-    // dimensions AND transform when MCT is in effect. Per COD.mct the
-    // transform kind (RCT vs ICT) is tile-scoped even when individual
-    // components have COC transform overrides, because MCT operates on
-    // samples post-DWT and the COD.mct bit is what signals it.
-    let tile_reversible = cod.reversible();
+    // dimensions AND transform when MCT is in effect. `COD.mct` says that
+    // there is one, and the wavelet those components take, from the COD or
+    // each from a COC of its own, says which: the RCT with the 5-3 and the ICT
+    // with the 9-7 (Annex G.2).
+    let tile_reversible = per_component[0].reversible;
     let mct_applied = cod.mct == 1 && ncomp >= 3;
     if mct_applied {
         // The transform takes its three components sample by sample. A
         // codestream that subsamples one of them, or gives one another
         // wavelet through a COC, has none to take.
         let same = |a: usize, b: usize, c: usize| a == b && a == c;
-        let fits = if tile_reversible {
+        let one_wavelet = per_component[..3].iter().all(|c| c.reversible == tile_reversible);
+        let one_size = if tile_reversible {
             same(comp_i32[0].len(), comp_i32[1].len(), comp_i32[2].len())
         } else {
             same(comp_f32[0].len(), comp_f32[1].len(), comp_f32[2].len())
         };
-        if !fits {
+        if !(one_wavelet && one_size) {
             return Err(DecodeError::Unsupported(
                 "a multiple component transform over components of different sizes or wavelets".into(),
             ));
@@ -3756,15 +3645,8 @@ fn decode_one_block(
             vec![0i32; block_w as usize * block_h as usize]
         };
         if roishift > 0 {
-            // MAXSHIFT ROI: only coefficients whose magnitude is at least
-            // `1 << roishift` were boosted, and the rest already sit at
-            // their natural magnitude, so only the boosted ones shift down.
-            let thresh = 1i32 << roishift;
             for v in coeffs.iter_mut() {
-                let mag = v.unsigned_abs() as i32;
-                if mag >= thresh {
-                    *v = v.signum() * (mag >> roishift);
-                }
+                *v = crate::ht::unshift_roi(*v, roishift);
             }
         }
         let (bx0, by0) =
@@ -4601,33 +4483,6 @@ mod tests {
         }
     }
 
-    /// The stretch to 16 bits as it was computed per sample before it was
-    /// resolved per component.
-    fn stretch_by_division(s: i32, bd: u32, signed: bool) -> u16 {
-        let max = if bd >= 32 { u32::MAX } else { (1u32 << bd) - 1 };
-        let half = if signed && bd < 32 { 1i64 << (bd - 1) } else { 0 };
-        let v = (i64::from(s) + half).clamp(0, i64::from(max)) as u32;
-        if max == 0 { 0 } else { ((u64::from(v) * 65535) / u64::from(max)) as u16 }
-    }
-
-    #[test]
-    fn the_16_bit_stretch_matches_a_division_per_sample() {
-        for bd in 1..=20u32 {
-            for signed in [false, true] {
-                let st = Stretch::new(bd, signed);
-                let span = 1i64 << bd;
-                let lo = if signed { -span / 2 - 3 } else { -3 };
-                let step = (span / 70_000).max(1);
-                let mut s = lo;
-                while s <= lo + span + 6 {
-                    let s32 = s as i32;
-                    assert_eq!(st.apply(s32), stretch_by_division(s32, bd, signed), "bd={bd} signed={signed} s={s}");
-                    s += step;
-                }
-            }
-        }
-    }
-
     #[test]
     fn nearest_addressing_matches_the_division() {
         for (cw, ch, w, h) in [(4u32, 3u32, 7usize, 5usize), (1, 1, 3, 3), (8, 8, 8, 8), (5, 2, 10, 4), (0, 4, 4, 4)] {
@@ -4805,6 +4660,242 @@ mod tests {
     fn invalid_bytes_rejected_cleanly() {
         let bytes = [0u8; 32];
         assert!(decode_any(&bytes).is_err());
+    }
+
+    /// A codestream of one tile whose packets are all empty, so that every
+    /// sample is the middle of its range.
+    struct Flat {
+        /// Xsiz to YTOsiz, in the order of the SIZ segment.
+        grid: [u32; 8],
+        /// Ssiz, XRsiz and YRsiz of each component.
+        comps: Vec<[u8; 3]>,
+        mct: u8,
+        levels: u8,
+        /// The code-block exponents, two less than the powers.
+        cblk: [u8; 2],
+        qcd: Vec<u8>,
+        /// Whole segments for the main header and the tile-part's.
+        main: Vec<u8>,
+        tile: Vec<u8>,
+    }
+
+    impl Default for Flat {
+        fn default() -> Flat {
+            Flat {
+                grid: [64, 64, 0, 0, 64, 64, 0, 0],
+                comps: vec![[7, 1, 1]],
+                mct: 0,
+                levels: 2,
+                cblk: [4, 4],
+                qcd: [vec![0x40], vec![9 << 3; 7]].concat(),
+                main: vec![],
+                tile: vec![],
+            }
+        }
+    }
+
+    fn segment(marker: u16, body: &[u8]) -> Vec<u8> {
+        [&marker.to_be_bytes()[..], &(body.len() as u16 + 2).to_be_bytes(), body].concat()
+    }
+
+    impl Flat {
+        fn bytes(&self) -> Vec<u8> {
+            let grid = self.grid.iter().flat_map(|v| v.to_be_bytes());
+            let siz: Vec<u8> = [0, 0]
+                .into_iter()
+                .chain(grid)
+                .chain((self.comps.len() as u16).to_be_bytes())
+                .chain(self.comps.iter().copied().flatten())
+                .collect();
+            let cod = [0, 0, 0, 1, self.mct, self.levels, self.cblk[0], self.cblk[1], 0, 1];
+            let body = 4096;
+            let psot = (12 + self.tile.len() + 2 + body) as u32;
+            let sot = [&[0, 0][..], &psot.to_be_bytes(), &[0, 1]].concat();
+            [
+                &[0xFF, 0x4F][..],
+                &segment(crate::markers::SIZ, &siz),
+                &segment(crate::markers::COD, &cod),
+                &segment(crate::markers::QCD, &self.qcd),
+                &self.main,
+                &segment(crate::markers::SOT, &sot),
+                &self.tile,
+                &[0xFF, 0x93],
+                &vec![0; body],
+                &[0xFF, 0xD9],
+            ]
+            .concat()
+        }
+
+        /// The stream decodes, on one thread and on several, to grey components
+        /// of the sizes `sizes`.
+        fn is_grey(&self, what: &str, sizes: &[(u32, u32)]) {
+            let bytes = self.bytes();
+            for threads in [1, 4] {
+                let img = crate::with_threads(threads, || decode_any(&bytes))
+                    .unwrap_or_else(|e| panic!("{what}, {threads} threads: {e}"));
+                assert_eq!(img.components.iter().map(|c| (c.width, c.height)).collect::<Vec<_>>(), sizes, "{what}");
+                for c in &img.components {
+                    assert_eq!(c.samples.len(), c.width as usize * c.height as usize, "{what}");
+                    assert!(c.samples.iter().all(|&s| s == 128), "{what}");
+                }
+                let tile = crate::with_threads(threads, || decode_tile_u8(&bytes))
+                    .unwrap_or_else(|e| panic!("{what}, 8 bits, {threads} threads: {e}"));
+                assert_eq!((tile.width, tile.height), sizes[0], "{what}");
+                assert!(tile.data.iter().all(|&s| s == 128), "{what}");
+            }
+        }
+
+        fn is_refused(&self, what: &str) {
+            let bytes = self.bytes();
+            for threads in [1, 4] {
+                assert!(crate::with_threads(threads, || decode_any(&bytes)).is_err(), "{what}");
+                assert!(crate::with_threads(threads, || decode_tile_u8(&bytes)).is_err(), "{what}, 8 bits");
+            }
+        }
+    }
+
+    #[test]
+    fn a_coding_style_out_of_range_is_refused_in_every_header() {
+        // The style of component 0: Scoc, the levels, the exponents, the
+        // style, the transform and the precincts.
+        let coc = |rest: &[u8]| segment(crate::markers::COC, &[&[0], rest].concat());
+        let grey = [(64, 64)];
+        Flat::default().is_grey("no COC", &grey);
+        for (what, rest, good) in [
+            ("one level", &[0u8, 1, 4, 4, 0, 1][..], true),
+            ("precincts", &[1, 2, 4, 4, 0, 1, 0x77, 0x88, 0x99], true),
+            ("40 levels", &[0, 40, 4, 4, 0, 1], false),
+            ("a precinct of no width", &[1, 2, 4, 4, 0, 1, 0x88, 0x80, 0x88], false),
+            ("a code-block of 8,192 samples", &[0, 1, 5, 4, 0, 1], false),
+            ("a segment cut short", &[0, 1, 4, 4, 0], false),
+        ] {
+            for (place, main, tile) in [("main", coc(rest), vec![]), ("tile", vec![], coc(rest))] {
+                let stream = Flat { main, tile, ..Flat::default() };
+                let what = format!("{what} in the {place} header");
+                if good { stream.is_grey(&what, &grey) } else { stream.is_refused(&what) }
+            }
+        }
+    }
+
+    #[test]
+    fn code_blocks_past_the_standards_sizes_are_refused() {
+        for (w, h, good) in [(4, 4, true), (0, 8, true), (8, 0, true), (0, 0, true), (9, 0, false), (0, 9, false), (5, 4, false), (13, 13, false), (255, 255, false), (4, 255, false)] {
+            let stream = Flat { cblk: [w, h], ..Flat::default() };
+            let what = format!("code-block exponents {w} and {h}");
+            if good { stream.is_grey(&what, &[(64, 64)]) } else { stream.is_refused(&what) }
+        }
+    }
+
+    #[test]
+    fn a_grid_that_reaches_the_end_of_32_bits_decodes() {
+        const MAX: u32 = u32::MAX;
+        for (what, grid, size) in [
+            ("a tile past the end", [101, 65, 1, 1, MAX, MAX, 1, 1], (100, 64)),
+            ("an image at the end", [MAX, MAX, MAX - 70, MAX - 33, 100, 100, MAX - 90, MAX - 40], (70, 33)),
+            ("a tile at the end", [MAX, 64, MAX - 64, 0, 64, 64, MAX - 64, 0], (64, 64)),
+        ] {
+            Flat { grid, ..Flat::default() }.is_grey(what, &[size]);
+        }
+    }
+
+    #[test]
+    fn quantisation_without_a_step_is_refused() {
+        let qcc = |rest: &[u8]| segment(crate::markers::QCC, &[&[0], rest].concat());
+        for style in [0x40u8, 0x41, 0x42] {
+            Flat { qcd: vec![style], ..Flat::default() }.is_refused("QCD");
+            Flat { main: qcc(&[style]), ..Flat::default() }.is_refused("QCC");
+            Flat { tile: qcc(&[style]), ..Flat::default() }.is_refused("QCC of a tile");
+            Flat { tile: segment(crate::markers::QCD, &[style]), ..Flat::default() }.is_refused("QCD of a tile");
+        }
+    }
+
+    #[test]
+    fn a_component_that_subsampling_leaves_no_samples_is_decoded_as_empty() {
+        let comps = vec![[7, 1, 1], [7, 2, 1], [7, 2, 1]];
+        // One column at an odd place, which every second one passes over.
+        let bytes = Flat { grid: [2, 9, 1, 0, 2, 9, 0, 0], comps: comps.clone(), levels: 1, ..Flat::default() }.bytes();
+        for threads in [1, 4] {
+            let img = crate::with_threads(threads, || decode_any(&bytes)).unwrap();
+            let sizes: Vec<_> = img.components.iter().map(|c| (c.width, c.height, c.samples.len())).collect();
+            assert_eq!(sizes, [(1, 9, 9), (0, 9, 0), (0, 9, 0)], "{threads} threads");
+        }
+        // At an even place each has one.
+        Flat { grid: [1, 9, 0, 0, 2, 9, 0, 0], comps, levels: 1, ..Flat::default() }.is_grey("even", &[(1, 9); 3]);
+    }
+
+    #[test]
+    fn samples_of_32_bits_are_taken_signed_alone() {
+        let of = |ssiz| Flat { comps: vec![[ssiz, 1, 1]], ..Flat::default() }.bytes();
+        assert!(decode_any(&of(31)).is_err());
+        assert!(decode_any(&of(30)).unwrap().components[0].samples.iter().all(|&s| s == 1 << 30));
+        assert!(decode_any(&of(0x80 | 31)).unwrap().components[0].samples.iter().all(|&s| s == 0));
+    }
+
+    #[test]
+    fn wide_tiles_hold_the_stored_values_at_every_depth() {
+        for (bits, signed) in (1..=16u8).flat_map(|b| [(b, false), (b, true)]) {
+            let ssiz = if signed { 0x80 | (bits - 1) } else { bits - 1 };
+            let middle = if signed { 0 } else { 1u16 << (bits - 1) };
+            for (comps, tile) in [(1, 64), (3, 64), (1, 24), (3, 24)] {
+                let grid = [64, 64, 0, 0, tile, tile, 0, 0];
+                let bytes = Flat { grid, comps: vec![[ssiz, 1, 1]; comps], ..Flat::default() }.bytes();
+                for threads in [1, 4] {
+                    let got = crate::with_threads(threads, || decode_tile_u16(&bytes)).unwrap();
+                    let what = format!("{bits} bits, signed {signed}, {comps} components, tiles of {tile}, {threads} threads");
+                    assert_eq!(got.data.len(), 64 * 64 * comps * 2, "{what}");
+                    assert!(got.data.as_chunks::<2>().0.iter().all(|&s| u16::from_le_bytes(s) == middle), "{what}");
+                }
+            }
+        }
+        for ssiz in [16u8, 0x80 | 16, 30] {
+            let bytes = Flat { comps: vec![[ssiz, 1, 1]], ..Flat::default() }.bytes();
+            assert!(matches!(decode_tile_u16(&bytes), Err(DecodeError::Unsupported(_))), "{ssiz:#x}");
+        }
+    }
+
+    #[test]
+    fn an_image_of_no_components_is_refused() {
+        Flat { comps: vec![], ..Flat::default() }.is_refused("no components");
+        Flat { comps: vec![], mct: 1, ..Flat::default() }.is_refused("no components and a transform");
+    }
+
+    #[test]
+    fn a_grid_of_more_tiles_than_an_index_counts_is_refused() {
+        Flat { grid: [300, 300, 0, 0, 1, 1, 0, 0], ..Flat::default() }.is_refused("90,000 tiles");
+    }
+
+    #[test]
+    fn the_level_step_holds_at_the_ends_of_32_bits() {
+        let samples = [i32::MIN, i32::MIN + 1, -70_000, -129, -1, 0, 1, 127, 128, 70_000, i32::MAX - 1, i32::MAX];
+        for bit_depth in 1..=31u8 {
+            for is_signed in [false, true] {
+                let c = ImageComponent { bit_depth, is_signed, samples: vec![], width: 0, height: 0 };
+                let half = 1i64 << (bit_depth - 1);
+                let (rise, lo, hi) = if is_signed { (0, -half, half - 1) } else { (half, 0, 2 * half - 1) };
+                for s in samples {
+                    let want = (i64::from(s) + rise).clamp(lo, hi);
+                    assert_eq!(i64::from(Level::of(&c).apply(s)), want, "{s} at {bit_depth} bits, signed {is_signed}");
+                    let byte = Level::of(&c).to_byte().apply(s);
+                    assert_eq!(i64::from(byte), want.clamp(0, 255), "{s} at {bit_depth} bits, signed {is_signed}");
+                    if bit_depth == 16 && !is_signed {
+                        assert_eq!(i64::from(centred16(s)), want, "{s}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_region_of_interest_is_shifted_down_at_every_shift() {
+        for shift in 0..=31u32 {
+            for v in [0, 1, 5, 1 << 14, (1 << 30) - 1, 1 << 30, i32::MAX, i32::MIN + 1, i32::MIN] {
+                for v in [v, v.wrapping_neg()] {
+                    let mag = i64::from(v).abs();
+                    let want = if shift > 0 && mag >= 1 << shift { i64::from(v.signum()) * (mag >> shift) } else { i64::from(v) };
+                    assert_eq!(i64::from(crate::ht::unshift_roi(v, shift)), want, "{v} by {shift}");
+                }
+            }
+        }
     }
 }
 }

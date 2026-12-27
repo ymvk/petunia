@@ -20,6 +20,13 @@ let meta = slide.metadata();
 println!("{:?} {:?} {:?}", meta.mpp_x(), meta.objective_power(), meta.mpp_z());
 println!("{:?}", meta.get("dicom.slice_thickness_um"));
 
+// Read the annotation instances beside the slide's own, in its level 0 pixels
+for group in &slide.annotations()?.groups {
+    for annotation in group.iter() {
+        println!("{:?} {:?} {:?}", annotation.shape(), annotation.label(), annotation.bounds());
+    }
+}
+
 // List the main pyramid, label, overview and thumbnail with their sizes
 for image in slide.images() {
     println!("{:?} {:?} {} levels", image.role(), image.dimensions(), image.level_count());
@@ -53,10 +60,11 @@ A level with several optical paths reads planar, one channel per path, and an RG
 | --- | --- |
 | Container | Folder of SOP instances, explicit and implicit VR little-endian, images joined across instances by `ConcatenationUID` |
 | Frame addressing | `TILED_FULL` per PS3.3 C.7.6.17.3, `TILED_SPARSE`, frames spread over several fragments |
-| Transfer syntaxes | JPEG Baseline and Extended, JPEG 2000 (lossless and lossy), native uncompressed, RLE |
+| Transfer syntaxes | JPEG Baseline and Extended, JPEG 2000 and HTJ2K (lossless and lossy), native uncompressed, RLE |
 | Axes | Focal planes, optical paths as channels |
 | Metadata | Pixel size, magnification, `mpp_z` from `SpacingBetweenSlices`, slice thickness, optical path names, ICC profile |
 | Associated images | Label, overview and thumbnail |
+| Annotations | Microscopy Bulk Simple Annotations, as pixels of any level or frame or as places on the slide, with measurements |
 
 ## Dependencies
 

@@ -225,12 +225,17 @@ pub fn crc32c(data: &[u8]) -> u32 {
     }
     #[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
     if std::arch::is_aarch64_feature_detected!("crc") {
-        if data.len() >= arm::FOLD_MIN && std::arch::is_aarch64_feature_detected!("aes") {
+        if data.len() >= arm::FOLD_MIN && arm::has_pmull() {
             if std::arch::is_aarch64_feature_detected!("sha3") {
                 // SAFETY: CRC, PMULL (`aes`) and EOR3 (`sha3`) support were
                 // checked at run time, and the length is at least the fold's
                 // minimum.
                 return unsafe { !arm::crc32c_fused(!0, data) };
+            }
+            if data.len() >= arm::PLAIN_MIN {
+                // SAFETY: CRC and PMULL (`aes`) support were checked at run
+                // time, and the length is past the fold's minimum.
+                return unsafe { !arm::crc32c_fused_plain(!0, data) };
             }
             // SAFETY: CRC and PMULL (`aes`) support were checked at run time,
             // and the length is at least the fold's minimum.
@@ -269,12 +274,17 @@ pub fn crc32(data: &[u8]) -> u32 {
     }
     #[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
     if std::arch::is_aarch64_feature_detected!("crc") {
-        if data.len() >= arm::FOLD_MIN && std::arch::is_aarch64_feature_detected!("aes") {
+        if data.len() >= arm::FOLD_MIN && arm::has_pmull() {
             if std::arch::is_aarch64_feature_detected!("sha3") {
                 // SAFETY: CRC, PMULL (`aes`) and EOR3 (`sha3`) support were
                 // checked at run time, and the length is at least the fold's
                 // minimum.
                 return unsafe { !arm::crc32_fused(!0, data) };
+            }
+            if data.len() >= arm::PLAIN_MIN {
+                // SAFETY: CRC and PMULL (`aes`) support were checked at run
+                // time, and the length is past the fold's minimum.
+                return unsafe { !arm::crc32_fused_plain(!0, data) };
             }
             // SAFETY: CRC and PMULL (`aes`) support were checked at run time,
             // and the length is at least the fold's minimum.
@@ -772,9 +782,20 @@ mod x86 {
 mod arm {
     use std::arch::aarch64::*;
 
+    /// Whether the CPU multiplies 64-bit polynomials. The compiler takes the
+    /// instruction to come with those for AES, but a CPU may have these alone,
+    /// and Linux reports the two apart.
+    #[inline]
+    pub(super) fn has_pmull() -> bool {
+        std::arch::is_aarch64_feature_detected!("aes") && std::arch::is_aarch64_feature_detected!("pmull")
+    }
+
     /// The registers folded side by side, and the shortest buffer folded.
     const LANES: usize = 8;
     pub(super) const FOLD_MIN: usize = 16 * LANES;
+    /// The shortest buffer that fused blocks without EOR3 are faster on than
+    /// the fold alone.
+    pub(super) const PLAIN_MIN: usize = 1024;
     /// The registers of a fused block's vector part, and the bytes each of
     /// its three scalar streams takes a round. The two kinds of unit, PMULL
     /// and the CRC instruction, run side by side, nine 16-byte folds against
@@ -861,19 +882,19 @@ mod arm {
 
     /// CRC state `c` (uninverted) on over `data`, at least [`FOLD_MIN`]
     /// bytes, in long fused blocks, then blocks sized to what is left, then a
-    /// plain fold of the rest.
+    /// plain fold of the rest. `EOR3` is whether the CPU has that instruction.
     #[inline(always)]
-    unsafe fn fused<K: Kind>(mut c: u32, mut data: &[u8]) -> u32 {
+    unsafe fn fused<K: Kind, const EOR3: bool>(mut c: u32, mut data: &[u8]) -> u32 {
         debug_assert!(data.len() >= FOLD_MIN);
         while data.len() >= LONG * ROUND {
             let (b, rest) = data.split_at(LONG * ROUND);
-            c = unsafe { fused_block::<K>(c, b, LONG, &K::SHIFTS_LONG) };
+            c = unsafe { fused_block::<K, EOR3>(c, b, LONG, &K::SHIFTS_LONG) };
             data = rest;
         }
         while data.len() >= SHORT_MIN * ROUND {
             let r = (data.len() / ROUND).min(SHORT_MAX);
             let (b, rest) = data.split_at(r * ROUND);
-            c = unsafe { fused_block::<K>(c, b, r, &K::SHIFTS[r]) };
+            c = unsafe { fused_block::<K, EOR3>(c, b, r, &K::SHIFTS[r]) };
             data = rest;
         }
         if data.len() >= FOLD_MIN { unsafe { fold_from::<K>(c, data) } } else { unsafe { hw_from::<K>(c, data) } }
@@ -882,7 +903,7 @@ mod arm {
     /// One fused block of `rounds` rounds from state `c`, `keys_shift` its
     /// shift keys.
     #[inline(always)]
-    unsafe fn fused_block<K: Kind>(c: u32, b: &[u8], rounds: usize, keys_shift: &[u64; 3]) -> u32 {
+    unsafe fn fused_block<K: Kind, const EOR3: bool>(c: u32, b: &[u8], rounds: usize, keys_shift: &[u64; 3]) -> u32 {
         debug_assert_eq!(b.len(), rounds * ROUND);
         unsafe {
             let load = |b: &[u8; 16]| vreinterpretq_u64_u8(vld1q_u8(b.as_ptr()));
@@ -905,14 +926,14 @@ mod arm {
                 if i > 0 {
                     let (blocks, _) = vv.as_chunks::<16>();
                     for (a, blk) in acc.iter_mut().zip(blocks) {
-                        *a = fold3(*a, keys, load(blk));
+                        *a = if EOR3 { fold3(*a, keys, load(blk)) } else { fold(*a, keys, load(blk)) };
                     }
                 }
                 (c1, c2, c3) = (step(c1, a1), step(c2, a2), step(c3, a3));
             }
             let mut x = acc[0];
             for &a in &acc[1..] {
-                x = fold3(x, one, a);
+                x = if EOR3 { fold3(x, one, a) } else { fold(x, one, a) };
             }
             let cv = K::word(K::word(0, vgetq_lane_u64::<0>(x)), vgetq_lane_u64::<1>(x));
             shift::<K>(cv, keys_shift[0]) ^ shift::<K>(c1, keys_shift[1]) ^ shift::<K>(c2, keys_shift[2]) ^ c3
@@ -971,7 +992,7 @@ mod arm {
     /// The CPU has the CRC instructions, PMULL (`aes`) and EOR3 (`sha3`).
     #[target_feature(enable = "crc,aes,sha3")]
     pub(super) unsafe fn crc32c_fused(c: u32, data: &[u8]) -> u32 {
-        unsafe { fused::<Castagnoli>(c, data) }
+        unsafe { fused::<Castagnoli, true>(c, data) }
     }
 
     /// [`crc32c_fused`] for the IEEE CRC-32.
@@ -981,7 +1002,27 @@ mod arm {
     /// As [`crc32c_fused`].
     #[target_feature(enable = "crc,aes,sha3")]
     pub(super) unsafe fn crc32_fused(c: u32, data: &[u8]) -> u32 {
-        unsafe { fused::<Ieee>(c, data) }
+        unsafe { fused::<Ieee, true>(c, data) }
+    }
+
+    /// [`crc32c_fused`] without EOR3, for at least [`PLAIN_MIN`] bytes.
+    ///
+    /// # Safety
+    ///
+    /// The CPU has the CRC instructions and PMULL (`aes`).
+    #[target_feature(enable = "crc,aes")]
+    pub(super) unsafe fn crc32c_fused_plain(c: u32, data: &[u8]) -> u32 {
+        unsafe { fused::<Castagnoli, false>(c, data) }
+    }
+
+    /// [`crc32c_fused_plain`] for the IEEE CRC-32.
+    ///
+    /// # Safety
+    ///
+    /// As [`crc32c_fused_plain`].
+    #[target_feature(enable = "crc,aes")]
+    pub(super) unsafe fn crc32_fused_plain(c: u32, data: &[u8]) -> u32 {
+        unsafe { fused::<Ieee, false>(c, data) }
     }
 
     /// CRC-32C by folding, for at least [`FOLD_MIN`] bytes.
@@ -1071,8 +1112,19 @@ mod tests {
                     continue;
                 }
                 let s = &buf[start..start + len];
-                assert_eq!(crc32c(s), slice8(&TABLES_C, s), "crc32c start={start} len={len}");
-                assert_eq!(crc32(s), slice8(&TABLES_IEEE, s), "crc32 start={start} len={len}");
+                let (c, ieee) = (slice8(&TABLES_C, s), slice8(&TABLES_IEEE, s));
+                assert_eq!(crc32c(s), c, "crc32c start={start} len={len}");
+                assert_eq!(crc32(s), ieee, "crc32 start={start} len={len}");
+                // The paths of a CPU without EOR3, which one with it passes by.
+                #[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
+                if len >= arm::FOLD_MIN && std::arch::is_aarch64_feature_detected!("crc") && arm::has_pmull() {
+                    // SAFETY: the CPU has the CRC instructions and PMULL, and
+                    // the length is at least the fold's minimum.
+                    let got = unsafe {
+                        [arm::crc32c_fold(s), !arm::crc32c_fused_plain(!0, s), !arm::crc32_fold(!0, s), !arm::crc32_fused_plain(!0, s)]
+                    };
+                    assert_eq!(got, [c, c, ieee, ieee], "without EOR3, start={start} len={len}");
+                }
             }
         }
     }

@@ -71,13 +71,13 @@ pub fn is_container(data: &[u8]) -> bool {
 }
 
 fn u16_at(d: &[u8], off: usize, at: &'static str) -> Result<u16> {
-    d.get(off..off + 2)
+    d.get(off..off.saturating_add(2))
         .map(|b| u16::from_le_bytes([b[0], b[1]]))
         .ok_or(DecodeError::Truncated { at, pos: off })
 }
 
 fn u32_at(d: &[u8], off: usize, at: &'static str) -> Result<u32> {
-    d.get(off..off + 4)
+    d.get(off..off.saturating_add(4))
         .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         .ok_or(DecodeError::Truncated { at, pos: off })
 }
@@ -130,7 +130,7 @@ pub fn parse(data: &[u8]) -> Result<FileDirectory> {
     let mut seen_count = false;
 
     for i in 0..num_entries {
-        let e = ifd_off + 2 + i * 12;
+        let e = ifd_off.saturating_add(2 + i * 12);
         let tag = u16_at(data, e, "FIELD_TAG")?;
         let element_type = u16_at(data, e + 2, "ELEMENT_TYPE")?;
         let num_elements = u32_at(data, e + 4, "NUM_ELEMENTS")? as usize;
@@ -148,7 +148,7 @@ pub fn parse(data: &[u8]) -> Result<FileDirectory> {
             u32_at(data, e + 8, "VALUES_OR_OFFSET")? as usize
         };
         let payload = data
-            .get(payload_at..payload_at + total)
+            .get(payload_at..payload_at.saturating_add(total))
             .ok_or(DecodeError::Truncated {
                 at: "IFD_ENTRY value",
                 pos: payload_at,
@@ -225,7 +225,7 @@ pub fn codestream<'a>(data: &'a [u8], ifd: &FileDirectory) -> Result<&'a [u8]> {
     let end = if ifd.image_byte_count == 0 {
         data.len()
     } else {
-        (start + ifd.image_byte_count as usize).min(data.len())
+        start.saturating_add(ifd.image_byte_count as usize).min(data.len())
     };
     data.get(start..end).ok_or(DecodeError::Truncated {
         at: "coded image data",
@@ -247,7 +247,7 @@ pub fn alpha_codestream<'a>(data: &'a [u8], ifd: &FileDirectory) -> Result<Optio
     let end = if count == 0 {
         data.len()
     } else {
-        (start + count as usize).min(data.len())
+        start.saturating_add(count as usize).min(data.len())
     };
     data.get(start..end)
         .map(Some)

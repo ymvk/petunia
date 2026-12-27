@@ -161,7 +161,9 @@ fn legs<const TWO: bool, const KERNEL: bool>(
                 return finish(s, &lanes, done);
             }
             let room = (rest - REACH) * TABLE / (2 * PER_RELOAD * per_lookup);
-            let input = left.saturating_sub(128) / (56 + PER_RELOAD * per_lookup * left / (TABLE * rest));
+            // In 64 bits, since a block's bits by a table's entries pass 32.
+            let used = (PER_RELOAD * per_lookup) as u64 * left as u64 / (TABLE * rest) as u64;
+            let input = left.saturating_sub(128) / (56 + used as usize);
             rounds = rounds.min(room).min(input);
         }
         if rounds < ROUNDS_LEAST {
@@ -175,7 +177,7 @@ fn legs<const TWO: bool, const KERNEL: bool>(
         for k in 0..4 {
             let left = lanes[k].left();
             let symbols = (expected / TABLE).saturating_sub(if TWO { MARGIN_TWO } else { MARGIN });
-            let span = symbols * left / (out[k].len() - done[k]);
+            let span = (symbols as u64 * left as u64 / (out[k].len() - done[k]) as u64) as usize;
             if left < span + 64 {
                 return finish(s, &lanes, done);
             }

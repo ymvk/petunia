@@ -191,8 +191,7 @@ impl Czi {
         let (pt, comp, w, h) = entry_layout(entry)?;
         let (off, len) = self.subblock_span(entry)?;
         let read_len = if comp == crate::decode::Compression::Uncompressed {
-            let (st, ch) = pt.layout()?;
-            len.min(w as usize * h as usize * ch as usize * st.bytes())
+            len.min(crate::decode::subblock_bytes(pt, w, h)?)
         } else {
             len
         };
@@ -206,8 +205,7 @@ impl Czi {
     /// becomes its pixels. A subblock storing more than its pixels is cut to
     /// them.
     fn stored(&self, off: u64, len: usize, pt: crate::decode::PixelType, w: u32, h: u32) -> Result<Vec<u8>> {
-        let (st, ch) = pt.layout()?;
-        let expected = w as usize * h as usize * ch as usize * st.bytes();
+        let expected = crate::decode::subblock_bytes(pt, w, h)?;
         let mut bytes = Vec::new();
         self.source.read_append(off, len.min(expected), &mut bytes)?;
         Ok(bytes)
@@ -259,7 +257,8 @@ fn read_metadata(source: &dyn Source, pos: u64) -> Result<String> {
     let hdr = source.range(at, 8)?;
     let xml_size = i32_at(&hdr, 0).max(0) as usize;
     let xml = source.range(at.checked_add(256).ok_or_else(past)?, xml_size)?;
-    Ok(String::from_utf8_lossy(&xml).into_owned())
+    // The strict check reads plain text many bytes at a time.
+    Ok(std::str::from_utf8(&xml).map_or_else(|_| String::from_utf8_lossy(&xml).into_owned(), str::to_owned))
 }
 
 fn read_directory(source: &dyn Source, pos: u64) -> Result<Vec<DirEntry>> {

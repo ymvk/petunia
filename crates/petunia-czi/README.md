@@ -27,6 +27,13 @@ for channel in image.channel_info() {
     println!("{:?} {:?}", channel.label, channel.color);
 }
 
+// Read the graphics drawn over each scene, in its level 0 pixels
+for group in &file.annotations()?.groups {
+    for annotation in group.iter() {
+        println!("{:?} {:?} {:?}", annotation.shape(), annotation.label(), annotation.bounds());
+    }
+}
+
 // Read channel 0 of a 1024x1024 region at timepoint 0, Z plane 2
 let region = image.read(Region::bbox(0, 0, 1024, 1024).level(0).plane(Plane::at(0, 2)).c(0..1))?;
 
@@ -55,7 +62,8 @@ image.par_tiles(Tiles::size(512, 512).level(0), |tile| {
 | Pixel layout | Gray fluorescence as planar multichannel, `Bgr` brightfield as interleaved RGB |
 | Axes | Z, C and T from subblock coordinates |
 | Metadata | Pixel spacing in X, Y and Z, channel names, dyes and display colours |
+| Annotations | Graphics of the metadata's layers, with their names, colours and holes |
 
 ## Dependencies
 
-`petunia-core`, `petunia-codec` (JPEG), `petunia-jpeg-xr` (JPEG-XR) and `petunia-zstd` (Zstd).
+`petunia-core`, `petunia-codec` (JPEG), `petunia-jpeg-xr` (JPEG-XR), `petunia-zstd` (Zstd) and `quick-xml` (annotations).

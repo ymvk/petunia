@@ -94,7 +94,7 @@ pub fn encode(img: &Array, mpp: Option<(f64, f64)>) -> Result<Vec<u8>> {
     deflate::compress_zlib_into(&raw, 6, &mut out);
     let data_len = (out.len() - data_start) as u32;
     out[len_at..len_at + 4].copy_from_slice(&data_len.to_be_bytes());
-    let crc = crc32(&out[crc_start..]);
+    let crc = petunia_kernels::crc::crc32(&out[crc_start..]);
     out.extend_from_slice(&crc.to_be_bytes());
     chunk(&mut out, b"IEND", &[]);
     Ok(out)
@@ -330,52 +330,8 @@ fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], payload: &[u8]) {
     let start = out.len();
     out.extend_from_slice(kind);
     out.extend_from_slice(payload);
-    let crc = crc32(&out[start..]);
+    let crc = petunia_kernels::crc::crc32(&out[start..]);
     out.extend_from_slice(&crc.to_be_bytes());
-}
-
-/// Slicing-by-4 CRC-32 tables for the PNG polynomial `0xEDB8_8320`.
-const CRC_TABLES: [[u32; 256]; 4] = {
-    let mut t = [[0u32; 256]; 4];
-    let mut i = 0;
-    while i < 256 {
-        let mut c = i as u32;
-        let mut k = 0;
-        while k < 8 {
-            c = if c & 1 != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
-            k += 1;
-        }
-        t[0][i] = c;
-        i += 1;
-    }
-    let mut s = 1;
-    while s < 4 {
-        let mut i = 0;
-        while i < 256 {
-            let prev = t[s - 1][i];
-            t[s][i] = (prev >> 8) ^ t[0][(prev & 0xFF) as usize];
-            i += 1;
-        }
-        s += 1;
-    }
-    t
-};
-
-/// The CRC PNG puts after each chunk, computed four bytes at a time.
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    let (chunks, tail) = data.as_chunks::<4>();
-    for c in chunks {
-        crc ^= u32::from_le_bytes(*c);
-        crc = CRC_TABLES[3][(crc & 0xFF) as usize]
-            ^ CRC_TABLES[2][((crc >> 8) & 0xFF) as usize]
-            ^ CRC_TABLES[1][((crc >> 16) & 0xFF) as usize]
-            ^ CRC_TABLES[0][(crc >> 24) as usize];
-    }
-    for &byte in tail {
-        crc = (crc >> 8) ^ CRC_TABLES[0][((crc ^ u32::from(byte)) & 0xFF) as usize];
-    }
-    !crc
 }
 
 #[cfg(test)]
@@ -481,7 +437,7 @@ mod tests {
     #[test]
     fn crc32_matches_the_png_spec_vector() {
         // Every PNG ends in an empty IEND chunk with this CRC.
-        assert_eq!(crc32(b"IEND"), 0xAE42_6082);
+        assert_eq!(petunia_kernels::crc::crc32(b"IEND"), 0xAE42_6082);
     }
 
     #[test]

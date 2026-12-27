@@ -536,7 +536,8 @@ impl TiffReader {
     pub fn entry_ascii(&self, entry: &Entry) -> Result<String> {
         let bytes = self.entry_bytes_view(entry)?;
         let first = bytes.split(|&b| b == 0).next().unwrap_or(&[]);
-        Ok(String::from_utf8_lossy(first).into_owned())
+        // The strict check reads plain text many bytes at a time.
+        Ok(std::str::from_utf8(first).map_or_else(|_| String::from_utf8_lossy(first).into_owned(), str::to_owned))
     }
 
     /// The first `u32` of an entry, for the single-value case.

@@ -25,9 +25,10 @@ use petunia_core::source::open_file;
 use petunia_core::{Array, Axes, AxisExtent, ChannelDesc, ChannelStorage, DimensionOrder, Error, ImageDesc, ImageRole, LevelBackend, LevelInfo, LevelRect, Photometric, Metadata, Result, metadata};
 
 use petunia_core::ImageParts;
+use crate::annotations;
 use crate::decode::PixelType;
 use crate::meta::CziMeta;
-use crate::segment::Czi;
+use crate::segment::{Czi, DirEntry};
 
 
 /// One placed subblock at a level (level-pixel coordinates).
@@ -247,6 +248,7 @@ fn place(delta: i64, ds: u32) -> (u32, u32) {
 
 /// An opened CZI container.
 pub struct Scan {
+    czi: Arc<Czi>,
     scenes: Vec<Scene>,
     properties: Metadata,
 }
@@ -270,7 +272,7 @@ impl Scan {
         let meta = CziMeta::parse(xml);
         let scenes = build_scenes(&czi, &meta)?;
         let properties = build_properties(&meta);
-        Ok(Scan { scenes, properties })
+        Ok(Scan { czi, scenes, properties })
     }
 }
 
@@ -296,7 +298,10 @@ impl Scan {
                 default_plane: p.desc.middle_plane(),
             })
             .collect();
+        let scenes: Vec<annotations::Bounds> = self.scenes.iter().map(|s| s.bounds).collect();
+        let czi = Arc::clone(&self.czi);
         petunia_core::Scan::from_parts(images, self.properties.clone(), 0)
+            .with_annotations(move || annotations::read(&czi.metadata_xml()?, &scenes))
     }
 }
 
@@ -307,6 +312,7 @@ pub struct Scene {
     /// What the XML says about each stored channel, empty when it says
     /// nothing indexable. See [`channel_descs`].
     channels: Vec<ChannelDesc>,
+    bounds: annotations::Bounds,
 }
 
 /// One resolution level of one scene.
@@ -331,7 +337,7 @@ impl Level {
         if let [job] = jobs.as_slice() {
             let whole = LevelRect::new(0, 0, rect.width(), rect.height());
             if job.dst == whole && job.src == whole {
-                let img = self.czi.decode_entry(&self.czi.directory()[job.unit])?;
+                let img = self.czi.decode_entry(self.entry(job.unit)?)?;
                 if (img.width(), img.height(), img.channels()) == (rect.width(), rect.height(), inner)
                     && img.layout() == ChannelStorage::Interleaved
                 {
@@ -353,6 +359,21 @@ impl Level {
         out
     }
 
+    /// Directory entry `unit`, for a decode. Every subblock names its own pixel
+    /// type, and the level declares its first one's, so one whose samples
+    /// differ is an error. Its pixels would be laid out at the wrong size.
+    fn entry(&self, unit: usize) -> Result<&DirEntry> {
+        let entry = &self.czi.directory()[unit];
+        let own = PixelType::from_i32(entry.pixel_type)?;
+        if own.layout()? != self.pixel_type.layout()? {
+            return Err(Error::UnsupportedFormat(format!(
+                "CZI: a subblock of {own:?} pixels in an image of {:?}",
+                self.pixel_type
+            )));
+        }
+        Ok(entry)
+    }
+
     /// Decode the subblocks `jobs` name and paste each into `canvas`.
     ///
     /// Mosaic subblocks can overlap, and then a later one wins, so overlapping
@@ -362,14 +383,14 @@ impl Level {
     fn paste_checked(&self, canvas: Canvas, jobs: &[Job<usize>], bpp: usize, overlaps: bool) -> Result<()> {
         if !overlaps {
             return schedule::run_into(canvas, jobs, |job, dst| {
-                self.czi.paste_entry_into(&self.czi.directory()[job.unit], job.src, bpp, dst)
+                self.czi.paste_entry_into(self.entry(job.unit)?, job.src, bpp, dst)
             });
         }
         schedule::run(
             canvas,
             jobs,
             Paste::InOrder,
-            |job| self.czi.decode_entry_for_paste(&self.czi.directory()[job.unit], job.src),
+            |job| self.czi.decode_entry_for_paste(self.entry(job.unit)?, job.src),
             |job, img, dst| {
                 let s = job.src;
                 let src = LevelRect::new(s.x0, s.y0, s.x1.min(img.width()), s.y1.min(img.height()));
@@ -754,7 +775,7 @@ fn build_scenes(czi: &Arc<Czi>, meta: &CziMeta) -> Result<Vec<Scene>> {
             axes,
         };
         let levels = levels.into_iter().map(std::sync::Arc::new).collect();
-        scenes.push(Scene { desc, levels, channels: channel_descs(meta, eff_c, inner) });
+        scenes.push(Scene { desc, levels, channels: channel_descs(meta, eff_c, inner), bounds: [i64::from(ox), i64::from(oy), ex, ey] });
     }
     Ok(scenes)
 }

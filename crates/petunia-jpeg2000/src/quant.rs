@@ -113,46 +113,6 @@ pub fn dequantize_irreversible(coeffs: &[i32], step: f32) -> Vec<f32> {
         .collect()
 }
 
-/// Reversible (5-3) dequantization is an identity cast on the sign-magnitude
-/// integer.
-///
-/// Callers inverse-DWT directly on i32.
-pub fn dequantize_reversible(coeffs: &[i32]) -> Vec<i32> {
-    coeffs.to_vec()
-}
-
-/// DC level shift (Annex G.1.2).
-///
-/// The inverse direction adds `2^(bit_depth - 1)` to an unsigned component
-/// after the inverse DWT.
-pub fn dc_level_shift_unsigned(sample: i32, bit_depth: u32) -> i32 {
-    sample + (1i32 << (bit_depth - 1))
-}
-
-/// DC level shift for signed components is a no-op.
-pub fn dc_level_shift_signed(sample: i32) -> i32 {
-    sample
-}
-
-/// Clamp a post-shift sample to the unsigned bit-depth range.
-pub fn clamp_unsigned(sample: i32, bit_depth: u32) -> i32 {
-    // From 31 bits up the range's top is past what an `i32` sample holds.
-    let max = if bit_depth >= 31 { i32::MAX } else { (1i32 << bit_depth) - 1 };
-    sample.clamp(0, max)
-}
-
-/// Clamp a post-shift sample to the signed bit-depth range
-/// `[-2^(bit_depth-1), 2^(bit_depth-1) - 1]`, the representable range of a
-/// signed component at this precision (ISO/IEC 15444-1 G.1.2).
-pub fn clamp_signed(sample: i32, bit_depth: u32) -> i32 {
-    // A signed depth of 32 is the whole of an `i32`.
-    if bit_depth >= 32 {
-        return sample;
-    }
-    let half = 1i32 << (bit_depth.max(1) - 1);
-    sample.clamp(-half, half - 1)
-}
-
 /// `2^x` for integer x as f32, which avoids pulling in `libm`.
 ///
 /// Works for any x that fits a finite f32 (about -126..=127).
@@ -196,30 +156,10 @@ mod tests {
     }
 
     #[test]
-    fn dequantize_reversible_is_identity() {
-        let c = vec![3, -7, 0, 128];
-        assert_eq!(dequantize_reversible(&c), c);
-    }
-
-    #[test]
     fn dequantize_irreversible_applies_step() {
         let c = vec![1, -2, 0, 4];
         let out = dequantize_irreversible(&c, 0.5);
         assert_eq!(out, vec![0.5, -1.0, 0.0, 2.0]);
-    }
-
-    #[test]
-    fn dc_shift_round_trip() {
-        // 8-bit unsigned, sample 0 (centered -> -128). Shift adds 128.
-        assert_eq!(dc_level_shift_unsigned(-128, 8), 0);
-        assert_eq!(dc_level_shift_unsigned(127, 8), 255);
-    }
-
-    #[test]
-    fn clamp_stays_in_range() {
-        assert_eq!(clamp_unsigned(300, 8), 255);
-        assert_eq!(clamp_unsigned(-5, 8), 0);
-        assert_eq!(clamp_unsigned(128, 8), 128);
     }
 }
 }

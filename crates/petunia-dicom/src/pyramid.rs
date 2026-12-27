@@ -619,6 +619,7 @@ mod tests {
             concatenation_uid: None,
             in_concatenation_number: None,
             concatenation_frame_offset: 0,
+            concatenation_source: None,
             transfer_syntax: "1.2.840.10008.1.2.4.50".into(),
             head: None,
         }

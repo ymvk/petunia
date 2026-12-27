@@ -99,7 +99,7 @@ impl<'a> BitReader<'a> {
     #[cold]
     #[inline(never)]
     fn u_tail(&mut self, n: u32, at: &'static str) -> Result<u64> {
-        if self.bit_pos.saturating_add(n as usize) > self.bytes.len() * 8 {
+        if self.bit_pos.saturating_add(n as usize) > self.bytes.len().saturating_mul(8) {
             return Err(self.truncated(at));
         }
         let v = self.window_tail() >> (64 - n);
@@ -155,7 +155,7 @@ impl<'a> BitReader<'a> {
     /// [`DecodeError::Truncated`] when fewer than `n` bits remain.
     #[inline]
     pub fn skip(&mut self, n: u32, at: &'static str) -> Result<()> {
-        if self.bit_pos.saturating_add(n as usize) > self.bytes.len() * 8 {
+        if self.bit_pos.saturating_add(n as usize) > self.bytes.len().saturating_mul(8) {
             return Err(self.truncated(at));
         }
         self.bit_pos += n as usize;
@@ -318,7 +318,7 @@ impl<'a> BandReader<'a> {
     /// [`DecodeError::Truncated`] when they ran past its end.
     #[inline(always)]
     pub fn check(&self, at: &'static str) -> Result<()> {
-        if self.pos > self.bytes.len() * 8 {
+        if self.pos > self.bytes.len().saturating_mul(8) {
             return Err(DecodeError::Truncated { at, pos: self.bytes.len() });
         }
         Ok(())

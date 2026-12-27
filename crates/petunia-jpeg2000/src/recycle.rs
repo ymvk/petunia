@@ -135,7 +135,24 @@ fn take_from(slot: &'static CleanupSlot) -> HtCleanupScratch {
     slot.try_with(|c| c.try_borrow_mut().ok().and_then(|mut s| s.take())).ok().flatten().unwrap_or_default()
 }
 
+/// The bytes `v` holds on to.
+fn held<T>(v: &Vec<T>) -> usize {
+    v.capacity() * size_of::<T>()
+}
+
+impl HtCleanupScratch {
+    fn held(&self) -> usize {
+        let Self { vlc, mag, quads, north, exps, rows, rows16 } = self;
+        held(vlc) + held(mag) + held(quads) + held(north) + held(exps) + held(rows) + held(rows16)
+    }
+}
+
+/// Keeps `scratch` for the thread's next block, unless a segment far longer
+/// than any an encoder writes grew it past [`KEEP_BYTES`].
 fn give_to(slot: &'static CleanupSlot, scratch: HtCleanupScratch) {
+    if scratch.held() > KEEP_BYTES {
+        return;
+    }
     let _ = slot.try_with(|c| {
         if let Ok(mut s) = c.try_borrow_mut() {
             *s = Some(scratch);
@@ -309,6 +326,14 @@ mod tests {
         assert_eq!(w.as_ptr(), at, "the kept buffer is reused");
         assert_eq!(w.len(), MIN_LEN);
         assert!(w.iter().all(|&x| x == 0));
+    }
+
+    #[test]
+    fn block_scratch_grown_past_the_limit_is_not_kept() {
+        for (len, kept) in [(KEEP_BYTES / 2, true), (KEEP_BYTES + 1, false)] {
+            give_ht_cleanup(HtCleanupScratch { mag: Vec::with_capacity(len), ..Default::default() });
+            assert_eq!(take_ht_cleanup().mag.capacity() >= len, kept, "{len} bytes");
+        }
     }
 
     #[test]

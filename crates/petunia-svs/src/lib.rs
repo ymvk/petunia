@@ -32,6 +32,10 @@
 //! safe to send between threads. The base IFD's raw ICC profile is available
 //! from the image handle.
 //!
+//! [`petunia_core::Scan::annotations`] reads the XML file of the slide's name
+//! beside it, whose layers become groups ([`annotations`]). A slide opened from
+//! a source has no such file until [`Scan::at_path`] says where it is.
+//!
 //! # Limitations
 //!
 //! SVS has no Z, C or T axes. Every image's [`Axes`] is all-absent, with the
@@ -40,6 +44,7 @@
 //! feature to convert to sRGB in place. Planar, palette and CMYK layouts are
 //! refused.
 
+pub mod annotations;
 pub mod aperio;
 pub mod error;
 pub mod level;

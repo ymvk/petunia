@@ -510,21 +510,27 @@ impl BlockCache {
             return;
         }
         let shard = &self.shards[shard_index(offset)];
-        let inserted = {
+        let used = {
             let mut inner = shard.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            let stamp = self.next_stamp();
-            let ok = inner.insert_new(offset, Arc::clone(planes), size, stamp);
-            if ok {
-                shard.oldest.store(inner.oldest_stamp(), Ordering::Relaxed);
-            }
-            ok
+            self.insert(shard, &mut inner, offset, planes, size)
         };
-        if inserted {
-            let new_used = self.used_bytes.0.fetch_add(size, Ordering::Relaxed) + size;
-            if new_used > Self::BUDGET {
-                self.shrink();
-            }
+        if used > Self::BUDGET {
+            self.shrink();
         }
+    }
+
+    /// Keep `planes` in `shard`, whose lock `inner` is, and return the bytes
+    /// the cache then holds.
+    ///
+    /// The bytes are counted in and out under the lock of the shard they are
+    /// in, so the count never takes away what it has not added yet.
+    fn insert(&self, shard: &CacheShard, inner: &mut ShardInner, offset: u64, planes: &Planes, size: usize) -> usize {
+        let stamp = self.next_stamp();
+        if !inner.insert_new(offset, Arc::clone(planes), size, stamp) {
+            return 0;
+        }
+        shard.oldest.store(inner.oldest_stamp(), Ordering::Relaxed);
+        self.used_bytes.0.fetch_add(size, Ordering::Relaxed) + size
     }
 
     /// Return the decoded codeblock at `offset`, deduplicating concurrent
@@ -588,28 +594,16 @@ impl BlockCache {
                     let flat = f()?;
                     let planes = Arc::new(flat);
                     let size = Self::size(&planes);
-                    let inserted = {
+                    let used = {
                         let mut inner = shard.inner.lock().unwrap_or_else(PoisonError::into_inner);
                         inner.flights.remove(&offset);
-                        if size <= Self::BUDGET {
-                            let stamp = self.next_stamp();
-                            let ok = inner.insert_new(offset, Arc::clone(&planes), size, stamp);
-                            if ok {
-                                shard.oldest.store(inner.oldest_stamp(), Ordering::Relaxed);
-                            }
-                            ok
-                        } else {
-                            false
-                        }
+                        if size <= Self::BUDGET { self.insert(shard, &mut inner, offset, &planes, size) } else { 0 }
                     };
                     if let Some(flight) = guard.flight.take() {
                         flight.finish(Some(Arc::clone(&planes)));
                     }
-                    if inserted {
-                        let new_used = self.used_bytes.0.fetch_add(size, Ordering::Relaxed) + size;
-                        if new_used > Self::BUDGET {
-                            self.shrink();
-                        }
+                    if used > Self::BUDGET {
+                        self.shrink();
                     }
                     return Ok(planes);
                 }
@@ -637,12 +631,12 @@ impl BlockCache {
                 let mut inner = shard.inner.lock().unwrap_or_else(PoisonError::into_inner);
                 let p = inner.pop_tail();
                 shard.oldest.store(inner.oldest_stamp(), Ordering::Relaxed);
+                if let Some((_, bytes)) = &p {
+                    self.used_bytes.0.fetch_sub(*bytes, Ordering::Relaxed);
+                }
                 p
             };
-            if let Some((planes, bytes)) = popped {
-                self.used_bytes.0.fetch_sub(bytes, Ordering::Relaxed);
-                evicted.push(planes);
-            }
+            evicted.extend(popped.map(|(planes, _)| planes));
         }
         drop(evicted);
     }
@@ -656,10 +650,13 @@ impl BlockCache {
             inner.free.clear();
             inner.head = NIL;
             inner.tail = NIL;
-            dropped.push(std::mem::take(&mut inner.slots));
+            let slots = std::mem::take(&mut inner.slots);
+            // A slot freed before holds none.
+            let bytes: usize = slots.iter().map(|s| s.bytes).sum();
+            self.used_bytes.0.fetch_sub(bytes, Ordering::Relaxed);
+            dropped.push(slots);
             shard.oldest.store(u64::MAX, Ordering::Relaxed);
         }
-        self.used_bytes.0.store(0, Ordering::Relaxed);
         drop(dropped);
     }
 
@@ -854,6 +851,12 @@ fn component_at(
     reuse: bool,
 ) -> Result<Vec<i32>> {
     let top = index.top_scale();
+    // The levels are the header's word, and the scales the codeblocks'.
+    if level > top {
+        return Err(Error::InvalidFormat(format!(
+            "iSyntax: level {level} has no codeblocks, whose coarsest scale is {top}"
+        )));
+    }
     let mut windows = Vec::with_capacity((top - level + 2) as usize);
     windows.push(want);
     for s in level..=top {
@@ -1260,6 +1263,40 @@ mod tests {
         cache.clear();
         assert_eq!(cache.bytes(), 0);
         assert!(cache.get(fits as u64 + 9).is_none());
+    }
+
+    /// The bytes a cache counts are those of the blocks it holds, whichever
+    /// threads put blocks in, push others out and empty it at once.
+    #[test]
+    fn the_block_cache_counts_what_it_holds() {
+        let cache = BlockCache::default();
+        let block = || FlatCoefficients { data: vec![0; 3 << 14].into_boxed_slice(), plane_len: 1 << 14, types: 3 };
+        let working = AtomicUsize::new(8);
+        std::thread::scope(|s| {
+            for seed in 0..8u64 {
+                let (cache, working) = (&cache, &working);
+                s.spawn(move || {
+                    let mut x = 0x9E37_79B9_7F4A_7C15 ^ seed;
+                    for _ in 0..4000 {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        cache.get_or_decode(x % 1000, || Ok(block())).unwrap();
+                    }
+                    working.fetch_sub(1, Ordering::Relaxed);
+                });
+            }
+            while working.load(Ordering::Relaxed) > 0 {
+                cache.clear();
+                // A count that went below zero wraps to far more than this.
+                assert!(cache.bytes() <= 2 * BlockCache::BUDGET, "{} bytes", cache.bytes());
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+        });
+        let held: usize = cache.shards.iter().flat_map(|s| s.inner.lock().unwrap().slots.iter().map(|s| s.bytes).collect::<Vec<_>>()).sum();
+        assert_eq!(cache.bytes(), held);
+        cache.clear();
+        assert_eq!(cache.bytes(), 0);
     }
 
     fn geom() -> Geometry {

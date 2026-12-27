@@ -342,6 +342,7 @@ impl<'a> Decoder<'a> {
     #[allow(unsafe_code)]
     pub fn decode_with(&mut self, opts: &Options, alloc: impl FnOnce(usize) -> Vec<u8>) -> Result<Image, Error> {
         let (width, height, convert) = self.prepare(opts)?;
+        self.plausible()?;
         let n = convert.channels();
         let size = (width as usize).checked_mul(height as usize).and_then(|p| p.checked_mul(n));
         let size = size.ok_or(Error::Output("frame too large to allocate"))?;
@@ -463,6 +464,28 @@ impl<'a> Decoder<'a> {
         Ok((rw as u32, rh as u32, convert_for(f, p.st.adobe, opts.color)?))
     }
 
+    /// Refuse a large frame that the bytes after its headers cannot begin to
+    /// code, before room for all of it is made.
+    ///
+    /// Every block takes at least a bit, whatever the coding. A frame past
+    /// [`LARGE_FRAME`] pixels has to come with a [`LEAST_SHARE`]th of that, so
+    /// a truncated stream still decodes as far as it goes, while a few hundred
+    /// bytes that state 65535 x 65535 pixels are refused for what they are.
+    fn plausible(&self) -> Result<(), Error> {
+        let p = self.parsed.as_ref().expect("prepared");
+        let f = p.st.frame.as_ref().expect("prepared");
+        if u64::from(f.width) * u64::from(f.height) <= LARGE_FRAME {
+            return Ok(());
+        }
+        let g = decode::Geometry::new(f)?;
+        let blocks = (g.mcux * g.mcuy) as u64 * g.factors.iter().map(|&(h, v)| (h * v) as u64).sum::<u64>();
+        let bytes = self.data.len().saturating_sub(p.entropy) as u64;
+        if blocks / 8 / LEAST_SHARE > bytes {
+            return Err(Error::Truncated("entropy-coded data, far too little for the frame's size"));
+        }
+        Ok(())
+    }
+
     fn run(&mut self, opts: &Options, convert: Convert, starts: Option<&dyn Segments>, sink: &mut Sink<'_>) -> Result<(), Error> {
         let data = self.data;
         let p = self.parsed.as_ref().expect("prepared");
@@ -476,6 +499,8 @@ impl<'a> Decoder<'a> {
                 .run_segments(starts, sink);
         }
         if multi {
+            // Every coefficient of the frame may be held at once.
+            self.plausible()?;
             // Several scans: the scans between them may redefine tables, so
             // they walk a copy of the state.
             let mut st = p.st.clone();
@@ -486,13 +511,22 @@ impl<'a> Decoder<'a> {
     }
 }
 
+/// The most pixels a frame has without its size being held against the bytes
+/// that code it.
+const LARGE_FRAME: u64 = 1 << 24;
+
+/// A large frame needs one part in this many of the fewest bytes that could
+/// code it.
+const LEAST_SHARE: u64 = 16;
+
 /// The sink for window `win` of a `width x height` frame into `out`.
 #[allow(unsafe_code)]
 fn sink(out: &mut [u8], stride: usize, win: Window, width: u32, height: u32, convert: Convert, shift: u32) -> Result<Sink<'_>, Error> {
     check_window(win, width, height)?;
     let row = (win.x1 - win.x0) as usize * convert.channels();
     let rows = (win.y1 - win.y0) as usize;
-    if stride < row || out.len() < (rows - 1) * stride + row {
+    let need = (rows - 1).checked_mul(stride).and_then(|n| n.checked_add(row));
+    if stride < row || need.is_none_or(|need| out.len() < need) {
         return Err(Error::Output("the buffer is too small for the window at that stride"));
     }
     // SAFETY: the decode writes values into the rows and nothing else.

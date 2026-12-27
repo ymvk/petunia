@@ -41,9 +41,15 @@ pub const CONTEXT_SLOTS: usize = 32;
 /// Packs the state's `Qe` (bits 16..32), its MPS (bit 8) and its index into
 /// `MQ_STATES` (bits 0..8), so a decode reads `Qe` and the MPS from the context
 /// word alone. The index is needed only on a state transition.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ContextState {
     packed: u32,
+}
+
+impl Default for ContextState {
+    fn default() -> Self {
+        Self::from_state(0)
+    }
 }
 
 impl ContextState {

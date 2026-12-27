@@ -17,7 +17,9 @@
 //! declares each series's 5-D `(X, Y, Z, C, T)` shape, dimension order,
 //! unit-aware physical pixel size, and objective magnification. Pyramid
 //! levels hang off each base IFD as SubIFDs (tag 330) or as legacy
-//! reduced-resolution siblings (`NewSubfileType = 1`). Tiles and strips
+//! reduced-resolution siblings (`NewSubfileType = 1`). The XML's `<TiffData>`
+//! elements place each plane on a page, of the same file or of another in a
+//! set, and a set can keep its XML in a file of its own. Tiles and strips
 //! decode through `petunia-tiff`'s engine, from JPEG, JPEG 2000, LZW, Deflate,
 //! PackBits, WebP, or stored uncompressed, in chunky or planar layout.
 //! Unsigned min-is-white gray is returned as min-is-black.
@@ -30,6 +32,14 @@
 //! extents in its [`petunia_core::Axes`], a `Photometric` interpretation, and a
 //! `ChannelStorage`, which is interleaved for brightfield RGB and planar for
 //! per-channel fluorescence.
+//!
+//! Any file of a set opens the whole set, a TIFF or the `.companion.ome` or
+//! `.ome.xml` file that holds its metadata. The others are looked for in the
+//! same folder and opened when their planes are read, at most 32 at a time. A
+//! channel, focal plane or timepoint with no page that is there is left out,
+//! which [`petunia_core::Scan::notes`] says, and reading a single missing plane
+//! is an error. In a set of one image a file, the default is the largest image
+//! in the file opened.
 //!
 //! A read takes an arbitrary `(t, c, z, y, x)` [`Region`] and returns an
 //! [`Array`] in whichever [`petunia_core::ChannelStorage`] was asked for,
@@ -48,17 +58,13 @@
 //!
 //! # Limitations
 //!
-//! - Only the OME-XML embedded in the first IFD is parsed; companion
-//!   `.ome.xml` sidecars, `<TiffData>` plane maps, and externally referenced
-//!   `.tiff` files are not followed (plane order is derived positionally from
-//!   `DimensionOrder`).
+//! - A scan opened from a [`petunia_core::Source`] or a URL has no folder, so
+//!   of a set it reads the planes in that one file.
 //! - Roles come from the `<Image Name>`, since OME-XML has no role attribute:
 //!   a series after the first named `label` / `macro` (or `overview`) /
 //!   `thumbnail` is tagged with the matching `ImageRole`, and anything else
 //!   stays a pyramid, including scenes, wells and unnamed series. Series 0 is
-//!   always the
-//!   pyramid; `reorder_series_main_first` has put the largest non-reduced
-//!   image there.
+//!   always the pyramid, the largest non-reduced image of the file or set.
 //! - A palette page reads as the indices it stores and a CMYK page as its
 //!   four samples. Neither is converted to RGB.
 //! - A page whose samples differ in width or format is refused, and so is a
@@ -66,6 +72,8 @@
 
 pub mod error;
 pub mod ome_xml;
+mod planes;
+mod roi;
 pub mod scan;
 /// The TIFF container parser and tag numbers, which are `petunia-tiff`'s.
 pub use petunia_tiff::tiff;

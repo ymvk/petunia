@@ -29,10 +29,15 @@ thread_local! {
 /// which is every core for a stand-alone region read and `1` inside a
 /// `par_tiles` worker. Restores the previous budget on return.
 pub fn with_threads<R>(threads: usize, f: impl FnOnce() -> R) -> R {
-    let prev = T1_THREADS.with(|c| c.replace(threads.max(1)));
-    let result = f();
-    T1_THREADS.with(|c| c.set(prev));
-    result
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            T1_THREADS.with(|c| c.set(self.0));
+        }
+    }
+    // Put back as this returns, or as a panic of `f` unwinds through it.
+    let _restore = Restore(T1_THREADS.with(|c| c.replace(threads.max(1))));
+    f()
 }
 
 /// The budget [`with_threads`] set on this thread.
@@ -105,4 +110,16 @@ pub struct TileU16 {
     pub data: Vec<u8>,
     /// Mirrors [`TileU8::mct_applied`].
     pub mct_applied: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_thread_budget_ends_with_its_closure() {
+        assert_eq!(with_threads(3, t1_threads), 3);
+        assert!(std::panic::catch_unwind(|| with_threads(3, || panic!("inside"))).is_err());
+        assert_eq!(t1_threads(), 1);
+    }
 }

@@ -250,28 +250,7 @@ pub fn parse_main_header(bytes: &[u8]) -> Result<CodestreamHeader> {
                     if seg.len() < 2 { continue; }
                     (u16::from_be_bytes([seg[0], seg[1]]), &seg[2..])
                 };
-                if rest.len() < 6 { continue; }
-                let scoc = rest[0];
-                let nl = rest[1];
-                let cbw = rest[2];
-                let cbh = rest[3];
-                let cbstyle = rest[4];
-                let xform = rest[5];
-                let prec_len = (nl as usize + 1).min(rest.len().saturating_sub(6));
-                let precinct_sizes = if scoc & 0x01 != 0 {
-                    Some(rest[6..6 + prec_len].to_vec())
-                } else {
-                    None
-                };
-                check_coding(nl, precinct_sizes.as_deref())?;
-                coc.insert(ccoc, CocOverride {
-                    num_decomposition_levels: nl,
-                    code_block_width_exp: cbw,
-                    code_block_height_exp: cbh,
-                    code_block_style: cbstyle,
-                    transform: xform,
-                    precinct_sizes,
-                });
+                coc.insert(ccoc, parse_coc(rest)?);
             }
             markers::QCD => {
                 let seg = read_segment(&mut cur, "QCD")?;
@@ -292,9 +271,7 @@ pub fn parse_main_header(bytes: &[u8]) -> Result<CodestreamHeader> {
                     }
                     (u16::from_be_bytes([seg[0], seg[1]]), &seg[2..])
                 };
-                if let Ok(parsed) = parse_qcd(rest) {
-                    qcc.insert(cqcc, parsed);
-                }
+                qcc.insert(cqcc, parse_qcd(rest)?);
             }
             markers::RGN => {
                 let seg = read_segment(&mut cur, "RGN")?;
@@ -503,6 +480,9 @@ pub(crate) fn parse_siz(seg: &[u8]) -> Result<SizSegment> {
             actual: seg.len(),
         });
     }
+    if csiz == 0 {
+        return Err(DecodeError::OutOfRange("SIZ of no components".into()));
+    }
     // A.5.1 constrains these, and the rest of the decoder relies on it: the
     // origins bound the extents, and the tile size is a divisor in the tile
     // grid computation. Without these checks a corrupt header reaches
@@ -530,6 +510,12 @@ pub(crate) fn parse_siz(seg: &[u8]) -> Result<SizSegment> {
         )));
     }
 
+    // A tile's index is 16 bits, and 65,535 of them the most (A.4.2, B.3).
+    let tiles = u64::from((xsiz - xtosiz).div_ceil(xtsiz)) * u64::from((ysiz - ytosiz).div_ceil(ytsiz));
+    if tiles > 65_535 {
+        return Err(DecodeError::OutOfRange(format!("SIZ grid of {tiles} tiles")));
+    }
+
     let mut components = Vec::with_capacity(csiz);
     for i in 0..csiz {
         let base = 36 + i * 3;
@@ -549,6 +535,11 @@ pub(crate) fn parse_siz(seg: &[u8]) -> Result<SizSegment> {
             return Err(DecodeError::OutOfRange(format!(
                 "SIZ component {i} bit depth {bit_depth} exceeds 32"
             )));
+        }
+        // An unsigned sample of 32 bits does not fit an i32 once its level is
+        // shifted.
+        if bit_depth == 32 && ssiz & 0x80 == 0 {
+            return Err(DecodeError::Unsupported(format!("SIZ component {i} of 32 unsigned bits")));
         }
         components.push(SizComponent { ssiz, xrsiz, yrsiz });
     }
@@ -589,14 +580,18 @@ pub(crate) fn parse_poc_entry(bytes: &[u8], wide_comp: bool) -> PocEntry {
     }
 }
 
-/// Refuse coding parameters the decoder's arithmetic cannot hold: more
-/// decomposition levels than a 32-bit grid divides by, and a precinct of no
-/// width or height above the lowest resolution, whose code-block grid is the
-/// precinct's halved (T.800 A.6.1: only the lowest resolution may have one of
-/// exponent 0).
-fn check_coding(levels: u8, precincts: Option<&[u8]>) -> Result<()> {
+/// Refuse coding parameters outside their range. That is more decomposition
+/// levels than a 32-bit grid divides by, code-blocks past the 1,024 samples a
+/// side and 4,096 in all of T.800 Table A.18 (`cblk` holds the two exponents,
+/// each two less than the power), and a precinct of exponent 0 above the
+/// lowest resolution, whose code-block grid is the precinct's halved (T.800
+/// A.6.1).
+fn check_coding(levels: u8, cblk: (u8, u8), precincts: Option<&[u8]>) -> Result<()> {
     if levels > 31 {
         return Err(DecodeError::OutOfRange(format!("{levels} decomposition levels")));
+    }
+    if cblk.0 > 8 || cblk.1 > 8 || cblk.0 + cblk.1 > 8 {
+        return Err(DecodeError::OutOfRange(format!("code-block exponents ({}, {})", cblk.0, cblk.1)));
     }
     if let Some(sizes) = precincts {
         for (r, &b) in sizes.iter().enumerate().skip(1) {
@@ -630,7 +625,7 @@ pub(crate) fn parse_cod(seg: &[u8]) -> Result<CodSegment> {
     } else {
         None
     };
-    check_coding(num_decomposition_levels, precinct_sizes.as_deref())?;
+    check_coding(num_decomposition_levels, (code_block_width_exp, code_block_height_exp), precinct_sizes.as_deref())?;
     Ok(CodSegment {
         scod,
         progression_order,
@@ -641,6 +636,27 @@ pub(crate) fn parse_cod(seg: &[u8]) -> Result<CodSegment> {
         code_block_height_exp,
         code_block_style,
         transform,
+        precinct_sizes,
+    })
+}
+
+/// The coding style of one component from a COC segment, past its component
+/// index (Annex A.6.2). It holds Scoc, the decomposition levels, the
+/// code-block exponents and style, the transform, and the precinct sizes when
+/// bit 0 of Scoc is set.
+pub(crate) fn parse_coc(rest: &[u8]) -> Result<CocOverride> {
+    let [scoc, levels, width, height, style, transform, sizes @ ..] = rest else {
+        return Err(DecodeError::Truncated { at: "COC", pos: 0 });
+    };
+    let precinct_sizes =
+        (scoc & 0x01 != 0).then(|| sizes[..sizes.len().min(usize::from(*levels) + 1)].to_vec());
+    check_coding(*levels, (*width, *height), precinct_sizes.as_deref())?;
+    Ok(CocOverride {
+        num_decomposition_levels: *levels,
+        code_block_width_exp: *width,
+        code_block_height_exp: *height,
+        code_block_style: *style,
+        transform: *transform,
         precinct_sizes,
     })
 }
@@ -677,6 +693,9 @@ pub(crate) fn parse_qcd(seg: &[u8]) -> Result<QcdSegment> {
                 step_sizes.push(b as u16);
             }
         }
+    }
+    if step_sizes.is_empty() {
+        return Err(DecodeError::Truncated { at: "QCD step sizes", pos: 0 });
     }
     Ok(QcdSegment { sqcd, step_sizes })
 }

@@ -241,7 +241,7 @@ fn build_series(
     //   whether it's chunky-RGB (=3) or grayscale (=1).
     //   n_channels = SamplesPerPixel; chunky_rgb = (samples >= 3).
     let (n_channels, chunky_rgb) = if img.is_multi_channel() {
-        (img.max_channel() + 1, false)
+        (img.max_channel().saturating_add(1), false)
     } else {
         let probe_ifd_idx = img.dimensions[0].ifd as usize;
         let probe_ifd = ifds.get(probe_ifd_idx).ok_or_else(|| {

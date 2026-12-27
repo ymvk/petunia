@@ -55,7 +55,8 @@ pub struct CziChannel {
 /// holds a display colour, and a per-channel opacity is a compositing choice a
 /// viewer makes rather than something the slide measured.
 fn parse_argb(s: &str) -> Option<[u8; 3]> {
-    let hex = s.trim().strip_prefix('#')?;
+    // Bytes that are not ASCII characters cannot be cut in pairs.
+    let hex = s.trim().strip_prefix('#').filter(|h| h.is_ascii())?;
     let rgb = match hex.len() {
         8 => &hex[2..],
         6 => hex,
@@ -149,28 +150,41 @@ fn parse_channels(xml: &str) -> Vec<CziChannel> {
     out
 }
 
-fn size(xml: &str, dim: &str) -> u32 {
-    let needle = format!("<Size{dim}>");
-    let end = format!("</Size{dim}>");
-    find_between(xml, &needle, &end)
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(1)
-        .max(1)
+/// The places in `xml` of the first `before` followed by each of `names` and
+/// then `after`, found in one pass. The metadata can be megabytes, and the ones
+/// that are not there would each cost another.
+fn first_of<const N: usize>(xml: &str, before: &str, names: [&str; N], after: char) -> [Option<usize>; N] {
+    let mut at = [None; N];
+    for (i, _) in xml.match_indices(before) {
+        let rest = &xml[i + before.len()..];
+        let is = |name: &&str| rest.strip_prefix(*name).is_some_and(|rest| rest.starts_with(after));
+        if let Some(k) = names.iter().position(is) {
+            at[k] = at[k].or(Some(i));
+            if at.iter().all(Option::is_some) {
+                break;
+            }
+        }
+    }
+    at
 }
 
-/// `<Distance Id="X"> ... <Value>metres</Value>` -> micrometres per pixel.
-fn scaling_um(xml: &str, id: &str) -> Option<f64> {
-    let anchor = format!("Id=\"{id}\"");
-    let at = xml.find(&anchor)?;
-    // the <Value> after this Distance element
-    let rest = &xml[at..];
-    let v = find_between(rest, "<Value>", "</Value>")?;
-    let meters: f64 = v.trim().parse().ok()?;
-    if meters.is_finite() && meters > 0.0 {
-        Some(meters * 1e6)
-    } else {
-        None
-    }
+/// The sizes of the axes `dims`, one where the metadata gives none.
+fn sizes<const N: usize>(xml: &str, dims: [&str; N]) -> [u32; N] {
+    let at = first_of(xml, "<Size", dims, '>');
+    std::array::from_fn(|k| {
+        let value = at[k].and_then(|i| find_between(&xml[i..], ">", &format!("</Size{}>", dims[k])));
+        value.and_then(|s| s.trim().parse().ok()).unwrap_or(1).max(1)
+    })
+}
+
+/// `<Distance Id="X"> ... <Value>metres</Value>` -> micrometres per pixel, for
+/// each axis of `ids`.
+fn scaling_um<const N: usize>(xml: &str, ids: [&str; N]) -> [Option<f64>; N] {
+    first_of(xml, "Id=\"", ids, '"').map(|at| {
+        // The <Value> after this Distance element.
+        let meters: f64 = find_between(&xml[at?..], "<Value>", "</Value>")?.trim().parse().ok()?;
+        (meters.is_finite() && meters > 0.0).then_some(meters * 1e6)
+    })
 }
 
 fn find_between<'a>(s: &'a str, start: &str, end: &str) -> Option<&'a str> {
@@ -181,17 +195,19 @@ fn find_between<'a>(s: &'a str, start: &str, end: &str) -> Option<&'a str> {
 
 impl CziMeta {
     pub fn parse(xml: &str) -> Self {
+        let [size_x, size_y, size_z, size_c, size_t, size_s, size_m] = sizes(xml, ["X", "Y", "Z", "C", "T", "S", "M"]);
+        let [mpp_x, mpp_y, mpp_z] = scaling_um(xml, ["X", "Y", "Z"]);
         CziMeta {
-            size_x: size(xml, "X"),
-            size_y: size(xml, "Y"),
-            size_z: size(xml, "Z"),
-            size_c: size(xml, "C"),
-            size_t: size(xml, "T"),
-            size_s: size(xml, "S"),
-            size_m: size(xml, "M"),
-            mpp_x: scaling_um(xml, "X"),
-            mpp_y: scaling_um(xml, "Y"),
-            mpp_z: scaling_um(xml, "Z"),
+            size_x,
+            size_y,
+            size_z,
+            size_c,
+            size_t,
+            size_s,
+            size_m,
+            mpp_x,
+            mpp_y,
+            mpp_z,
             channels: parse_channels(xml),
         }
     }
@@ -200,6 +216,27 @@ impl CziMeta {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The first element of a name counts, whatever comes before it, and an
+    /// axis with none, or with no number, has one plane and no pixel size.
+    #[test]
+    fn sizes_and_scaling_are_the_first_of_their_names() {
+        let xml = r#"<SizeXY>9</SizeXY><Channel Id="Channel:0"/><SizeC> 3 </SizeC><SizeX>640</SizeX><SizeT>x</SizeT><SizeZ>0</SizeZ>
+            <SizeX>1</SizeX><Distance Id="Y"><Value>2.5E-07</Value></Distance><Distance Id="X"><Value>5e-7</Value></Distance>
+            <Distance Id="Y"><Value>1</Value></Distance><Distance Id="Z"><Value>-1</Value></Distance><SizeM>7"#;
+        let m = CziMeta::parse(xml);
+        assert_eq!([m.size_x, m.size_y, m.size_z, m.size_c, m.size_t, m.size_s, m.size_m], [640, 1, 1, 3, 1, 1, 1]);
+        assert_eq!((m.mpp_x, m.mpp_y, m.mpp_z), (Some(0.5), Some(0.25), None));
+        assert_eq!(CziMeta::parse("").size_x, 1);
+    }
+
+    #[test]
+    fn a_colour_with_a_wide_character_is_no_colour() {
+        // Eight and six bytes, with a character across a pair's edge.
+        for bad in ["#F\u{435}00FF7", "#FF0\u{435}F7F", "#000\u{435}F", "#\u{FFFD}\u{FFFD}"] {
+            assert_eq!(parse_argb(bad), None, "{bad:?}");
+        }
+    }
 
     #[test]
     fn argb_drops_alpha_and_bare_rgb_parses() {

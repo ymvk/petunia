@@ -174,6 +174,24 @@ petunia.write(cube, "cube.ome.tiff", mpp=0.5, mpp_z=2.0, channel_names=["DAPI", 
 
 `write` takes the shapes `Level` reads return. The extension picks the format, one of `.png`, `.jpg`, `.tif`, `.ome.tif`, `.ome.zarr`, `.ozx` or `.zarr`.
 
+## Annotations
+
+```python
+# Go through what is drawn over the slide, in level 0 pixels of the image each group names
+for group in slide.annotations():
+    for annotation in group:
+        print(group.name, annotation.shape, annotation.label, annotation.bounds)
+
+# Take a large group as arrays; shape i has the points points[offsets[i]:offsets[i + 1]]
+for group in slide.annotations():
+    points, offsets = group.points, group.offsets
+
+# Read an Aperio annotation file that is not beside its slide
+groups = slide.annotations("annotations/slide.xml")
+```
+
+Annotations are read from OME-TIFF and CZI files, from the annotation instances in a DICOM folder, and for SVS from the `.xml` file beside the slide.
+
 ## Associated images
 
 ```python

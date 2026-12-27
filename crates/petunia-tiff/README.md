@@ -66,7 +66,7 @@ write(&image, &info, &mut std::io::BufWriter::new(std::fs::File::create("image.t
 | Container | Classic TIFF and BigTIFF, both byte orders, tiled and strip layouts, sibling-IFD (`NewSubfileType`) and SubIFD pyramids, independent pages as separate images |
 | Tile codecs | Uncompressed, LZW, Deflate, PackBits, JPEG with shared `JPEGTables`, JPEG 2000, WebP |
 | Predictors | Horizontal, floating-point |
-| Pixels | u8, u16, u32, i8, i16, i32, f32 and f64, chunky and planar layout, channels from `SamplesPerPixel`, unsigned min-is-white gray returned as min-is-black |
+| Pixels | u8, u16, u32, i8, i16, i32, f32 and f64, chunky and planar layout, channels from `SamplesPerPixel`, unsigned min-is-white gray returned as min-is-black, 8- and 16-bit palettes returned as RGB |
 | ImageJ | Hyperstack pages as C, Z and T; a pixel size in the description's unit and its focal step; each channel's colour and display range; stacks whose pages follow one IFD |
 | Metadata | Pixel size and raw values from the resolution tags, ICC profile |
 | Writing | One level of any channel count, sample type, focal planes and timepoints, deflate strips, up to 4 GiB |

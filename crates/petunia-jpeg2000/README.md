@@ -12,7 +12,7 @@ let bytes = std::fs::read("tile.j2k")?;
 let tile = decode_tile_u8(&bytes)?;
 println!("{}x{} {} components", tile.width, tile.height, tile.components);
 
-// Keep depths above 8 bits as little-endian u16 samples, scaled to the full 16-bit range
+// Keep depths above 8 bits as little-endian u16 samples, each at its stored value
 let wide = decode_tile_u16(&bytes)?;
 
 // Decode one tile's code-blocks on up to 8 threads; pass 1 inside a parallel tile walk

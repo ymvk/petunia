@@ -57,6 +57,7 @@ const TAG_OPTICAL_PATH_IDENTIFIER: u32 = 0x0048_0106;
 const TAG_OPTICAL_PATH_DESCRIPTION: u32 = 0x0048_0107;
 // Concatenation: one image split across several SOP instances.
 const TAG_CONCATENATION_UID: u32 = 0x0020_9161;
+const TAG_CONCATENATION_SOURCE: u32 = 0x0020_0242;
 const TAG_IN_CONCATENATION_NUMBER: u32 = 0x0020_9162;
 const TAG_CONCATENATION_FRAME_OFFSET: u32 = 0x0020_9228;
 
@@ -193,6 +194,9 @@ pub struct SopProbe {
     /// `ConcatenationFrameOffsetNumber (0020,9228)`, the index this instance's
     /// first frame occupies in the combined sequence.
     pub concatenation_frame_offset: u32,
+    /// `SOPInstanceUIDOfConcatenationSource (0020,0242)`, the instance the
+    /// pieces were split from, by which others refer to the image.
+    pub concatenation_source: Option<String>,
 
     /// Transfer syntax UID (drives codec dispatch in later
     /// phases).
@@ -446,6 +450,7 @@ pub fn probe_from_dicom(path: &Path, dicom: &DicomFile<'_>) -> Result<SopProbe> 
     let concatenation_uid = string_field(dicom, TAG_CONCATENATION_UID)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let concatenation_source = string_field(dicom, TAG_CONCATENATION_SOURCE).filter(|s| !s.is_empty());
     let in_concatenation_number = u16_field(dicom, TAG_IN_CONCATENATION_NUMBER).map(u32::from);
     let concatenation_frame_offset = u32_field(dicom, TAG_CONCATENATION_FRAME_OFFSET).unwrap_or(0);
 
@@ -475,6 +480,7 @@ pub fn probe_from_dicom(path: &Path, dicom: &DicomFile<'_>) -> Result<SopProbe> 
         concatenation_uid,
         in_concatenation_number,
         concatenation_frame_offset,
+        concatenation_source,
         transfer_syntax: dicom.transfer_syntax.clone(),
         head: None,
     })
@@ -653,6 +659,7 @@ mod tests {
             concatenation_uid: None,
             in_concatenation_number: None,
             concatenation_frame_offset: 0,
+            concatenation_source: None,
             transfer_syntax: "1.2.840.10008.1.2.4.50".into(),
             head: None,
         };

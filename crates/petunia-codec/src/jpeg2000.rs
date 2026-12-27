@@ -25,7 +25,9 @@ pub use petunia_jpeg2000::color;
 #[derive(Debug)]
 pub struct Tile {
     /// The samples, interleaved by component. A sample is one byte, or two in
-    /// the host's order when the tile was decoded wide.
+    /// the host's order when the tile was decoded wide, and then it is the
+    /// value the codestream stores: a 12-bit one is 0 to 4095, and a signed one
+    /// its two's complement.
     pub data: Vec<u8>,
     /// The components the codestream holds.
     pub components: u8,

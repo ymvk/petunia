@@ -17,19 +17,18 @@
 //!   ITU-R BT.601 style, paired with the 9-7 irreversible DWT. It is lossy and
 //!   visually close.
 //!
-//! `COD.multi_component_transform` signals which, where 0 is none, 1 is RCT
-//! and 2 is ICT. The transform is only valid when
-//! exactly three components share the same bit-depth and subsampling.
+//! `COD.multi_component_transform` says whether there is one, and the wavelet of
+//! the three components it takes says which. The transform is only valid when
+//! those components share the same bit-depth and subsampling.
 
 x86_v3_items! {
 /// Undo RCT for a single RGB triple (in Y/Cb/Cr order as stored).
 ///
-/// `G = Y - floor((Cb + Cr) / 4)`, `R = Cr + G`, `B = Cb + G`.
+/// `G = Y - floor((Cb + Cr) / 4)`, `R = Cr + G`, `B = Cb + G`. The sums wrap,
+/// which only samples no encoder writes make them do.
 pub fn rct_inverse(y: i32, cb: i32, cr: i32) -> (i32, i32, i32) {
-    let g = y - ((cb + cr) >> 2);
-    let r = cr + g;
-    let b = cb + g;
-    (r, g, b)
+    let g = y.wrapping_sub(cb.wrapping_add(cr) >> 2);
+    (cr.wrapping_add(g), g, cb.wrapping_add(g))
 }
 
 /// Undo ICT for a single triple (float Y, Cb, Cr -> float R, G, B).

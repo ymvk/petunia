@@ -251,11 +251,11 @@ impl Planes {
 
 /// Whether a progressive scan follows the scans before it (T.81 G.1.1.1.1).
 /// A component's DC coefficient comes first, a first scan codes coefficients
-/// no scan has coded yet, and a refinement picks up at the bit the last scan
-/// of each coefficient stopped at. Records the scan in `reached`.
+/// no scan has coded yet, and a refinement adds the one bit below where the
+/// last scan of each coefficient stopped. Records the scan in `reached`.
 fn in_order(scan: &Scan, reached: &mut [[i8; 64]]) -> bool {
     let (ss, se) = (usize::from(scan.ss), usize::from(scan.se).min(63));
-    let mut ok = true;
+    let mut ok = scan.ah == 0 || scan.al + 1 == scan.ah;
     for s in &scan.comps {
         let r = &mut reached[s.comp];
         if ss > 0 && r[0] < 0 {
@@ -610,9 +610,10 @@ fn ac_refine(
             }
         };
         let mut k = ss;
-        // Whether the band ended before a run of zeros did, recorded after
-        // the loop so the fault stays out of it.
-        let mut overrun = false;
+        // Whether the band ended before a run of zeros did, or a new
+        // coefficient was coded with other than one bit, recorded after the
+        // loop so the fault stays out of it.
+        let mut broken = false;
         if *eobrun == 0 {
             loop {
                 *w = bits.refill_window(*w);
@@ -626,13 +627,14 @@ fn ac_refine(
                         break;
                     }
                 } else {
+                    broken |= s > 1;
                     value = if w.get(1) == 1 { bit } else { bit.wrapping_neg() };
                 }
                 // The run ends on the zero after `r` more zeros, or at the
                 // band's end when the band holds too few.
                 let span = zigzag_span(k, se);
                 let found = nth_bit(!*fill & span, r);
-                overrun |= found == 64;
+                broken |= found == 64;
                 let stop = if found == 64 { se } else { found };
                 let passed = if found == 64 { span } else { span & !(u64::MAX << stop) };
                 correct(bits, w, blk, *fill & passed, false);
@@ -656,7 +658,7 @@ fn ac_refine(
             }
             *eobrun -= 1;
         }
-        if overrun {
+        if broken {
             bits.fault();
         }
         Ok(())
@@ -1412,9 +1414,9 @@ mod twins {
     bits.with_window(|bits, w| {
         let bit: i16 = 1 << al;
         let mut k = ss;
-        // Whether the band ended before a run of zeros did, recorded after
-        // the loop so the fault stays out of it.
-        let mut overrun = false;
+        // Whether the band ended before a run of zeros did, or a new
+        // coefficient was coded with other than one bit.
+        let mut broken = false;
         if *eobrun == 0 {
             loop {
                 *w = bits.refill_window(*w);
@@ -1428,6 +1430,7 @@ mod twins {
                         break;
                     }
                 } else {
+                    broken |= s > 1;
                     value = if w.get(1) == 1 { bit } else { bit.wrapping_neg() };
                 }
                 if k <= se {
@@ -1447,7 +1450,7 @@ mod twins {
                             }
                         }
                         if k == se {
-                            overrun = true;
+                            broken = true;
                             break;
                         }
                         k += 1;
@@ -1479,7 +1482,7 @@ mod twins {
             }
             *eobrun -= 1;
         }
-        if overrun {
+        if broken {
             bits.fault();
         }
         Ok(())
@@ -1722,6 +1725,43 @@ mod twins {
             if crate::simd::settle(&mut blk, &crate::simd::Corrections::new(prior, gathered, taken, bit)) {
                 assert_eq!(blk, want, "seed {seed} prior {prior:x} taken {taken} bit {bit}");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::markers::ScanComp;
+
+    #[test]
+    fn a_refinement_adds_one_bit_to_those_before() {
+        let scan = |ss, ah, al| Scan { comps: vec![ScanComp { comp: 0, td: 0, ta: 0 }], ss, se: if ss == 0 { 0 } else { 63 }, ah, al };
+        let order = |scans: &[Scan]| {
+            let mut reached = vec![[-1i8; 64]; 1];
+            scans.iter().all(|s| in_order(s, &mut reached))
+        };
+        assert!(order(&[scan(0, 0, 2), scan(1, 0, 2), scan(1, 2, 1), scan(0, 2, 1), scan(1, 1, 0), scan(0, 1, 0)]));
+        // A bit left out, none added, and one taken back.
+        for al in [0, 2, 3] {
+            assert!(!order(&[scan(0, 0, 2), scan(0, 2, al)]), "from 2 to {al}");
+        }
+    }
+
+    #[test]
+    fn a_refinement_codes_a_new_coefficient_with_one_bit() {
+        // The codes 0, 10 and 110, for a size of 1, a size of 2 and the end of
+        // the block.
+        let mut counts = [0u8; 16];
+        counts[..3].fill(1);
+        let table = HuffTable::shared(&counts, &[0x01, 0x02, 0x00], true).unwrap();
+        // One coefficient, its sign bit, the end of the block and padding.
+        for (data, broken) in [([0b0111_0111u8, 0xFE], false), ([0b1011_1011, 0xFE], true)] {
+            let mut bits = Bits::new(&data, 0);
+            let (mut blk, mut fill, mut eobrun) = ([0i16; 64], 0u64, 0u32);
+            ac_refine(&mut bits, &table, &mut blk, &mut fill, 1, 63, 0, &mut eobrun).unwrap();
+            assert_eq!((blk[UNZIGZAG[1]], fill, eobrun), (1, 2, 0));
+            assert_eq!(bits.faulted(), broken);
         }
     }
 }

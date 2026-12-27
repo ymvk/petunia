@@ -89,10 +89,10 @@ impl TileQuant {
 
 /// `DECODE_QP_INDEX()` (Table 47).
 ///
-/// `I_BITS_QP_INDEX` is transcribed exactly as tabulated; note the
+/// `I_BITS_QP_INDEX`, indexed by `iNumQP` from 1 to 16; note the
 /// `iNumQP == 2` entry spends one bit on a `QPINDEX_REF` that 8.7.10.12
 /// constrains to the single value 0.
-const I_BITS_QP_INDEX: [u32; 16] = [0, 0, 1, 1, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4];
+const I_BITS_QP_INDEX: [u32; 17] = [0, 0, 1, 1, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4];
 
 pub fn decode_qp_index(r: &mut crate::bits::BandReader, num_qp: usize) -> Result<u32> {
     let i_bits = *I_BITS_QP_INDEX
@@ -154,7 +154,8 @@ pub fn parse_band_packets(ci: &CodedImage, codestream: &[u8]) -> Result<Vec<Band
         )));
     }
 
-    let mut out = Vec::with_capacity(expected);
+    // Not made to the table's length, whose entries may name no packet.
+    let mut out = Vec::new();
     for tile in 0..num_tiles {
         for b in 0..num_bands {
             let band = Band::from_index(b);

@@ -140,7 +140,7 @@ pub fn walk_tile_parts(
             }
             end
         } else {
-            sot_off + psot as usize
+            sot_off.saturating_add(psot as usize)
         };
         // Psot is the file's own word for where the tile-part ends. One that
         // ends before its data starts, or past the codestream (a file cut

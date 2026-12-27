@@ -3670,6 +3670,7 @@ dependencies = [
  "petunia-jpeg-xr",
  "petunia-kernels",
  "petunia-zstd",
+ "quick-xml 0.39.3",
 ]
 
 [[package]]
@@ -3861,6 +3862,7 @@ version = "0.1.2"
 dependencies = [
  "petunia-codec",
  "petunia-core",
+ "quick-xml 0.39.3",
 ]
 
 [[package]]

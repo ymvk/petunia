@@ -27,6 +27,9 @@
 //! [`Region`] is in slide coordinates whatever level it names, so one request
 //! means the same tissue at every resolution.
 //!
+//! [`Scan::annotations`] reads what has been drawn over the slide, from SVS,
+//! OME-TIFF, CZI and DICOM.
+//!
 //! Each backend and writer is a Cargo feature, and every one of them is on by
 //! default, as is `icc`. A build that needs fewer turns the default off with
 //! `default-features = false` and names the formats it reads, such as `svs`.
@@ -75,6 +78,9 @@ pub use petunia_core::{
     At, LevelRect, NdSelection, Region, Scan, Selection, SlideRect, Tiles, base_to_level, level_to_base,
     project_span,
 };
+
+// What is drawn over a scan's images: `Scan::annotations`.
+pub use petunia_core::{annotation, Annotation, AnnotationGroup, Annotations, Shape};
 
 // The two handles a caller actually holds. `Scan` is above, with the
 // addressing types it is opened into.

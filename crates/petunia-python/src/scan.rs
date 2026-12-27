@@ -21,6 +21,7 @@ use petunia_core::{AxisRead, Error, ImageRole, TileCache};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 
+use crate::annotation::AnnotationGroup;
 use crate::level::Level;
 use crate::to_pyerr;
 
@@ -700,6 +701,51 @@ impl Scan {
     #[getter]
     fn metadata(&self) -> crate::metadata::Metadata {
         crate::metadata::Metadata::new(self.effective_metadata().clone())
+    }
+
+    /// What has been drawn over the slide, as a list of `AnnotationGroup`.
+    ///
+    /// Read from the slide's own file for OME-TIFF and CZI, from the
+    /// annotation instances in the folder for DICOM, and for SVS from the
+    /// `.xml` file of the slide's name beside it. The list is empty where
+    /// there is nothing, and for the other formats.
+    ///
+    /// Each call reads the file again, and nothing is read before the first.
+    /// A shape that cannot be read or placed is left out with a
+    /// `PetuniaWarning`.
+    ///
+    /// Parameters
+    /// ----------
+    /// path : os.PathLike or str, optional
+    ///     An Aperio annotation file to read instead, for one that is not
+    ///     beside its slide.
+    ///
+    /// Returns
+    /// -------
+    /// list[AnnotationGroup]
+    ///     The groups, each with its points in level 0 pixels of the image its
+    ///     `image` names.
+    ///
+    /// Raises
+    /// ------
+    /// InvalidFormatError
+    ///     When the annotations are damaged.
+    ///
+    /// Examples
+    /// --------
+    /// >>> for group in slide.annotations():
+    /// ...     for annotation in group:
+    /// ...         x0, y0, x1, y1 = map(round, annotation.bounds)
+    /// ...         region = slide.level(0)[y0:y1, x0:x1]
+    #[pyo3(signature = (path = None))]
+    fn annotations(&self, py: Python<'_>, path: Option<PathBuf>) -> PyResult<Vec<AnnotationGroup>> {
+        let found = py.detach(|| match path {
+            Some(path) => petunia::svs::annotations::read(path),
+            None => self.inner.annotations(),
+        });
+        let found = found.map_err(to_pyerr)?;
+        crate::notes::warn_all(py, &found.notes)?;
+        Ok(found.groups.into_iter().map(AnnotationGroup::new).collect())
     }
 
     /// The same slide, with a pixel size supplied by the caller.

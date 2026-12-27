@@ -20,3 +20,6 @@ petunia-codec = { path = "../petunia-codec", version = "0.1.2", features = ["jpe
 petunia-jpeg-xr = { path = "../petunia-jpeg-xr", version = "0.1.2" }
 petunia-zstd = { path = "../petunia-zstd", version = "0.1.2" }
 
+# The graphics layers of the metadata XML.
+quick-xml = "0.39.3"
+

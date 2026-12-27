@@ -75,7 +75,7 @@ impl<'a> BitReader<'a> {
         self.bit_count = 0;
         self.buf = 0;
         self.last_was_ff = false;
-        if self.pos + n > self.bytes.len() {
+        if n > self.bytes.len() - self.pos {
             return Err(DecodeError::Truncated {
                 at: "advance_bytes past end of packet body",
                 pos: self.pos,

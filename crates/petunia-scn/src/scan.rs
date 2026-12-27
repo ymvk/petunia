@@ -323,7 +323,8 @@ fn channel_descs(series: &Series, total_c: u32) -> Vec<ChannelDesc> {
 /// Six hex digits with no `#`, which is how Leica writes it.
 fn parse_rgb_hex(s: &str) -> Option<[u8; 3]> {
     let s = s.trim().strip_prefix('#').unwrap_or(s.trim());
-    if s.len() != 6 {
+    // Six bytes that are not six ASCII characters cannot be cut in pairs.
+    if s.len() != 6 || !s.is_ascii() {
         return None;
     }
     let byte = |i: usize| u8::from_str_radix(&s[i..i + 2], 16).ok();
@@ -357,12 +358,15 @@ fn extract_icc(
 /// Decode every tile of an IFD into one full-image `Array`.
 ///
 /// Used for the macro associated image, which decodes to at most about 5 MB.
-fn decode_full_image_to_rgb(tr: &TileReader) -> Result<Array> {
+pub(crate) fn decode_full_image_to_rgb(tr: &TileReader) -> Result<Array> {
     let w = tr.image_width;
     let h = tr.image_height;
-    let nch: u32 = if tr.samples_per_pixel >= 3 { 3 } else { 1 };
+    let nch = u32::from(tr.samples_per_pixel);
+    if nch != 1 && nch != 3 {
+        return Err(Error::UnsupportedFormat(format!("SCN macro: SamplesPerPixel = {nch} (only 1 or 3 are supported)")));
+    }
     let bpp = nch as usize * tr.sample_type.bytes();
-    let mut out = vec![0u8; w as usize * h as usize * bpp];
+    let mut out = vec![0u8; crate::tile::image_bytes(w, h, nch, tr.sample_type)?];
     let out_stride = w as usize * bpp;
     let tw = tr.tile_width;
     let th = tr.tile_height;
@@ -484,4 +488,19 @@ fn read_descriptor(reader: &TiffReader, ifds: &[Ifd]) -> Result<ScnDescriptor> {
         .ok_or_else(|| Error::InvalidFormat("SCN: IFD0 missing ImageDescription".into()))?;
     let xml = reader.entry_ascii(entry)?;
     parse_descriptor(&xml)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_colour_that_is_not_six_hex_digits_is_no_colour() {
+        assert_eq!(parse_rgb_hex("00FF7f"), Some([0, 255, 127]));
+        assert_eq!(parse_rgb_hex(" #00FF7F "), Some([0, 255, 127]));
+        // The last two are six bytes, with a character across a pair's edge.
+        for bad in ["", "00FF", "00FF000", "00GG00", "000\u{435}F", "\u{FFFD}\u{FFFD}"] {
+            assert_eq!(parse_rgb_hex(bad), None, "{bad:?}");
+        }
+    }
 }

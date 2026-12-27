@@ -41,9 +41,24 @@ fn decode(input: &[u8], out: &mut [u8], wrap: Wrap) -> std::result::Result<usize
     }
 }
 
-/// [`decode`] of a gzip value's first member, which is all of the values
-/// written with one.
-fn decode_gzip(input: &[u8], out: &mut [u8]) -> std::result::Result<usize, Fail> {
+/// [`decode`] of every member of a gzip value, one after another (RFC 1952,
+/// 2.2). Most values are one, and a writer on several threads makes more.
+/// Bytes after the last that do not start another are left, as padding is.
+fn decode_gzip(mut input: &[u8], out: &mut [u8]) -> std::result::Result<usize, Fail> {
+    let mut written = 0;
+    loop {
+        let (taken, n) = decode_member(input, &mut out[written..])?;
+        written += n;
+        input = &input[taken..];
+        if !input.starts_with(&[0x1f, 0x8b]) {
+            return Ok(written);
+        }
+    }
+}
+
+/// Decode the gzip member `input` starts with, returning the bytes it takes
+/// and those it holds.
+fn decode_member(input: &[u8], out: &mut [u8]) -> std::result::Result<(usize, usize), Fail> {
     let start = gzip_header(input)?;
     let (end, n) = inflate::inflate(&input[start..], out)?;
     let trailer = input.get(start + end..).and_then(|t| t.first_chunk::<8>()).ok_or(Fail::Malformed("the stream stops before its checksum"))?;
@@ -52,7 +67,7 @@ fn decode_gzip(input: &[u8], out: &mut [u8]) -> std::result::Result<usize, Fail>
     if len != (n as u32).to_le_bytes() || crc != petunia_kernels::crc::crc32(&out[..n]).to_le_bytes() {
         return Err(Fail::Malformed("the checksum does not match"));
     }
-    Ok(n)
+    Ok((start + end + 8, n))
 }
 
 /// The length of the gzip header `input` starts with.
@@ -61,6 +76,10 @@ fn gzip_header(input: &[u8]) -> std::result::Result<usize, Fail> {
     let &[0x1f, 0x8b, 8, flags, ..] = input else {
         return Err(Fail::Malformed("no gzip header"));
     };
+    // They may say that the header has fields this does not know to pass over.
+    if flags & 0xE0 != 0 {
+        return Err(Fail::Malformed("the gzip header sets reserved flags"));
+    }
     let mut at = 10;
     // An extra field, a name, a comment and the header's own checksum.
     if flags & 4 != 0 {
@@ -206,13 +225,14 @@ pub fn inflate_zlib_into(input: &[u8], out: &mut [u8]) -> Result<usize> {
     decode(input, out, Wrap::Zlib).map_err(|fail| error(Wrap::Zlib, fail, out.len()))
 }
 
-/// Inflate a gzip member into `out`, verifying its CRC-32 and length, and
-/// return the bytes written. What lies in `out` past them may be overwritten.
+/// Inflate every member of a gzip value into `out`, one after another, each
+/// held to its CRC-32 and length, and return the bytes written. What lies in
+/// `out` past them may be overwritten.
 ///
 /// # Errors
 ///
 /// [`Error::Decode`] when the header or the stream is malformed, the checksum
-/// or the length differs, or the member holds more than `out.len()` bytes.
+/// or a length differs, or the members hold more than `out.len()` bytes.
 pub fn inflate_gzip_into(input: &[u8], out: &mut [u8]) -> Result<usize> {
     decode(input, out, Wrap::Gzip).map_err(|fail| error(Wrap::Gzip, fail, out.len()))
 }
@@ -357,6 +377,32 @@ mod tests {
         named[12] ^= 1;
         assert!(inflate_gzip_into(&named, &mut out).unwrap_err().to_string().contains("header's checksum"));
         assert!(inflate_gzip_into(&good, &mut out[..100]).unwrap_err().to_string().contains("more than 100"));
+    }
+
+    #[test]
+    fn a_gzip_value_is_all_of_its_members() {
+        let parts: [&[u8]; 4] = [b"one", b"", &[7; 5000], b"last"];
+        let value: Vec<u8> = parts.iter().zip([0, 4, 8, 2]).flat_map(|(part, flags)| gzip(part, flags)).collect();
+        let want = parts.concat();
+        let mut out = vec![0; want.len()];
+        for tail in [&[][..], &[0; 9], b"\x1f"] {
+            assert_eq!(inflate_gzip_into(&[&value, tail].concat(), &mut out).unwrap(), want.len());
+            assert!(out == want);
+        }
+        // A member after the first is held to its checksum and its room too.
+        let mut bad = value.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        assert!(inflate_gzip_into(&bad, &mut out).is_err());
+        assert!(inflate_gzip_into(&value, &mut out[..want.len() - 1]).is_err());
+        assert!(inflate_gzip_into(&value[..value.len() - 1], &mut out).is_err());
+    }
+
+    #[test]
+    fn reserved_gzip_flags_are_refused() {
+        for flag in [0x20, 0x40, 0x80] {
+            let err = inflate_gzip_into(&gzip(b"some bytes", flag), &mut [0; 64]).unwrap_err().to_string();
+            assert!(err.contains("reserved flags"), "{err}");
+        }
     }
 
     /// A stream cut short, or whose checksum does not match, is an error, as

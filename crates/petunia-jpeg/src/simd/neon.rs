@@ -388,6 +388,8 @@ pub(crate) fn idct_coded(c: &[i16; 64], q: &Coded, out: &mut [u8], stride: usize
 pub(crate) fn idct_row_coded(blocks: &[[i16; 64]], fills: &[u64], q: &super::Quantiser, sparse: bool, out: &mut [u8], stride: usize) -> bool {
     let Some(Coded(q16)) = Coded::new(q) else { return false };
     let q = &q.ac;
+    assert!(fills.len() == blocks.len(), "a fill per block");
+    assert!(blocks.is_empty() || out.len() >= 7 * stride + 8 * blocks.len(), "a block past its plane");
     for (k, (c, &fill)) in blocks.iter().zip(fills).enumerate() {
         let at = &mut out[8 * k..];
         if fill == 0 {

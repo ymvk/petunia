@@ -248,7 +248,9 @@ pub fn bitunshuffle_direct(typesize: usize, src: &[u8], dst: &mut [u8]) {
 /// call.
 fn bitshuffle_tiles(t: usize, src: &[u8], dst: &mut [u8]) {
     #[cfg(all(target_arch = "x86_64", not(petunia_force_scalar)))]
-    if avx512::present() {
+    // Not as a count of elements: a division here changes what the compiler makes
+    // of the kernel, which then takes 6 to 9% longer.
+    if src.len() >= <avx512::Quads as EncodeTiles>::TILE * t && avx512::present() {
         // SAFETY: AVX2, AVX-512F and AVX-512BW support were checked at run
         // time.
         unsafe { avx512::bitshuffle_fused(t, src, dst) };
@@ -260,7 +262,7 @@ fn bitshuffle_tiles(t: usize, src: &[u8], dst: &mut [u8]) {
         unsafe { avx2::bitshuffle_fused(t, src, dst) };
         return;
     }
-    bitshuffle_fused::<Narrow>(t, src, dst);
+    bitshuffle_fused::<Narrow, { 128 * 16 }>(t, src, dst);
 }
 
 /// How a fused bit shuffle turns one 128-element tile's elements into its
@@ -301,10 +303,11 @@ impl EncodeTiles for Narrow {
 /// Fuse byte-shuffle and bit-transpose in 128-element L1-resident tiles for
 /// `2 <= t <= 16`.
 #[inline(always)]
-fn bitshuffle_fused<K: EncodeTiles>(t: usize, src: &[u8], dst: &mut [u8]) {
+fn bitshuffle_fused<K: EncodeTiles, const ROOM: usize>(t: usize, src: &[u8], dst: &mut [u8]) {
     let n = src.len() / t;
     let row = n / 8;
-    let mut tile = [0u8; 512 * 16];
+    const { assert!(ROOM >= K::TILE * 16, "a tile of the widest elements fits") };
+    let mut tile = [0u8; ROOM];
     let tile_bytes = K::TILE * t;
     let mut elem = 0;
     while elem + K::TILE <= n {
@@ -1117,7 +1120,7 @@ mod avx2 {
     /// The CPU has AVX2.
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn bitshuffle_fused(t: usize, src: &[u8], dst: &mut [u8]) {
-        super::bitshuffle_fused::<Wide>(t, src, dst);
+        super::bitshuffle_fused::<Wide, { 128 * 16 }>(t, src, dst);
     }
 
     /// The AVX2 tile moves.
@@ -1236,7 +1239,7 @@ mod avx512 {
     }
 
     /// The AVX-512 tile moves.
-    struct Quads;
+    pub(super) struct Quads;
 
     impl super::EncodeTiles for Quads {
         const TILE: usize = 512;
@@ -1282,7 +1285,7 @@ mod avx512 {
     /// The CPU has AVX2, AVX-512F and AVX-512BW.
     #[target_feature(enable = "avx2,avx512f,avx512bw")]
     pub(super) unsafe fn bitshuffle_fused(t: usize, src: &[u8], dst: &mut [u8]) {
-        super::bitshuffle_fused::<Quads>(t, src, dst);
+        super::bitshuffle_fused::<Quads, { 512 * 16 }>(t, src, dst);
     }
 }
 
@@ -1498,7 +1501,7 @@ mod tests {
     /// past a 32-element step.
     #[test]
     fn wide_and_narrow_kernels_agree() {
-        let groups: &[usize] = if cfg!(miri) { &[16, 17, 20] } else { &[1, 4, 15, 16, 17, 31, 32, 33, 47, 200] };
+        let groups: &[usize] = if cfg!(miri) { &[16, 17, 20] } else { &[1, 4, 15, 16, 17, 31, 32, 33, 47, 63, 64, 65, 200] };
         for t in [2usize, 3, 4, 5, 8, 16] {
             for &g in groups {
                 let n = 8 * g;
@@ -1511,7 +1514,7 @@ mod tests {
                 unshuffle_portable(t, &src, &mut b, 0);
                 assert_eq!(a, b, "unshuffle t {t} n {n}");
                 bitshuffle_direct(t, &src, &mut a);
-                bitshuffle_fused::<Narrow>(t, &src, &mut b);
+                bitshuffle_fused::<Narrow, { 128 * 16 }>(t, &src, &mut b);
                 assert_eq!(a, b, "bitshuffle t {t} n {n}");
                 shuffle(t, &src, &mut a);
                 shuffle_portable(t, &src, &mut b, 0);

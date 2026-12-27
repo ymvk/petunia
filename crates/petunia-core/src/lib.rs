@@ -20,6 +20,9 @@
 //! [`AxisRead`] (`Absent`, `Full`, `Pinned(i)`); reading an index a backend
 //! cannot return yields [`Error::AxisUnreadable`].
 //!
+//! [`Scan::annotations`] reads what has been drawn over the images, where the
+//! format has a place for it. Nothing is read of it before then.
+//!
 //! # Shared pixel machinery
 //!
 //! Four layers sit between a backend and a caller. A resolution layer
@@ -43,6 +46,7 @@ macro_rules! x86_v3_items {
     ($($items:tt)*) => { $($items)* };
 }
 
+pub mod annotation;
 pub mod array;
 pub mod axes;
 pub mod backend;
@@ -82,6 +86,7 @@ pub use container::{
     ChannelDesc, ChannelWindow, ImageDesc, ImageRole,
 };
 pub use error::{Axis, Error, Result};
+pub use annotation::{Annotation, AnnotationGroup, Annotations, Shape};
 pub use array::Array;
 pub use handle::{IccProfile, Image, ImageParts, Scan};
 pub use memory::InMemoryImage;

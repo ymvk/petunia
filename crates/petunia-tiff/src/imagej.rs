@@ -41,6 +41,7 @@ use petunia_core::{
 
 use crate::decode::InnerLevel;
 use crate::pages::{read_pages, read_pages_into};
+use crate::photometric::ColorMap;
 use crate::tiff::{Ifd, TiffReader, tags};
 
 /// What an ImageJ description says about its stack.
@@ -115,6 +116,12 @@ pub(crate) fn channel_descs(reader: &TiffReader, ifd: &Ifd, desc: &Description, 
     {
         display.ranges.push(range);
     }
+    if display.colours.is_empty()
+        && channels == 1
+        && let Some(colour) = display_colour(reader, ifd)
+    {
+        display.colours.push(colour);
+    }
     if display.colours.is_empty() && display.ranges.is_empty() {
         return Vec::new();
     }
@@ -129,6 +136,28 @@ pub(crate) fn channel_descs(reader: &TiffReader, ifd: &Ifd, desc: &Description, 
             active: true,
         })
         .collect()
+}
+
+/// The colour `ifd`'s grey samples are shown in, when it is a palette page
+/// that [`page`] reads as its samples.
+fn display_colour(reader: &TiffReader, ifd: &Ifd) -> Option<[u8; 3]> {
+    let scalar = |tag, default| ifd.get(tag).map_or(Some(default), |e| reader.entry_scalar_u32(e).ok());
+    if scalar(tags::PHOTOMETRIC, 1)? != u32::from(tags::PHOTO_PALETTE) {
+        return None;
+    }
+    let bits = u8::try_from(scalar(tags::BITS_PER_SAMPLE, 8)?).ok().filter(|b| matches!(b, 8 | 16))?;
+    ColorMap::new(&reader.entry_u32(ifd.get(tags::COLOR_MAP)?).ok()?, bits).ok()?.ramp()
+}
+
+/// The decoder of page `ifd` of an ImageJ file.
+///
+/// ImageJ stores a grey 8-bit image shown in a colour as a palette page. Where
+/// the map is a straight ramp from black, the indices are the image and the
+/// colour is only how it is shown, so the page reads as its samples. Any other
+/// palette page reads as RGB.
+pub(crate) fn page(source: &Arc<dyn Source>, reader: &TiffReader, ifd: &Ifd) -> Result<InnerLevel> {
+    let level = InnerLevel::from_ifd(Arc::clone(source), reader, ifd)?;
+    Ok(if level.palette_ramp().is_some() { level.unmapped() } else { level })
 }
 
 /// The hard bounds of `st` samples, or of the display range itself for
@@ -214,7 +243,7 @@ enum Pages {
     /// One IFD per page.
     Ifds(Vec<InnerLevel>),
     /// The first page's IFD, with page `k` its samples `k * stride` bytes on.
-    Contiguous { first: InnerLevel, stride: u64 },
+    Contiguous { first: Box<InnerLevel>, stride: u64 },
 }
 
 impl Pages {
@@ -301,11 +330,11 @@ pub(crate) fn stack(
             "The ImageJ description's channels={c}, slices={z} and frames={t} make {made} images, not the {n} it names; reading each page as its own image"
         ))));
     }
-    let first = InnerLevel::from_ifd(Arc::clone(source), reader, &ifds[0])?;
+    let first = page(source, reader, &ifds[0])?;
     let pages = if ifds.len() as u64 == u64::from(n) {
         let pages = ifds
             .iter()
-            .map(|ifd| InnerLevel::from_ifd(Arc::clone(source), reader, ifd))
+            .map(|ifd| page(source, reader, ifd))
             .collect::<Result<Vec<_>>>()?;
         if let Some(k) = pages.iter().position(|p| !same_kind(p, &first)) {
             return Ok(Err(Note::material(format!(
@@ -317,7 +346,7 @@ pub(crate) fn stack(
         && let Some((start, stride)) = first.contiguous_span()
         && stride.checked_mul(u64::from(n)).and_then(|all| all.checked_add(start)).is_some_and(|end| end <= source.len())
     {
-        Pages::Contiguous { first: first.clone(), stride }
+        Pages::Contiguous { first: Box::new(first.clone()), stride }
     } else {
         return Ok(Err(Note::material(format!(
             "The ImageJ description names {n} images, but the file holds {} page(s) and the rest are not stored after the first; reading each page as its own image",

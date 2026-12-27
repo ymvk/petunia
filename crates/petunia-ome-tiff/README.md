@@ -46,6 +46,10 @@ image.par_tiles(Tiles::native().level(0), |tile| {
 })?;
 ```
 
+A set split over several files opens from any of them, or from its `.companion.ome`, and reads as one. Its files are
+looked for in the folder of the one opened, and opened as they are read. `slide.annotations()` reads the document's
+regions of interest.
+
 `Scan::from_source` opens a file from any `petunia_core::Source`, such as an in-memory buffer.
 
 ## Writing
@@ -80,10 +84,12 @@ writer.write(&slide, "rebuilt.ome.tiff".as_ref(), &opts)?;
 | Area | Supported |
 | --- | --- |
 | Container | Classic TIFF and BigTIFF, both byte orders, tiled and strip layouts, SubIFD and sibling-IFD pyramids |
+| Files | Planes placed by `<TiffData>`, in any order and over several files, metadata in one TIFF of the set or in a companion file |
 | Tile codecs | Uncompressed, LZW, Deflate, PackBits, JPEG, JPEG 2000, WebP, horizontal and floating-point predictors |
 | Pixels | u8, u16, u32, i8, i16, i32, f32, f64, chunky and planar layout |
 | Metadata | OME-XML series, dimension order, physical pixel size, objective magnification, channel names and colours, ICC profile |
 | Axes | Z, C and T per series |
+| Annotations | `<ROI>` points, labels, lines, polylines, polygons, rectangles and ellipses, with transforms, colours and planes |
 | Writing | Tiled BigTIFF with SubIFD levels, uncompressed, LZW and Deflate tiles, copied, rebuilt or single-level pyramids, three metadata tiers, channel names and colours |
 
 ## Dependencies

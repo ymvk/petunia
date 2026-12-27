@@ -64,6 +64,8 @@ pub mod model;
 mod output;
 pub mod reconstruct;
 mod recycle;
+#[cfg(test)]
+mod tests;
 pub mod tile;
 pub mod transform;
 pub mod vlc;

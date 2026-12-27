@@ -125,7 +125,8 @@ fn decode_dc(
         dc = (dc << model_bits) | dc_ref;
     }
     if dc != 0 && r.flag("SIGN_FLAG")? {
-        dc = -dc;
+        // Wraps for the one value, of a crafted stream, that has no opposite.
+        dc = dc.wrapping_neg();
     }
     Ok(dc)
 }
@@ -794,7 +795,7 @@ fn decode_flex(r: &mut BandReader, coeff: &mut i32, flexbits: u32, trim: u32) ->
     } else if flex_ref != 0 && r.flag("SIGN_FLAG")? {
         // A coefficient the highpass band left at zero takes its sign from an
         // explicit flag, which is only present when the refinement is nonzero.
-        -refinement
+        refinement.wrapping_neg()
     } else {
         refinement
     };
@@ -912,7 +913,7 @@ fn refine_lp(r: &mut BandReader, coeff: i32, model_bits: i32) -> Result<i32> {
     } else if coeff < 0 {
         (coeff << model_bits).wrapping_sub(coeff_ref)
     } else if coeff_ref != 0 && r.flag("SIGN_FLAG")? {
-        -coeff_ref
+        coeff_ref.wrapping_neg()
     } else {
         coeff_ref
     })
@@ -1074,6 +1075,27 @@ pub fn mb_lp(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The one value with no opposite, which only crafted streams code, wraps.
+    #[test]
+    fn a_value_of_the_lowest_32_bits_keeps_its_sign() {
+        // A refinement of 1 past 31 trimmed bits, and one of 32 bits, each with
+        // the sign bit set after it.
+        let mut coeff = 0;
+        decode_flex(&mut BandReader::at(&[0b1100_0000; 16], 0), &mut coeff, 1, 31).unwrap();
+        assert_eq!(coeff, i32::MIN);
+        assert_eq!(refine_lp(&mut BandReader::at(&[&[0x80, 0, 0, 0, 0x80][..], &[0; 16]].concat(), 0), 0, 32).unwrap(), i32::MIN);
+        // The code word of the escape, whichever of these it is, then a level of
+        // 4 more bits, all set, and 26 bits of 0: 32 << 26, and a sign.
+        let found = (1..=8).any(|len| {
+            (0..1u128 << len).any(|word| {
+                let rest = (0b1111u128 << 27 | 1) << (128 - len - 35);
+                let bits = (word << (128 - len) | rest).to_be_bytes();
+                decode_dc(&mut BandReader::at(&bits, 0), 26, &mut AdaptiveVlc::init1(), true).unwrap() == i32::MIN
+            })
+        });
+        assert!(found);
+    }
 
     /// Build a reader over a bit string written MSB-first, e.g. "1011".
     fn bits(s: &str) -> Vec<u8> {

@@ -43,34 +43,35 @@ pip install maturin numpy && cd crates/petunia-python && maturin develop --relea
 ## Formats
 
 `petunia` supports reading brightfield, fluorescence, _N_-channel and _XYZCT_
-images all through the same API. Remote reads need the `remote` feature.
+images all through the same API. Annotations are read from SVS, OME-TIFF, CZI
+and DICOM slides. Remote reads need the `remote` feature.
 All formats can be written to `ome.zarr`, `zarr`, or `ome-tiff`.
 
-| Format          | Extensions               | Feature    | Read | Write | Remote |
-| ---             | ---                      | ---        | ---  | ---   | ---    |
-| OME-Zarr        | `.ome.zarr`, `.ozx`      | `ome-zarr` | Yes  | Yes   | Yes    |
-| Zarr v3         | `.zarr`                  | `ome-zarr` | Yes  | Yes   | Yes    |
-| OME-TIFF        | `.ome.tif`, `.ome.tiff`  | `ome-tiff` | Yes  | Yes   | Yes    |
-| ImageJ TIFF     | `.tif`, `.tiff`          | `tiff`     | Yes  | Yes   | Yes    |
-| Philips TIFF    | `.tif`, `.tiff`          | `philips`  | Yes  | No    | Yes    |
-| Trestle TIFF    | `.tif`, `.tiff`          | `trestle`  | Yes  | No    | No     |
-| Huron TIFF      | `.tif`, `.tiff`          | `huron`    | Yes  | No    | Yes    |
-| Ventana BIF     | `.bif`, `.tif`           | `ventana`  | Yes  | No    | Yes    |
-| Akoya qptiff    | `.qptiff`, `.tif`        | `qptiff`   | Yes  | No    | Yes    |
-| Aperio SVS      | `.svs`                   | `svs`      | Yes  | No    | Yes    |
-| Hamamatsu NDPI  | `.ndpi`                  | `ndpi`     | Yes  | No    | Yes    |
-| Hamamatsu VMS   | `.vms`                   | `vms`      | Yes  | No    | No     |
-| Leica SCN       | `.scn`                   | `scn`      | Yes  | No    | Yes    |
-| 3DHistech MIRAX | `.mrxs`                  | `mrxs`     | Yes  | No    | No     |
-| DICOM WSI       | `.dcm`, folder of `.dcm` | `dicom`    | Yes  | No    | No     |
-| Zeiss CZI       | `.czi`                   | `czi`      | Yes  | No    | Yes    |
-| Zeiss ZVI       | `.zvi`                   | `zvi`      | Yes  | No    | Yes    |
-| Olympus VSI     | `.vsi`                   | `vsi`      | Yes  | No    | No     |
-| KFBio           | `.kfb`, `.kfbf`          | `kfbio`    | Yes  | No    | Yes    |
-| Philips iSyntax | `.isyntax`, `.i2syntax`  | `isyntax`  | Yes  | No    | Yes    |
-| TIFF            | `.tif`, `.tiff`          | `tiff`     | Yes  | Yes   | Yes    |
-| JPEG            | `.jpg`, `.jpeg`          | `jpeg`     | Yes  | Yes   | Yes    |
-| PNG             | `.png`                   | `png`      | Yes  | Yes   | Yes    |
+| Format          | Extensions                                | Feature    | Read | Write | Remote |
+| ---             | ---                                       | ---        | ---  | ---   | ---    |
+| OME-Zarr        | `.ome.zarr`, `.ozx`                       | `ome-zarr` | Yes  | Yes   | Yes    |
+| Zarr v3         | `.zarr`                                   | `ome-zarr` | Yes  | Yes   | Yes    |
+| OME-TIFF        | `.ome.tif`, `.ome.tiff`, `.companion.ome` | `ome-tiff` | Yes  | Yes   | Yes    |
+| ImageJ TIFF     | `.tif`, `.tiff`                           | `tiff`     | Yes  | Yes   | Yes    |
+| Philips TIFF    | `.tif`, `.tiff`                           | `philips`  | Yes  | No    | Yes    |
+| Trestle TIFF    | `.tif`, `.tiff`                           | `trestle`  | Yes  | No    | No     |
+| Huron TIFF      | `.tif`, `.tiff`                           | `huron`    | Yes  | No    | Yes    |
+| Ventana BIF     | `.bif`, `.tif`                            | `ventana`  | Yes  | No    | Yes    |
+| Akoya qptiff    | `.qptiff`, `.tif`                         | `qptiff`   | Yes  | No    | Yes    |
+| Aperio SVS      | `.svs`                                    | `svs`      | Yes  | No    | Yes    |
+| Hamamatsu NDPI  | `.ndpi`                                   | `ndpi`     | Yes  | No    | Yes    |
+| Hamamatsu VMS   | `.vms`                                    | `vms`      | Yes  | No    | No     |
+| Leica SCN       | `.scn`                                    | `scn`      | Yes  | No    | Yes    |
+| 3DHistech MIRAX | `.mrxs`                                   | `mrxs`     | Yes  | No    | No     |
+| DICOM WSI       | `.dcm`, folder of `.dcm`                  | `dicom`    | Yes  | No    | No     |
+| Zeiss CZI       | `.czi`                                    | `czi`      | Yes  | No    | Yes    |
+| Zeiss ZVI       | `.zvi`                                    | `zvi`      | Yes  | No    | Yes    |
+| Olympus VSI     | `.vsi`                                    | `vsi`      | Yes  | No    | No     |
+| KFBio           | `.kfb`, `.kfbf`                           | `kfbio`    | Yes  | No    | Yes    |
+| Philips iSyntax | `.isyntax`, `.i2syntax`                   | `isyntax`  | Yes  | No    | Yes    |
+| TIFF            | `.tif`, `.tiff`                           | `tiff`     | Yes  | Yes   | Yes    |
+| JPEG            | `.jpg`, `.jpeg`                           | `jpeg`     | Yes  | Yes   | Yes    |
+| PNG             | `.png`                                    | `png`      | Yes  | Yes   | Yes    |
 
 ## Usage
 
@@ -101,6 +102,13 @@ for image in slide.images() {
 // Read typed metadata, or any raw vendor key
 let meta = slide.metadata();
 println!("{:?} {:?} {:?}", meta.mpp_x(), meta.objective_power(), meta.get("aperio.AppMag"));
+
+// Read what is drawn over the slide, in level 0 pixels of the image each group names
+for group in &slide.annotations()?.groups {
+    for annotation in group.iter() {
+        println!("{:?} {:?} {:?}", annotation.shape(), annotation.label(), annotation.bounds());
+    }
+}
 
 // Supply a pixel size the slide lacks; it is marked as asserted, not measured
 let mut meta = slide.metadata().clone();
@@ -258,7 +266,7 @@ See [petunia-python](crates/petunia-python) for the full Python API.
 
 petunia is a Cargo workspace with one crate per format, plus the shared core,
 codecs, CLI and Python bindings, and each crate has its own README. It is
-tested by 1,839 tests across a set of real and synthetic images covering
+tested by 1,937 tests across a set of real and synthetic images covering
 every supported format, along with many hours of fuzzing. The unsafe code, the
 SIMD kernels, and codec inner loops in petunia-kernels, petunia-jpeg,
 petunia-jpeg2000 and petunia-zstd, are also checked under Miri on both the

@@ -44,7 +44,11 @@
 //!
 //! # Limitations
 //!
-//! - Palette photometric interpretation is unsupported.
+//! - A palette page reads as RGB when its indices are 8 or 16 bits. In an
+//!   ImageJ file, a page whose colour map ramps straight from black to one
+//!   colour is a grey image shown in that colour, and reads as its samples.
+//! - Only RGB, and YCbCr that an image codec converts, reads as colour. CMYK,
+//!   CIELab and other samples read as the channels the file stores.
 //! - A JPEG 2000 tile reads as the components its codestream holds, with no
 //!   colour transform applied from the compression code.
 //! - OME-XML in a bare `.tiff` is ignored: the file is read structurally, so

@@ -365,6 +365,27 @@ struct Stretch {
     blocks: usize,
 }
 
+/// The stretches of `len` bits each from bit `from` on that lie before `end`,
+/// and how many there are, at least one. Each goes [`OVERLAP`] bits into the
+/// next, for its lane to meet the next one's, and the last stops where the next
+/// would start or at `end`.
+fn stretches(from: u64, end: u64, len: u64) -> ([Stretch; LANES], usize) {
+    let mut s = [Stretch { start: 0, stop: 0, blocks: BLOCKS }; LANES];
+    let mut n = 0;
+    for i in 0..LANES as u64 {
+        // Any bit would do; a whole byte is as good as another.
+        let start = if i == 0 { from } else { (from + i * len) & !7 };
+        if i > 0 && start + 512 > end {
+            break;
+        }
+        s[n].start = start;
+        s[n].stop = (from + (i + 1) * len + OVERLAP).min(end);
+        n += 1;
+    }
+    s[n - 1].stop = (from + n as u64 * len).min(end);
+    (s, n)
+}
+
 /// The DC and AC tables of a block of the MCU.
 pub(crate) type Pair = (Arc<HuffTable>, Arc<HuffTable>);
 
@@ -573,19 +594,7 @@ impl Lanes {
         }
         let aim = self.aim.min(most.div_ceil(LANES)) as f32;
         let len = ((aim * self.bits_per_block) as u64).max(256);
-        let mut s = [Stretch { start: 0, stop: 0, blocks: BLOCKS }; LANES];
-        let mut n = 0;
-        for i in 0..LANES as u64 {
-            // Any bit would do; a whole byte is as good as another.
-            let start = if i == 0 { from } else { (from + i * len) & !7 };
-            if i > 0 && start + 512 > end {
-                break;
-            }
-            s[n].start = start;
-            s[n].stop = (from + (i + 1) * len + OVERLAP).min(end);
-            n += 1;
-        }
-        s[n - 1].stop -= OVERLAP.min(s[n - 1].stop - s[n - 1].start);
+        let (s, n) = stretches(from, end, len);
         self.run(iv.bytes(), &s[..n], true);
         // From block `b` of lane `r` to where it meets the next lane, and on
         // from there.
@@ -1115,6 +1124,26 @@ mod tests {
         }
         assert!(10 * got > 7 * all, "{got} of {all} blocks");
         assert!(cfg!(miri) || dense > 25, "{dense}");
+    }
+
+    #[test]
+    fn stretches_cover_the_bits_up_to_the_end() {
+        for len in [256u64, 3_000, 40_001] {
+            for from in [0u64, 5, 777] {
+                for room in (512..5 * len + 2 * OVERLAP).step_by(97) {
+                    let end = from + room;
+                    let (s, n) = stretches(from, end, len);
+                    let what = format!("{room} bits by {len} from {from}");
+                    assert_eq!(s[0].start, from, "{what}");
+                    for w in s[..n].windows(2) {
+                        assert!(w[0].stop > w[1].start && w[1].start > w[0].start, "{what}");
+                    }
+                    // The last lane has all that is left of its share.
+                    assert_eq!(s[n - 1].stop, (from + n as u64 * len).min(end), "{what}");
+                    assert!(n == LANES || end < s[n - 1].start + len + 520, "{what}");
+                }
+            }
+        }
     }
 
     #[test]

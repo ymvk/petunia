@@ -214,17 +214,21 @@ fn decode_preview(bytes: &[u8], p: &Preview) -> Result<Array> {
     let channels = u32::from(p.samples.max(1));
     match p.compression {
         ifd::COMPRESSION_NONE => {
-            let mut data =
-                Vec::with_capacity(p.width as usize * p.height as usize * channels as usize);
+            let want = (p.width as usize)
+                .checked_mul(p.height as usize)
+                .and_then(|n| n.checked_mul(channels as usize * sample_type.bytes()))
+                .ok_or_else(|| Error::InvalidFormat(format!("VSI: a {}x{} preview", p.width, p.height)))?;
+            // The header may claim any size, and the strips hold no more than
+            // the file.
+            let mut data = Vec::with_capacity(want.min(bytes.len()));
             for &(off, len) in &p.strips {
+                if data.len() >= want {
+                    break;
+                }
                 let (off, len) = (off as usize, len as usize);
                 let end = off.saturating_add(len).min(bytes.len());
                 data.extend_from_slice(bytes.get(off..end).unwrap_or(&[]));
             }
-            let want = p.width as usize
-                * p.height as usize
-                * channels as usize
-                * sample_type.bytes();
             if data.len() < want {
                 return Err(Error::InvalidFormat(format!(
                     "VSI: uncompressed preview holds {} bytes, needs {want}",
@@ -308,7 +312,7 @@ fn decode_tile(
 /// The codestream is self-describing, so this checks it against what the
 /// container said rather than trusting either alone.
 fn decode_j2k(bytes: &[u8], sample_type: SampleType, w: u32, h: u32) -> Result<Array> {
-    let wide = sample_type == SampleType::U16;
+    let wide = sample_type != SampleType::U8;
     let mut tile = petunia_codec::jpeg2000::decode_tile(bytes, wide, w, h)?;
     // The corpus encodes with `MCT = 1`, so the decoder has already run the
     // inverse ICT and the samples are RGB. A stream that left it off is
@@ -359,8 +363,13 @@ fn ets_pixel_model(ets: &Ets) -> Result<(SampleType, u32)> {
             "VSI: .ets tile mixes component bit depths".into(),
         ));
     }
+    let signed = header.siz.components[0].is_signed();
+    if header.siz.components.iter().any(|c| c.is_signed() != signed) {
+        return Err(Error::UnsupportedFormat("VSI: .ets tile mixes signed and unsigned components".into()));
+    }
     let sample_type = match depth {
         1..=8 => SampleType::U8,
+        9..=16 if signed => SampleType::I16,
         9..=16 => SampleType::U16,
         d => {
             return Err(Error::UnsupportedFormat(format!(
@@ -993,6 +1002,27 @@ impl VsiLevel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A preview may claim any size. One its strips do not fill is an error,
+    /// with no memory set aside for the claim.
+    #[test]
+    fn a_preview_larger_than_its_strips_is_an_error() {
+        let bytes: Vec<u8> = (0..12).collect();
+        let preview = |width, height, strips| Preview {
+            width,
+            height,
+            samples: 3,
+            bits: 8,
+            compression: ifd::COMPRESSION_NONE,
+            photometric: 2,
+            strips,
+        };
+        let whole = decode_preview(&bytes, &preview(2, 2, vec![(0, 6), (6, 6)])).unwrap();
+        assert_eq!(whole.as_slice(), bytes);
+        for (w, h) in [(2, 3), (1 << 20, 1 << 20), (u32::MAX, u32::MAX)] {
+            assert!(decode_preview(&bytes, &preview(w, h, vec![(0, 12)])).is_err(), "{w}x{h}");
+        }
+    }
 
     #[test]
     fn ets_path_is_built_from_the_file_name() {

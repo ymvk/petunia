@@ -88,6 +88,7 @@ pub const PHOTO_MINISWHITE: u16 = 0;
 pub const PHOTO_MINISBLACK: u16 = 1;
 pub const PHOTO_RGB: u16 = 2;
 pub const PHOTO_PALETTE: u16 = 3;
+pub const PHOTO_CMYK: u16 = 5;
 pub const PHOTO_YCBCR: u16 = 6;
 
 // --- Predictor sub-values (tag 317) ---
