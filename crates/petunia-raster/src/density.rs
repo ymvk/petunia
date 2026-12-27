@@ -32,7 +32,7 @@ impl Density {
     /// Micrometres per pixel along one axis, when plausible.
     fn mpp(self, pixels_per_unit: f64) -> Option<f64> {
         (pixels_per_unit > 0.0)
-            .then(|| self.um_per_unit / pixels_per_unit)
+            .then_some(self.um_per_unit / pixels_per_unit)
             .filter(|mpp| PLAUSIBLE_MPP.contains(mpp))
     }
 }

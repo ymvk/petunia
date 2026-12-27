@@ -725,11 +725,11 @@ mod tests {
             std::fs::write(dir.join(file), b"x").unwrap();
         }
         let set = dir.join("set");
-        let found = |name: &str| sibling(&set, name).map(|p| p.strip_prefix(&dir).unwrap().to_string_lossy().into_owned());
-        assert_eq!(found("a b.tif").as_deref(), Some("set/a b.tif"));
-        assert_eq!(found("more/c.tif").as_deref(), Some("set/more/c.tif"));
+        let found = |name: &str| sibling(&set, name).map(|p| p.strip_prefix(&dir).unwrap().to_path_buf());
+        assert_eq!(found("a b.tif").as_deref(), Some(Path::new("set/a b.tif")));
+        assert_eq!(found("more/c.tif").as_deref(), Some(Path::new("set/more/c.tif")));
         for elsewhere in ["C:\\scans\\a b.tif", "/data/scans/a b.tif", "../set/a b.tif"] {
-            assert_eq!(found(elsewhere).as_deref(), Some("set/a b.tif"), "{elsewhere}");
+            assert_eq!(found(elsewhere).as_deref(), Some(Path::new("set/a b.tif")), "{elsewhere}");
         }
         for none in ["../outside.tif", "outside.tif", "more", "", ".", "..", "/"] {
             assert_eq!(found(none), None, "{none:?}");
