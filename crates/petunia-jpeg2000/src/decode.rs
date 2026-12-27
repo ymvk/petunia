@@ -1138,7 +1138,10 @@ impl Level16 {
         if comps.iter().all(|c| c.bit_depth == 16 && !c.is_signed) {
             return Some(Level16::Full);
         }
-        comps.iter().all(|c| c.bit_depth <= 16).then(|| Level16::Own(comps.iter().map(Level::of).collect()))
+        // A closure, not `Level::of` itself: in the x86-64-v3 copy that carries
+        // the target features, and such a function is no `Fn`.
+        #[allow(clippy::redundant_closure)]
+        comps.iter().all(|c| c.bit_depth <= 16).then(|| Level16::Own(comps.iter().map(|c| Level::of(c)).collect()))
     }
 }
 
@@ -1159,7 +1162,6 @@ fn wide_rows_u16<'o>(
 }
 
 /// [`wide_rows_u16`] with component `c`'s step `step(c)`.
-#[inline(always)]
 fn put_rows_u16<'o, F: Fn(i32) -> u16>(
     sources: &mut [RowSource<'_>],
     step: impl Fn(usize) -> F,
