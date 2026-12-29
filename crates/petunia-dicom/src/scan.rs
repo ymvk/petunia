@@ -1082,6 +1082,7 @@ impl DicomLevel {
         let hints = self.hints();
         let into = codec::decodes_into(&hints, bpp);
         let whole = LevelRect::new(0, 0, self.info.tile_width, self.info.tile_height);
+        self.frames.place(jobs.iter().map(|job| job.unit))?;
         schedule::run_into(canvas, jobs, |job, dst| {
             // A frame read whole and not already cached is decoded for this
             // read alone, a JPEG one straight into the region. A frame read in

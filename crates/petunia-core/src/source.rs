@@ -396,6 +396,18 @@ impl<'a> HeaderWalk<'a> {
         HeaderWalk { source, path, mapped: Mapped::Untried, last: None, run: 0 }
     }
 
+    /// Whether several threads, each with a walk of its own, read the headers
+    /// of one file sooner than one does, for headers about `stride` bytes
+    /// apart.
+    ///
+    /// macOS lets the small reads of one file through one at a time, and
+    /// eight threads took nearly twice as long as one over 3,304 headers 82 KB
+    /// apart. Headers near each other come through the map, whose faults don't
+    /// wait for each other.
+    pub fn splits(stride: u64) -> bool {
+        !cfg!(target_os = "macos") || stride <= Self::NEAR
+    }
+
     /// Fill `buf` with the bytes at `offset`.
     ///
     /// # Errors

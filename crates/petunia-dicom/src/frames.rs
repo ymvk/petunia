@@ -45,9 +45,9 @@
 //! entry per frame, frames are placed by it and each frame's items are
 //! checked when the frame is read, so the open walks none of the stream. Real
 //! encoders routinely write the table empty or zero-filled, and then the
-//! stream is walked once, by the first read of one of its frames, the table is
-//! checked against the fragments rather than trusted, and the fragment count
-//! against `NumberOfFrames` is the fallback.
+//! stream is walked once, on the threads of the first read of one of its
+//! frames. The table is checked against the fragments rather than trusted, and
+//! the fragment count against `NumberOfFrames` is the fallback.
 //!
 //! # Concatenation
 //!
@@ -64,7 +64,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use petunia_core::Source;
-use petunia_core::source::OffsetTable;
+use petunia_core::concurrency::shared_parallelism;
+use petunia_core::source::{HeaderWalk, OffsetTable};
 
 use crate::error::{Error, Result};
 use crate::parser::{self, Dataset, ElementData, FrameRange};
@@ -164,10 +165,20 @@ impl FramePart {
         // headers one at a time, since copying the stream would read every
         // frame. Headers of small frames, close together, come through a
         // window of a memory map and the rest through positioned reads
-        // ([`petunia_core::source::HeaderWalk`]).
+        // ([`HeaderWalk`]). The threads of the read share the stream, since
+        // none of them has anything else to do before the frames are placed.
+        // In a walk over a level the threads that come later only wait. More
+        // threads in their place made that walk no faster and took memory.
         let fragments = if self.source.is_local() && self.source.as_contiguous().is_none() {
-            let mut headers = petunia_core::source::HeaderWalk::new(&*self.source, path.as_deref());
-            parser::fragments_in(self.source.len(), base as u64, |at, buf| headers.read_at(at, buf))?
+            let (len, base) = (self.source.len(), base as u64);
+            let reader = || {
+                let mut headers = HeaderWalk::new(&*self.source, path.as_deref());
+                move |at: u64, buf: &mut [u8]| headers.read_at(at, buf)
+            };
+            let search = |at: u64, buf: &mut [u8]| self.source.read_at(at, buf);
+            let stride = len.saturating_sub(base) / self.n_frames.max(1) as u64;
+            let threads = if HeaderWalk::splits(stride) { shared_parallelism() } else { 1 };
+            parser::fragments_in_parts(len, base, self.n_frames, threads, reader, search)?
         } else {
             let at = base as u64;
             let stream = self.source.range(at, self.source.len().saturating_sub(at) as usize)?;
@@ -533,6 +544,24 @@ impl FrameTable {
     pub fn with_bytes<R>(&self, idx: usize, f: impl FnOnce(&[u8]) -> Result<R>) -> Result<R> {
         let part = self.part_for(idx)?;
         part.with_bytes(idx - part.first_frame, f)
+    }
+
+    /// Walk the fragment streams that place `frames`, those that no read has
+    /// walked yet.
+    ///
+    /// A read of several frames calls it before it hands them out. The threads
+    /// that take one would otherwise sleep while the first of them walks, and
+    /// then start to decode on processors that have slowed down meanwhile.
+    ///
+    /// # Errors
+    ///
+    /// The error [`FrameTable::with_bytes`] gives for the first frame that
+    /// cannot be placed.
+    pub fn place(&self, frames: impl IntoIterator<Item = usize>) -> Result<()> {
+        for idx in frames {
+            self.part_for(idx)?.layout()?;
+        }
+        Ok(())
     }
 
     fn part_for(&self, idx: usize) -> Result<&FramePart> {
@@ -1023,6 +1052,57 @@ mod tests {
             matches!(err, Error::UnsupportedFormat(_)),
             "expected a clean refusal, got {err:?}"
         );
+    }
+
+    /// A file of `n` frames of one item each and no offset table, the bytes
+    /// of the frames, and the part that describes it.
+    fn untabled(n: usize, tag: &str) -> (PathBuf, Vec<Vec<u8>>, ElementData) {
+        let mut bytes = vec![7u8; 50];
+        let frames: Vec<Vec<u8>> = (0..n).map(|i| (0..20 + i * 37 % 900).map(|k| (k * 31 + i) as u8).collect()).collect();
+        for frame in &frames {
+            bytes.extend([0xFE, 0xFF, 0x00, 0xE0]);
+            bytes.extend((frame.len() as u32).to_le_bytes());
+            bytes.extend(frame);
+        }
+        bytes.extend([0xFE, 0xFF, 0xDD, 0xE0, 0, 0, 0, 0]);
+        let path = std::env::temp_dir().join(format!("petunia-dicom-{tag}-{}.bin", std::process::id()));
+        std::fs::write(&path, &bytes).unwrap();
+        let data = ElementData::Encapsulated { fragments: None, basic_offset_table: Vec::new(), fragments_base: 50 };
+        (path, frames, data)
+    }
+
+    fn table(path: &std::path::Path, data: &ElementData, n_frames: usize) -> FrameTable {
+        let source = petunia_core::source::open_file(path).unwrap();
+        let spec = PartSpec { source, path: Some(path.into()), pixel_data: data, first_frame: 0, n_frames, frame_size: 0 };
+        FrameTable::build(vec![spec]).unwrap()
+    }
+
+    #[test]
+    fn frames_without_a_table_are_placed_alike_on_any_threads() {
+        use petunia_core::concurrency::{as_walk_worker, pin};
+        let (path, frames, data) = untabled(1000, "placed");
+        for threads in [1, 2, 8] {
+            // Placed for a read, before its frames are handed out.
+            let read = table(&path, &data, frames.len());
+            pin(threads, || read.place([3, 999, 4])).unwrap();
+            // Placed by whichever thread of a walk comes first.
+            let walk = table(&path, &data, frames.len());
+            petunia_kernels::pool::for_units(frames.len(), threads, |i| {
+                as_walk_worker(1, threads, || assert_eq!(&*walk.bytes(i).unwrap(), frames[i], "frame {i}"));
+            });
+            for (i, frame) in frames.iter().enumerate() {
+                let same = read.with_bytes(i, |bytes| Ok(bytes == &frame[..])).unwrap();
+                assert!(same, "frame {i} on {threads} threads");
+            }
+            assert!(read.place([1000]).is_err(), "a frame past the last is refused");
+        }
+        // The stream holds another count of items than the frames declared.
+        for threads in [1, 8] {
+            let wrong = table(&path, &data, frames.len() - 1);
+            let place = pin(threads, || wrong.place([0]).unwrap_err().to_string());
+            assert_eq!(place, wrong.bytes(0).unwrap_err().to_string());
+        }
+        std::fs::remove_file(&path).ok();
     }
 
     #[test]

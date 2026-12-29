@@ -904,22 +904,33 @@ pub(crate) fn fragments_in(
     base: u64,
     mut read_at: impl FnMut(u64, &mut [u8]) -> Result<()>,
 ) -> Result<Vec<FrameRange>> {
+    let mut fragments = Vec::new();
+    walk_headers(len, base, u64::MAX, &mut fragments, &mut read_at)?;
+    Ok(fragments)
+}
+
+/// Walk item headers from `pos` until one starts at `until` or past it, or
+/// the sequence delimiter, and add their values' ranges to `fragments`.
+/// Returns where the walk stands, or `None` past the delimiter.
+fn walk_headers(
+    len: u64,
+    mut pos: u64,
+    until: u64,
+    fragments: &mut Vec<FrameRange>,
+    read_at: &mut impl FnMut(u64, &mut [u8]) -> Result<()>,
+) -> Result<Option<u64>> {
     let truncated = |at: u64, n: u64| {
         Error::InvalidFormat(format!("DICOM truncated: tried to read {n} bytes at {at} of {len} bytes total"))
     };
-    let mut fragments = Vec::new();
-    let mut pos = base;
-    loop {
+    while pos < until {
         if pos.checked_add(8).is_none_or(|end| end > len) {
             return Err(truncated(pos, 8));
         }
         let mut head = [0u8; 8];
         read_at(pos, &mut head)?;
-        let group = u16::from_le_bytes([head[0], head[1]]);
-        let element = u16::from_le_bytes([head[2], head[3]]);
-        let length = u64::from(u32::from_le_bytes([head[4], head[5], head[6], head[7]]));
-        match ((group as u32) << 16) | element as u32 {
-            TAG_SEQ_DELIMITATION => break,
+        let (tag, length) = item_head(head);
+        match tag {
+            TAG_SEQ_DELIMITATION => return Ok(None),
             TAG_ITEM => {
                 let offset = pos + 8;
                 if offset + length > len {
@@ -931,12 +942,137 @@ pub(crate) fn fragments_in(
             _ => {
                 return Err(Error::InvalidFormat(format!(
                     "encapsulated PixelData expected Item / Delim, \
-                     got ({group:04X},{element:04X})"
+                     got ({:04X},{:04X})",
+                    tag >> 16,
+                    tag & 0xFFFF
                 )));
             }
         }
     }
+    Ok(Some(pos))
+}
+
+/// The tag and the value length an item's 8-byte header holds.
+fn item_head(head: [u8; 8]) -> (Tag, u64) {
+    let [g0, g1, e0, e1, l0, l1, l2, l3] = head;
+    let tag = u32::from(u16::from_le_bytes([g0, g1])) << 16 | u32::from(u16::from_le_bytes([e0, e1]));
+    (tag, u64::from(u32::from_le_bytes([l0, l1, l2, l3])))
+}
+
+/// The fewest items a part of [`fragments_in_parts`] is made for. Finding a
+/// part's first item reads about half an item's value, which takes as long as
+/// ten or so headers, and a sleeping thread takes some fifty to wake.
+const ITEMS_PER_PART: usize = 64;
+
+/// How far into a part its first item is looked for, in items of the stream's
+/// average length, and in bytes at least. A stream that holds fewer items than
+/// its file claims would otherwise be read whole for nothing.
+const SEARCH_ITEMS: u64 = 16;
+const SEARCH_BYTES: u64 = 64 << 10;
+
+/// [`fragments_in`] on up to `budget` threads, for a stream of about `items`
+/// items. `reader` makes a `read_at` for one thread, and `search` reads the
+/// longer runs of bytes that a part's first item is looked for in.
+///
+/// Each header only says where the next one is, so the stream is cut into
+/// parts of equal length, and each part's thread looks for the first item that
+/// starts in it and walks from there to the next part. Bytes inside a value
+/// may look like an item. So a part counts only when the walk of the part
+/// before it, which began at the first item of the stream, ended where the
+/// part begins. From the first place where that fails, the stream is walked on
+/// this thread, and the fragments and the errors are those of the one walk.
+pub(crate) fn fragments_in_parts<R: FnMut(u64, &mut [u8]) -> Result<()>>(
+    len: u64,
+    base: u64,
+    items: usize,
+    budget: usize,
+    reader: impl Fn() -> R + Sync,
+    search: impl Fn(u64, &mut [u8]) -> Result<()> + Sync,
+) -> Result<Vec<FrameRange>> {
+    let parts = budget.min(items / ITEMS_PER_PART);
+    if parts < 2 || base >= len {
+        return fragments_in(len, base, reader());
+    }
+    let bound = |i: usize| if i == parts { len } else { base + (len - base) / parts as u64 * i as u64 };
+    let far = ((len - base) / items as u64 * SEARCH_ITEMS).max(SEARCH_BYTES);
+    let walks = petunia_kernels::pool::map_units(parts, budget, |i| {
+        let (from, until) = (bound(i), bound(i + 1));
+        let start = if i == 0 { base } else { first_item(len, from, until.min(from + far), &search)? };
+        let mut fragments = Vec::new();
+        let end = walk_headers(len, start, until, &mut fragments, &mut reader()).ok()?;
+        Some((start, end, fragments))
+    });
+    let mut fragments = Vec::with_capacity(walks.iter().flatten().map(|w| w.2.len()).sum());
+    let mut pos = base;
+    for (start, end, part) in walks.into_iter().flatten() {
+        // A value longer than a part may hold what looked like items of it.
+        if start < pos {
+            continue;
+        }
+        if start > pos {
+            break;
+        }
+        fragments.extend_from_slice(&part);
+        match end {
+            Some(at) => pos = at,
+            None => return Ok(fragments),
+        }
+    }
+    walk_headers(len, pos, u64::MAX, &mut fragments, &mut reader())?;
     Ok(fragments)
+}
+
+/// Where the first item that starts in `from..until` seems to be. Its header
+/// has to hold a length that ends at another item or at the delimiter.
+fn first_item(
+    len: u64,
+    from: u64,
+    until: u64,
+    read_at: &impl Fn(u64, &mut [u8]) -> Result<()>,
+) -> Option<u64> {
+    const MARK: [u8; 4] = [0xFE, 0xFF, 0x00, 0xE0];
+    let mut buf = [0u8; 16 << 10];
+    let mut at = from;
+    while at < until {
+        let n = (len - at).min(buf.len() as u64) as usize;
+        if n < 8 {
+            return None;
+        }
+        let bytes = &mut buf[..n];
+        read_at(at, bytes).ok()?;
+        // The last seven bytes are too few for a header and are read again.
+        let mut i = 0;
+        while i + 8 <= n {
+            // Values rarely hold the mark's first byte, so a run without one
+            // is stepped over whole.
+            if let Some(run) = bytes[i..].first_chunk::<32>()
+                && !run.iter().fold(false, |any, &b| any | (b == MARK[0]))
+            {
+                i += 32;
+                continue;
+            }
+            let stop = (i + 32).min(n - 7);
+            while i < stop {
+                if bytes[i..i + 4] == MARK && at + (i as u64) < until {
+                    let head: [u8; 8] = bytes[i..i + 8].try_into().expect("eight bytes");
+                    let next = at + i as u64 + 8 + item_head(head).1;
+                    let mut after = [0u8; 8];
+                    if next + 8 <= len
+                        && read_at(next, &mut after).is_ok()
+                        && matches!(item_head(after).0, TAG_ITEM | TAG_SEQ_DELIMITATION)
+                    {
+                        return Some(at + i as u64);
+                    }
+                }
+                i += 1;
+            }
+        }
+        if at + n as u64 == len {
+            return None;
+        }
+        at += (n - 7) as u64;
+    }
+    None
 }
 
 // ---------- Cursor + value decoders -------------------------------
@@ -1356,5 +1492,86 @@ mod tests {
             assert!(fragments_at(&bytes[16..], 16).is_err());
             assert!(walked_from_source(&bytes, 16).is_err());
         }
+    }
+
+    /// Streams drawn at random, whose values are full of bytes that look like
+    /// items, delimiters and whole runs of both, some cut short or damaged,
+    /// give the same fragments and the same errors in parts as in one walk.
+    #[test]
+    fn a_stream_walked_in_parts_is_the_stream_walked_once() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut draw = move |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let rounds = 1500;
+        let (mut walked, mut refused, mut split) = (0, 0, 0);
+        for round in 0..rounds {
+            let mut bytes = vec![0xAA; draw(40) as usize];
+            let base = bytes.len() as u64;
+            let items = draw(60) as usize;
+            for _ in 0..items {
+                let mut value = Vec::new();
+                let size = [draw(8), draw(60), draw(900), draw(40_000)][draw(4) as usize] as usize;
+                while value.len() < size {
+                    match draw(6) {
+                        0 => value.extend(el(0xFFFE, 0xE000, draw(300) as u32, &[])),
+                        1 => value.extend(el(0xFFFE, 0xE0DD, 0, &[])),
+                        2 => {
+                            // A run of items that hold together.
+                            for _ in 0..draw(6) {
+                                let n = draw(50) as usize;
+                                value.extend(el(0xFFFE, 0xE000, n as u32, &vec![1; n]));
+                            }
+                        }
+                        3 => value.extend([0xFE; 5]),
+                        _ => value.extend((0..draw(200)).map(|k| k as u8)),
+                    }
+                }
+                bytes.extend(el(0xFFFE, 0xE000, value.len() as u32, &value));
+            }
+            match draw(8) {
+                0 => {}
+                1 => bytes.extend(el(0xFFFE, 0xE00D, 0, &[])),
+                _ => bytes.extend(el(0xFFFE, 0xE0DD, 0, &[])),
+            }
+            match draw(8) {
+                0 => bytes.truncate(bytes.len() - draw(bytes.len() as u64 + 1) as usize),
+                1 if !bytes.is_empty() => {
+                    let at = draw(bytes.len() as u64) as usize;
+                    bytes[at] ^= 1 << draw(8);
+                }
+                2 => bytes.extend(el(0xFFFE, 0xE000, 4, &[1; 4])),
+                _ => {}
+            }
+            let read = |at: u64, buf: &mut [u8]| {
+                buf.copy_from_slice(&bytes[at as usize..at as usize + buf.len()]);
+                Ok(())
+            };
+            let len = bytes.len() as u64;
+            let base = base.min(len);
+            let want = fragments_in(len, base, read);
+            // The count a file claims may be anything.
+            let claimed = [10_000, usize::MAX][draw(2) as usize];
+            for budget in [2, 3, 8, 31] {
+                let got = fragments_in_parts(len, base, claimed, budget, || read, read);
+                match (&want, &got) {
+                    (Ok(want), Ok(got)) => {
+                        let ranges = |f: &[FrameRange]| f.iter().map(|r| (r.offset, r.length)).collect::<Vec<_>>();
+                        assert_eq!(ranges(got), ranges(want), "round {round} budget {budget}");
+                        walked += 1;
+                        split += usize::from(want.len() > 1);
+                    }
+                    (Err(want), Err(got)) => {
+                        assert_eq!(got.to_string(), want.to_string(), "round {round} budget {budget}");
+                        refused += 1;
+                    }
+                    _ => panic!("round {round} budget {budget}: {want:?} and {got:?}"),
+                }
+            }
+        }
+        assert!(walked > rounds && refused > rounds / 4 && split > rounds, "{walked} {refused} {split}");
     }
 }
