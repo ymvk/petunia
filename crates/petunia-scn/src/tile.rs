@@ -316,12 +316,9 @@ impl TileReader {
             petunia_codec::jpeg::Channels::Luma
         };
         let tables = self.jpeg_tables.as_deref().unwrap_or_default();
-        // The threads a read's tiles leave over go to the tile's own bands.
-        let spare = petunia_core::concurrency::inner_parallelism();
         let (w, h) = with_range(&*self.source, offset, count, |raw| {
             petunia_codec::jpeg::Jpeg::new(raw, channels, self.tile_width.max(self.tile_height) as usize)
                 .tables(tables)
-                .threads(spare)
                 .decode_rect(src, dst)
                 .map_err(|e| Error::InvalidFormat(format!("SCN tile JPEG decode failed: {e}")))
         })?;
@@ -399,9 +396,7 @@ impl TileReader {
         } else {
             petunia_codec::jpeg::Channels::Luma
         };
-        // The threads a read's tiles leave over go to the tile's own bands.
-        let spare = petunia_core::concurrency::inner_parallelism();
-        let img = petunia_codec::jpeg::Jpeg::new(bytes, channels, self.tile_width.max(self.tile_height) as usize).tables(tables).threads(spare).decode().map_err(|e| {
+        let img = petunia_codec::jpeg::Jpeg::new(bytes, channels, self.tile_width.max(self.tile_height) as usize).tables(tables).decode().map_err(|e| {
             Error::InvalidFormat(format!("SCN tile JPEG decode failed: {e}"))
         })?;
         let dec_w = img.width();

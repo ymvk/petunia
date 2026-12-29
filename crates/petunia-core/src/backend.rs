@@ -108,6 +108,15 @@ impl LevelInfo {
         (self.tile_cols(), self.tile_rows())
     }
 
+    /// The tiles of the codec-native grid that `rect` touches.
+    pub fn tiles_under(&self, rect: LevelRect) -> usize {
+        if rect.is_empty() {
+            return 0;
+        }
+        let across = |from: u32, to: u32, tile: u32| (to.div_ceil(tile.max(1)) - from / tile.max(1)) as usize;
+        across(rect.x0, rect.x1, self.tile_width) * across(rect.y0, rect.y1, self.tile_height)
+    }
+
     /// Total tiles in the codec-native grid.
     pub fn tile_count(&self) -> u64 {
         self.tile_cols() as u64 * self.tile_rows() as u64

@@ -137,6 +137,51 @@ impl Sink<'_> {
         }
     }
 
+    /// The part of the sink that takes rows `[y0, y1)`, which are among its own.
+    pub(crate) fn between(&mut self, y0: usize, y1: usize) -> Sink<'_> {
+        let rows = y0 - self.y0..y1 - self.y0;
+        let rows = match &mut self.rows {
+            Rows::Strided { out, stride } => {
+                let end = (rows.end * *stride).min(out.len());
+                Rows::Strided { out: &mut out[rows.start * *stride..end], stride: *stride }
+            }
+            Rows::Each(each) => Rows::Each(each[rows].iter_mut().map(|r| &mut **r).collect()),
+        };
+        Sink { rows, x0: self.x0, x1: self.x1, y0, y1, shift: self.shift }
+    }
+
+    /// The sink cut before each of the rows `cuts`, which are among its own and
+    /// in order.
+    pub(crate) fn split(&mut self, cuts: &[usize]) -> Vec<Sink<'_>> {
+        let (x0, x1, shift, first) = (self.x0, self.x1, self.shift, self.y0);
+        let ends = cuts.iter().copied().chain([self.y1]);
+        let mut y0 = first;
+        let mut bands = Vec::with_capacity(cuts.len() + 1);
+        match &mut self.rows {
+            Rows::Strided { out, stride } => {
+                let mut rest = &mut **out;
+                for y1 in ends {
+                    let n = ((y1 - y0) * *stride).min(rest.len());
+                    let (out, more) = std::mem::take(&mut rest).split_at_mut(n);
+                    rest = more;
+                    bands.push(Sink { rows: Rows::Strided { out, stride: *stride }, x0, x1, y0, y1, shift });
+                    y0 = y1;
+                }
+            }
+            Rows::Each(each) => {
+                let mut rest = &mut each[..];
+                for y1 in ends {
+                    let (rows, more) = std::mem::take(&mut rest).split_at_mut(y1 - y0);
+                    rest = more;
+                    let rows = Rows::Each(rows.iter_mut().map(|r| &mut **r).collect());
+                    bands.push(Sink { rows, x0, x1, y0, y1, shift });
+                    y0 = y1;
+                }
+            }
+        }
+        bands
+    }
+
     /// Fill rows `[from, y1)` of the window with mid-grey, the lenient answer
     /// to a stream that stops early.
     pub(crate) fn gray_from(&mut self, from: usize, nch: usize) {
@@ -363,6 +408,25 @@ impl Planes {
         (y0 / self.mcu_h).saturating_sub(usize::from(self.defer > 0))
     }
 
+    /// The output rows an MCU row makes.
+    pub(crate) fn mcu_h(&self) -> usize {
+        self.mcu_h
+    }
+
+    /// Whether output rows read the MCU rows beside their own, being smoothed
+    /// down the frame.
+    pub(crate) fn smoothed(&self) -> bool {
+        self.defer > 0
+    }
+
+    /// The block columns `[first, last)` of component `c` that the output reads
+    /// of an MCU row, or none. One `outside` the output's rows gives it only
+    /// what is smoothed.
+    pub(crate) fn wanted(&self, c: usize, outside: bool) -> (usize, usize) {
+        let p = &self.comps[c];
+        if !p.needed || (outside && p.vs != 2) { (0, 0) } else { p.blocks }
+    }
+
     /// Start making rows at MCU row `my`, the rows above it never decoded.
     pub(crate) fn start_at(&mut self, my: usize) {
         self.next = my * self.mcu_h;
@@ -586,17 +650,57 @@ fn comp_row(c: &mut PlaneComp, y: usize, r: RowCtx) -> &[u8] {
 }
 
 /// Per component, what an interleaved sequential scan decodes it with.
-struct SeqComp<'a> {
+pub(crate) struct SeqComp<'a> {
     /// The quantisation table in natural order, then 0 for the spare slot of
     /// [`unstuffed::block`].
     qt: [i32; 65],
     dc: &'a HuffTable,
     ac: &'a HuffTable,
     fast_ac: &'a [i32; 1 << LOOKAHEAD],
-    tables: Tables<'a>,
+    pub(crate) tables: Tables<'a>,
     #[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
     pair: (&'a std::sync::Arc<HuffTable>, &'a std::sync::Arc<HuffTable>),
     pred: i32,
+}
+
+/// What `scan` decodes component `i` of `frame` with.
+pub(crate) fn component<'a>(st: &'a State, frame: &Frame, scan: &Scan, i: usize) -> Result<SeqComp<'a>, Error> {
+    let sc = scan.comps.iter().find(|s| s.comp == i).ok_or(Error::Corrupt("scan component"))?;
+    let q = st.qt[usize::from(frame.comps[i].tq)].ok_or(Error::Corrupt("missing quantisation table"))?;
+    let dc = st.dc[sc.td].as_ref().ok_or(Error::Corrupt("missing DC Huffman table"))?;
+    let ac = st.ac[sc.ta].as_ref().ok_or(Error::Corrupt("missing AC Huffman table"))?;
+    #[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
+    let pair = (dc, ac);
+    let fast_ac = ac.fast_ac.as_deref().ok_or(Error::Corrupt("AC table without its fast lookup"))?;
+    let mut qt = [0i32; 65];
+    for (d, &s) in qt.iter_mut().zip(&q) {
+        *d = i32::from(s);
+    }
+    let (dc_parts, ac_parts) = (dc.sequential(), ac.sequential());
+    let ac_spans = ac_parts.spans.as_deref().ok_or(Error::Corrupt("AC table without its spans"))?;
+    let tables = Tables { dc, ac, dc_codes: &dc_parts.codes, ac_codes: &ac_parts.codes, ac_spans, ac_long: &ac_parts.long };
+    Ok(SeqComp {
+        qt,
+        dc,
+        ac,
+        fast_ac,
+        tables,
+        #[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
+        pair,
+        pred: 0,
+    })
+}
+
+/// The blocks of an MCU in scan order.
+pub(crate) fn places(scan: &Scan, g: &Geometry) -> Vec<BlockPlace> {
+    scan.comps
+        .iter()
+        .flat_map(|s| {
+            let (h, v) = g.factors[s.comp];
+            // At most four components, and factors of at most 4.
+            (0..v).flat_map(move |by| (0..h).map(move |bx| BlockPlace { comp: s.comp as u8, h: h as u8, bx: bx as u8, by: by as u8 }))
+        })
+        .collect()
 }
 
 /// One interleaved sequential scan holding every component.
@@ -639,33 +743,7 @@ impl<'a> Sequential<'a> {
         sink: &Sink<'_>,
     ) -> Result<Self, Error> {
         let g = Geometry::new(frame)?;
-        let mut comps = Vec::with_capacity(frame.comps.len());
-        for (i, c) in frame.comps.iter().enumerate() {
-            let sc = scan.comps.iter().find(|s| s.comp == i).ok_or(Error::Corrupt("scan component"))?;
-            let q = st.qt[usize::from(c.tq)].ok_or(Error::Corrupt("missing quantisation table"))?;
-            let dc = st.dc[sc.td].as_ref().ok_or(Error::Corrupt("missing DC Huffman table"))?;
-            let ac = st.ac[sc.ta].as_ref().ok_or(Error::Corrupt("missing AC Huffman table"))?;
-            #[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
-            let pair = (dc, ac);
-            let fast_ac = ac.fast_ac.as_deref().ok_or(Error::Corrupt("AC table without its fast lookup"))?;
-            let mut qt = [0i32; 65];
-            for (d, &s) in qt.iter_mut().zip(&q) {
-                *d = i32::from(s);
-            }
-            let (dc_parts, ac_parts) = (dc.sequential(), ac.sequential());
-            let ac_spans = ac_parts.spans.as_deref().ok_or(Error::Corrupt("AC table without its spans"))?;
-            let tables = Tables { dc, ac, dc_codes: &dc_parts.codes, ac_codes: &ac_parts.codes, ac_spans, ac_long: &ac_parts.long };
-            comps.push(SeqComp {
-                qt,
-                dc,
-                ac,
-                fast_ac,
-                tables,
-                #[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
-                pair,
-                pred: 0,
-            });
-        }
+        let comps = (0..frame.comps.len()).map(|i| component(st, frame, scan, i)).collect::<Result<Vec<_>, _>>()?;
         let planes = Planes::new(frame, &g, convert, sink.x0, sink.x1, sink.shift);
         let mut bits = Bits::new(data, entropy);
         if !sequential_scan(scan) {
@@ -679,17 +757,7 @@ impl<'a> Sequential<'a> {
             comps,
             quant,
             order: scan.comps.iter().map(|s| s.comp).collect(),
-            places: scan
-                .comps
-                .iter()
-                .flat_map(|s| {
-                    let (h, v) = g.factors[s.comp];
-                    // At most four components, and factors of at most 4.
-                    (0..v).flat_map(move |by| {
-                        (0..h).map(move |bx| BlockPlace { comp: s.comp as u8, h: h as u8, bx: bx as u8, by: by as u8 })
-                    })
-                })
-                .collect(),
+            places: places(scan, &g),
             blocks: g.factors.iter().map(|&(h, v)| h * v).sum(),
             factors: g.factors,
             mcux: g.mcux,
@@ -1258,11 +1326,11 @@ impl Sequential<'_> {
 /// component's part of the MCU, a byte each, so the MCU loop keeps one word of
 /// it across a block's decode.
 #[derive(Clone, Copy)]
-struct BlockPlace {
-    comp: u8,
-    h: u8,
-    bx: u8,
-    by: u8,
+pub(crate) struct BlockPlace {
+    pub(crate) comp: u8,
+    pub(crate) h: u8,
+    pub(crate) bx: u8,
+    pub(crate) by: u8,
 }
 
 /// Whether a scan of a sequential frame has the spectral selection and

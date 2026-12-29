@@ -14,4 +14,5 @@ petunia-kernels = { path = "../petunia-kernels", version = "0.1.3" }
 
 [lints.rust]
 # `--cfg petunia_force_scalar` turns the vector kernels off, to compare against them.
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(petunia_force_scalar)"] }
+# cargo-fuzz sets `fuzzing`, which cuts frames into parts as small as its inputs.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(petunia_force_scalar)", "cfg(fuzzing)"] }

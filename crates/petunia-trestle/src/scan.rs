@@ -199,11 +199,12 @@ impl OverlapLevel {
         let st = self.info.sample_type;
         let n_ch = self.info.axes.c.size.max(1);
         let bpp = st.bytes() * n_ch as usize;
-        let mut out = petunia_core::array::zeroed((x1 - x0) as usize * (y1 - y0) as usize * bpp);
+        let rect = LevelRect::new(x0, y0, x1, y1);
+        let mut out = petunia_core::array::zeroed_for((x1 - x0) as usize * (y1 - y0) as usize * bpp, self.info.tiles_under(rect));
         if x1 == x0 || y1 == y0 {
             return Array::from_raw(out, [1, 1, y1 - y0, x1 - x0, n_ch], ChannelStorage::Interleaved, st);
         }
-        self.paste_region(LevelRect::new(x0, y0, x1, y1), &mut out)?;
+        self.paste_region(rect, &mut out)?;
         Array::from_raw(out, [1, 1, y1 - y0, x1 - x0, n_ch], ChannelStorage::Interleaved, st)
     }
 
@@ -219,7 +220,7 @@ impl OverlapLevel {
         let jobs = self.jobs(rect);
         let filled: u64 = jobs.iter().map(|job| job.dst.width() as u64 * job.dst.height() as u64).sum();
         if filled < rect.width() as u64 * rect.height() as u64 {
-            out.fill(0);
+            petunia_core::array::fill_for(out, &[0], jobs.len());
         }
         // A JPEG tile decodes only its kept part, straight into the read.
         if self.inner.decodes_jpeg_into() {

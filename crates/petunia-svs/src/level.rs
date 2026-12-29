@@ -169,8 +169,9 @@ impl Level {
             ));
         }
 
-        let mut out = petunia_core::array::zeroed(out_w as usize * out_h as usize * bpp);
-        self.paste_region(LevelRect::new(x0, y0, x1, y1), &mut out)?;
+        let rect = LevelRect::new(x0, y0, x1, y1);
+        let mut out = petunia_core::array::zeroed_for(out_w as usize * out_h as usize * bpp, self.info.tiles_under(rect));
+        self.paste_region(rect, &mut out)?;
         Array::from_raw(
             out,
             [1, 1, out_h, out_w, self.info.axes.c.size],
@@ -216,11 +217,9 @@ impl Level {
                 // The tile decodes straight into the region, and only the part
                 // of the tile it covers.
                 let rgb = self.jpeg_channels;
-                let spare = petunia_core::concurrency::inner_parallelism();
                 return with_range(&*self.source, offset, count, |bytes| {
                     petunia_codec::jpeg::Jpeg::new(bytes, rgb, tw.max(th) as usize)
                         .tables(&self.jpeg_prefix)
-                        .threads(spare)
                         .decode_rect(job.src, dst)?;
                     Ok(())
                 });

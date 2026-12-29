@@ -418,26 +418,10 @@ impl MrxsLevel {
             return Ok(Array::new([1, 1, out_h, out_w, 3], ChannelStorage::Interleaved, SampleType::U8));
         }
 
-        // Pre-fill with IMAGE_FILL_COLOR_BGR (already swapped to RGB
-        // at pyramid construction time). Both branches avoid zero-initialising
-        // the buffer first and then overwriting every byte of it.
-        let [r, g, b] = self.fill();
-        let total = out_w as usize * out_h as usize * 3;
-        let mut out = if r == g && g == b {
-            // Grey (usually white) fill: one memset.
-            vec![r; total]
-        } else {
-            // Otherwise seed one pixel and keep doubling the filled prefix,
-            // which costs log2(total) memcpys instead of `total / 3` stores.
-            let mut v = Vec::with_capacity(total);
-            v.extend_from_slice(&[r, g, b]);
-            while v.len() < total {
-                let take = (total - v.len()).min(v.len());
-                v.extend_from_within(..take);
-            }
-            v
-        };
-        self.paint_region(y0, y1, x0, x1, &mut out)?;
+        // The level's fill colour, under whatever the placements paint.
+        let painting = self.painting(y0, y1, x0, x1)?;
+        let mut out = petunia_core::array::filled_for(out_w as usize * out_h as usize * 3, &self.fill(), painting.jobs.len());
+        self.paint_region(&painting, &mut out)?;
         Array::from_raw(out, [1, 1, out_h, out_w, 3], ChannelStorage::Interleaved, SampleType::U8)
     }
 
@@ -449,20 +433,9 @@ impl MrxsLevel {
     /// Decode the non-empty region `[y0..y1) x [x0..x1)` into `out`, which
     /// holds exactly its RGB pixels, whatever `out` held before.
     fn paste_region(&self, y0: u32, y1: u32, x0: u32, x1: u32, out: &mut [u8]) -> Result<()> {
-        let [r, g, b] = self.fill();
-        if r == g && g == b {
-            out.fill(r);
-        } else if out.len() >= 3 {
-            // Seed one pixel and keep doubling the filled prefix.
-            out[..3].copy_from_slice(&[r, g, b]);
-            let mut done = 3;
-            while done < out.len() {
-                let take = (out.len() - done).min(done);
-                out.copy_within(..take, done);
-                done += take;
-            }
-        }
-        self.paint_region(y0, y1, x0, x1, out)
+        let painting = self.painting(y0, y1, x0, x1)?;
+        petunia_core::array::fill_for(out, &self.fill(), painting.jobs.len());
+        self.paint_region(&painting, out)
     }
 
     fn check(&self, y0: u32, y1: u32, x0: u32, x1: u32) -> Result<()> {
@@ -488,20 +461,25 @@ impl MrxsLevel {
         Ok(())
     }
 
-    /// Paint every placement under the region `[y0..y1) x [x0..x1)` into
-    /// `out`, its RGB pixels already holding the fill colour.
-    fn paint_region(&self, y0: u32, y1: u32, x0: u32, x1: u32, out: &mut [u8]) -> Result<()> {
-        let (out_w, out_h) = (x1 - x0, y1 - y0);
+    /// What a read of the region `[y0..y1) x [x0..x1)` paints.
+    fn painting(&self, y0: u32, y1: u32, x0: u32, x1: u32) -> Result<Painting> {
         let rect = (x0 as i64, y0 as i64, x1 as i64, y1 as i64);
         let placements = self.placements()?;
         let list = placements.meeting(&self.plan.placer(), rect)?;
-        let crosses = placements.crosses;
         let jobs = jobs(&list, rect);
-        let paste_mode = if jobs_overlap(&jobs) { Paste::InOrder } else { Paste::Disjoint };
+        Ok(Painting { rect, list, crosses: placements.crosses, jobs })
+    }
+
+    /// Paint into `out`, the region's RGB pixels already holding the fill
+    /// colour.
+    fn paint_region(&self, painting: &Painting, out: &mut [u8]) -> Result<()> {
+        let Painting { rect, ref list, crosses, ref jobs } = *painting;
+        let (out_w, out_h) = ((rect.2 - rect.0) as u32, (rect.3 - rect.1) as u32);
+        let paste_mode = if jobs_overlap(jobs) { Paste::InOrder } else { Paste::Disjoint };
         let cache_all = self.tiles_per_image > 1;
         schedule::run(
             Canvas::new(out, out_w, out_h, 3)?,
-            &jobs,
+            jobs,
             paste_mode,
             |job| {
                 let p = &list[job.unit.start];
@@ -546,6 +524,17 @@ impl MrxsLevel {
         let y1 = (y0 + th).min(self.info.height);
         self.decode_region(y0, y1, x0, x1)
     }
+}
+
+/// The placements a read paints, and the images they come from.
+struct Painting {
+    /// The region, as its left, top, right and bottom.
+    rect: (i64, i64, i64, i64),
+    list: Vec<Placement>,
+    /// Whether a placement may sample across, and down, past its own cut.
+    crosses: (bool, bool),
+    /// One for each image, whose unit is its run of `list`.
+    jobs: Vec<Job<std::ops::Range<usize>>>,
 }
 
 /// A level's placements, built a band of camera rows at a time.

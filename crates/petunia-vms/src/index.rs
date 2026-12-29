@@ -27,10 +27,14 @@
 
 use std::ops::Range;
 use std::path::Path;
+use std::sync::Mutex;
 
 use petunia_codec::jpeg::partial::JpegInfo;
 use petunia_codec::jpeg::Segments;
 use petunia_core::Source;
+use petunia_core::concurrency::inner_parallelism;
+use petunia_core::source::with_scratch;
+use petunia_kernels::pool::{Grain, for_range_into};
 
 use crate::error::Result;
 use crate::restart::{is_restart, Markers};
@@ -85,7 +89,8 @@ struct Start {
 pub(crate) struct TileIndex {
     /// Intervals per MCU row.
     rpr: usize,
-    /// Each MCU row's intervals, once found.
+    /// How many MCU rows there are, and the intervals of each, once found.
+    count: usize,
     rows: Vec<Option<Row>>,
     /// Where rows start per the optimisation file, while its hints hold.
     hints: Vec<u64>,
@@ -96,13 +101,27 @@ pub(crate) struct TileIndex {
     misfit: bool,
 }
 
+/// How a scan of rows ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scan {
+    /// With every row's intervals.
+    Found,
+    /// At a hint that is wrong.
+    BadHint,
+    /// At markers that do not cut the rows into whole intervals.
+    Misfit,
+}
+
+/// The fewest bytes of rows a thread is asked in to scan.
+const SCAN_BYTES: u64 = 128 << 10;
+
 impl TileIndex {
     /// The index of a tile with header `info` and row hints `hints`, or `None`
     /// when the tile has no restart intervals or they do not divide its rows.
     pub(crate) fn new(info: &JpegInfo, hints: Vec<u64>) -> Option<Self> {
         let rpr = info.restarts_per_row().filter(|&n| n > 0)? as usize;
         let rows = info.mcu_rows() as usize;
-        (rows > 0).then(|| TileIndex { rpr, rows: vec![None; rows], hints, entropy: info.entropy_offset as u64, misfit: false })
+        (rows > 0).then(|| TileIndex { rpr, count: rows, rows: vec![None; rows], hints, entropy: info.entropy_offset as u64, misfit: false })
     }
 
     /// Return the intervals of MCU rows `want` without scanning when every
@@ -150,13 +169,16 @@ impl TileIndex {
             while stop < want.end && self.rows[stop].is_none() {
                 stop += 1;
             }
-            let start = self.start_before(row);
-            if !self.scan(source, buf, start, stop)? {
-                // A hint failed its check. The rows found so far may rest on
-                // it, so the tile starts over without hints.
-                self.hints = Vec::new();
-                self.rows.iter_mut().for_each(|r| *r = None);
-                row = want.start;
+            match self.scan(source, buf, row, stop)? {
+                Scan::Found => {}
+                Scan::Misfit => self.misfit = true,
+                Scan::BadHint => {
+                    // The rows found so far may rest on the hint, so the tile
+                    // starts over without hints.
+                    self.hints = Vec::new();
+                    self.rows.iter_mut().for_each(|r| *r = None);
+                    row = want.start;
+                }
             }
         }
         if self.misfit {
@@ -183,16 +205,48 @@ impl TileIndex {
         }
     }
 
-    /// Scan rows `start.row..stop`, one after another. `false` when a hint
-    /// fails its check.
-    fn scan(&mut self, source: &dyn Source, buf: &mut Vec<u8>, start: Start, stop: usize) -> Result<bool> {
+    /// Find rows `row..stop`, none of them known, on the threads the caller may
+    /// use where the hints say where each starts, and otherwise one after
+    /// another from the nearest row above that is known.
+    fn scan(&mut self, source: &dyn Source, buf: &mut Vec<u8>, row: usize, stop: usize) -> Result<Scan> {
+        let start = self.start_before(row);
+        let mut rows = std::mem::take(&mut self.rows);
+        let threads = inner_parallelism();
+        // Each hint is checked against the marker before it and the end of the
+        // row above, whichever thread finds that.
+        let outcome = match (self.hints.get(row), self.hints.get(stop - 1)) {
+            (Some(&from), Some(&to)) if threads > 1 && to > from => {
+                let row_bytes = ((to - from) / (stop - 1 - row) as u64).max(1);
+                let least = SCAN_BYTES.div_ceil(row_bytes).min((stop - row) as u64) as usize;
+                let first_bad = Mutex::new(None);
+                for_range_into(&mut rows[row..stop], 0, 1, Grain { align: 1, least }, threads, |piece, part| {
+                    let r = row + piece.start;
+                    let start = if r == 0 { self.start_before(0) } else { Start { row: r, at: self.hints[r], hinted: true } };
+                    let ended = with_scratch(|buf| self.scan_rows(source, buf, start, part));
+                    if !matches!(ended, Ok(Scan::Found)) {
+                        *first_bad.lock().unwrap_or_else(|p| p.into_inner()) = Some(ended);
+                    }
+                });
+                first_bad.into_inner().unwrap_or_else(|p| p.into_inner()).unwrap_or(Ok(Scan::Found))
+            }
+            _ => {
+                let first = start.row;
+                self.scan_rows(source, buf, start, &mut rows[first..stop])
+            }
+        };
+        self.rows = rows;
+        outcome
+    }
+
+    /// Scan for the rows from `start.row` on, one after another, into `rows`.
+    fn scan_rows(&self, source: &dyn Source, buf: &mut Vec<u8>, start: Start, rows: &mut [Option<Row>]) -> Result<Scan> {
         let rpr = self.rpr;
-        let last = self.rows.len() - 1;
+        let stop = start.row + rows.len();
         // A hinted scan starts on the marker before the row, to check it.
         let from = if start.hinted {
             match start.at.checked_sub(2).filter(|&m| m >= self.entropy) {
                 Some(m) => m,
-                None => return Ok(false),
+                None => return Ok(Scan::BadHint),
             }
         } else {
             start.at
@@ -204,11 +258,12 @@ impl TileIndex {
             let ends_above = (start.row * rpr - 1) % 8;
             match markers.next()? {
                 Some((at, code)) if at == from && usize::from(code) == 0xD0 + ends_above => {}
-                _ => return Ok(false),
+                _ => return Ok(Scan::BadHint),
             }
         }
+        let last = self.count - 1;
         let mut at = start.at;
-        for row in start.row..stop {
+        for (row, found) in (start.row..).zip(rows) {
             let mut starts = Vec::with_capacity(rpr);
             starts.push(at);
             // The markers inside the row, then the one that ends it.
@@ -225,22 +280,19 @@ impl TileIndex {
                     None if row == last && starts.len() >= rpr => end = Some(source.len()),
                     // Rows scanned from a hint that do not fit say only that
                     // the hint is wrong. The scan from the top decides.
-                    _ if start.hinted => return Ok(false),
-                    _ => {
-                        self.misfit = true;
-                        return Ok(true);
-                    }
+                    _ if start.hinted => return Ok(Scan::BadHint),
+                    _ => return Ok(Scan::Misfit),
                 }
             }
             starts.truncate(rpr);
             let end = end.expect("the loop above sets it");
             if self.hints.get(row + 1).is_some_and(|&hint| hint != end) {
-                return Ok(false);
+                return Ok(Scan::BadHint);
             }
-            self.rows[row] = Some(Row { starts: starts.into_boxed_slice(), end });
+            *found = Some(Row { starts: starts.into_boxed_slice(), end });
             at = end;
         }
-        Ok(true)
+        Ok(Scan::Found)
     }
 }
 
@@ -284,5 +336,79 @@ impl Segments for Span {
     fn start(&self, i: usize) -> Option<u64> {
         let (row, col) = (i / self.rpr, i % self.rpr);
         self.rows.contains(&row).then(|| Span::start(self, row, col))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use petunia_core::concurrency::pin;
+    use petunia_core::source::MemSource;
+
+    /// Entropy data of `rows` rows of `rpr` intervals of unlike lengths, and
+    /// where each row starts.
+    fn tile(rows: usize, rpr: usize) -> (Vec<u8>, Vec<u64>) {
+        let mut state = 0x2545_F491u32;
+        let (mut data, mut starts) = (vec![1, 2, 3], Vec::new());
+        for i in 0..rows * rpr {
+            if i % rpr == 0 {
+                starts.push(data.len() as u64);
+            }
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            for k in 0..200 + (state >> 20) % 3000 {
+                data.push((k % 251) as u8);
+                if k % 97 == 0 {
+                    data.extend([0xFF, 0x00]);
+                }
+            }
+            data.extend(if i + 1 == rows * rpr { [0xFF, 0xD9] } else { [0xFF, 0xD0 + (i % 8) as u8] });
+        }
+        (data, starts)
+    }
+
+    fn index(rows: usize, rpr: usize, hints: Vec<u64>) -> TileIndex {
+        TileIndex { rpr, count: rows, rows: vec![None; rows], hints, entropy: 3, misfit: false }
+    }
+
+    #[test]
+    fn rows_scanned_on_several_threads_are_those_scanned_on_one() {
+        let (rows, rpr) = (90, 6);
+        let (data, starts) = tile(rows, rpr);
+        let source = MemSource::new(data);
+        // The offsets of `want`, scanned after `before` on `threads` threads.
+        let scan = |hints: Vec<u64>, threads: usize, before: Range<usize>, want: Range<usize>| {
+            let mut index = index(rows, rpr, hints);
+            pin(threads, || {
+                index.span(&source, &mut Vec::new(), before).unwrap();
+                index.span(&source, &mut Vec::new(), want).unwrap().map(|s| (s.starts, s.ends))
+            })
+        };
+        let mut wrong = starts.clone();
+        wrong[50] += 2;
+        let short = starts[..40].to_vec();
+        for want in [0..rows, 10..80, 45..46, 88..rows, 0..1] {
+            for before in [0..0, 30..35, 70..90] {
+                let plain = scan(Vec::new(), 1, before.clone(), want.clone());
+                assert_eq!(plain.as_ref().unwrap().1.len(), want.len());
+                for hints in [&starts, &wrong, &short] {
+                    for threads in [1, 2, 8] {
+                        assert_eq!(scan(hints.clone(), threads, before.clone(), want.clone()), plain, "{want:?} after {before:?} on {threads}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_tile_whose_markers_do_not_fit_is_read_whole_on_any_threads() {
+        let (data, starts) = tile(90, 6);
+        let source = MemSource::new(data);
+        for threads in [1, 8] {
+            // Five intervals a row, where the markers make six.
+            let mut index = index(108, 5, starts.clone());
+            assert!(pin(threads, || index.span(&source, &mut Vec::new(), 0..108)).unwrap().is_some());
+            let mut index = self::index(100, 6, starts.clone());
+            assert!(pin(threads, || index.span(&source, &mut Vec::new(), 0..100)).unwrap().is_none(), "ten rows more than the data holds");
+        }
     }
 }

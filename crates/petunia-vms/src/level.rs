@@ -568,8 +568,11 @@ impl BaseLevel {
             return Ok(Array::new([1, 1, out_h, out_w, 3], ChannelStorage::Interleaved, SampleType::U8));
         }
 
-        let mut out = petunia_core::array::zeroed(out_h as usize * out_w as usize * bpp);
-        self.paste_region(y0, y1, x0, x1, &mut out, false)?;
+        // The bands first, which may scan a tile's markers: threads awake for
+        // the clearing would only wait through that.
+        let jobs = self.jobs(LevelRect::new(x0, y0, x1, y1))?;
+        let mut out = petunia_core::array::zeroed_for(out_h as usize * out_w as usize * bpp, jobs.len());
+        self.paste(Canvas::new(&mut out, out_w, out_h, bpp)?, &jobs)?;
         Array::from_raw(out, [1, 1, out_h, out_w, 3], ChannelStorage::Interleaved, SampleType::U8)
     }
 
@@ -596,19 +599,10 @@ impl BaseLevel {
         Ok(())
     }
 
-    /// Decode the non-empty region `[y0..y1) x [x0..x1)` into `out`, which
-    /// holds exactly its RGB pixels. A grid cell with no stored tile reads
-    /// as zeros, which `dirty` says `out` may not hold yet.
-    fn paste_region(&self, y0: u32, y1: u32, x0: u32, x1: u32, out: &mut [u8], dirty: bool) -> Result<()> {
-        let (out_w, out_h, bpp) = (x1 - x0, y1 - y0, 3usize);
-        let jobs = self.jobs(LevelRect::new(x0, y0, x1, y1))?;
-        let filled: u64 = jobs.iter().map(|job| job.dst.width() as u64 * job.dst.height() as u64).sum();
-        if dirty && filled < out_w as u64 * out_h as u64 {
-            out.fill(0);
-        }
-        schedule::run_into(Canvas::new(out, out_w, out_h, bpp)?, &jobs, |job, dst| {
-            self.fill_tile_region(job.unit, job.src, dst)
-        })
+    /// Decode `jobs` into `canvas`, whose RGB pixels under no job already
+    /// hold zeros, which is how a grid cell with no stored tile reads.
+    fn paste(&self, canvas: Canvas<'_>, jobs: &[Job<&Tile>]) -> Result<()> {
+        schedule::run_into(canvas, jobs, |job, dst| self.fill_tile_region(job.unit, job.src, dst))
     }
 
     /// One job per tile under `rect`, whose `src` is the tile-local rectangle
@@ -870,7 +864,14 @@ impl petunia_core::LevelBackend for BaseLevel {
     ) -> petunia_core::Result<()> {
         if sel.c == (0, 3) && layout == ChannelStorage::Interleaved && !rect.is_empty() {
             self.check(rect.y0, rect.y1, rect.x0, rect.x1)?;
-            return self.paste_region(rect.y0, rect.y1, rect.x0, rect.x1, out, true);
+            let jobs = self.jobs(rect)?;
+            // A grid cell with no stored tile reads as zeros, which `out` may
+            // not hold yet.
+            let filled: u64 = jobs.iter().map(|job| job.dst.width() as u64 * job.dst.height() as u64).sum();
+            if filled < rect.width() as u64 * rect.height() as u64 {
+                petunia_core::array::fill_for(out, &[0], jobs.len());
+            }
+            return self.paste(Canvas::new(out, rect.width(), rect.height(), 3)?, &jobs);
         }
         petunia_core::backend::fill_from(out, self.decode(rect, sel, layout)?.as_slice())
     }

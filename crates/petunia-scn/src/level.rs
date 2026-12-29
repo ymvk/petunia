@@ -243,8 +243,8 @@ impl ScnLevel {
         // a 16-bit fluorescence channel needs the width folded in here or every
         // row is half-copied.
         let bpp = samples * sample_type.bytes();
-        let mut out = petunia_core::array::zeroed(out_w as usize * out_h as usize * bpp);
         let jobs = plane_jobs(tr, LevelRect::new(x0, y0, x1, y1), 0);
+        let mut out = petunia_core::array::zeroed_for(out_w as usize * out_h as usize * bpp, jobs.len());
         stitch(Canvas::new(&mut out, out_w, out_h, bpp)?, &jobs, bpp)?;
         Array::from_raw(
             out,
@@ -419,7 +419,7 @@ impl ScnLevel {
         }
         // A planar `Array` is `[T][C][Z][Y][X]` in memory, so slab (ci, zi)
         // sits at `(ci * n_z + zi) * plane_bytes`.
-        let mut data = petunia_core::array::zeroed(n_c * n_z * plane_bytes);
+        let mut data = petunia_core::array::zeroed_for(n_c * n_z * plane_bytes, self.info.tiles_under(LevelRect::new(x.0, y.0, x.1, y.1)).saturating_mul(n_c * n_z));
         if matches!(self.planes, Planes::Chunky) {
             let bps = sample_type.bytes();
             let pixels = out_w as usize * out_h as usize;

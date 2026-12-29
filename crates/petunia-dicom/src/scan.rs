@@ -997,8 +997,8 @@ impl DicomLevel {
                 self.info.sample_type,
             ));
         }
-        let mut out = petunia_core::array::zeroed(out_w as usize * out_h as usize * bpp);
         let jobs = self.plane_jobs(z, path, rect, 0);
+        let mut out = petunia_core::array::zeroed_for(out_w as usize * out_h as usize * bpp, jobs.len());
         self.stitch(Canvas::new(&mut out, out_w, out_h, bpp)?, &jobs, bpp, keep_parts)?;
         Array::from_raw(
             out,
@@ -1257,7 +1257,7 @@ impl DicomLevel {
         let n_z = (z.1 - z.0) as usize;
         let (w, h) = (x.1 - x.0, y.1 - y.0);
         let plane_bytes = w as usize * h as usize * self.info.sample_type.bytes();
-        let mut out = petunia_core::array::zeroed(n_c * n_z * plane_bytes);
+        let mut out = petunia_core::array::zeroed_for(n_c * n_z * plane_bytes, self.info.tiles_under(LevelRect::new(x.0, y.0, x.1, y.1)).saturating_mul(n_c * n_z));
         // A planar `Array` is `[T][C][Z][Y][X]` in memory, so plane (ci, zi)
         // sits at `(ci * n_z + zi) * plane_bytes`.
         if self.planar_channels() {

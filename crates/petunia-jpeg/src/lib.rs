@@ -38,6 +38,17 @@
 //! whole MCUs, with edge samples standing in for missing neighbours. Other
 //! ratios repeat the nearest sample.
 //!
+//! # Threads
+//!
+//! A decode runs on the thread that asks for it unless
+//! [`Decoder::with_threads`] allows more, which then share a scan that has no
+//! restart markers. Each decodes from a place inside the coded data. A decode
+//! that starts at the wrong bit falls into step with the right one within a
+//! few hundred bytes, and where the thread before arrives at the same bit in
+//! the same place of an MCU the rest is right. The pixels are those of one
+//! thread. A scan with restart markers divides at its intervals instead, which
+//! the caller hands out ([`Decoder::decode_segments_rows`]).
+//!
 //! # Errors and leniency
 //!
 //! Arithmetic coding, lossless and hierarchical frames, 12- and 16-bit
@@ -50,6 +61,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
 
+mod apart;
 mod bits;
 mod color;
 mod decode;
@@ -212,6 +224,7 @@ pub struct Decoder<'a> {
     tables: Option<&'a Tables>,
     frame_size: Option<(u32, u32)>,
     shift: u32,
+    threads: usize,
     parsed: Option<Parsed>,
 }
 
@@ -224,7 +237,7 @@ struct Parsed {
 impl<'a> Decoder<'a> {
     /// A decoder over a complete or abbreviated stream.
     pub fn new(data: &'a [u8]) -> Self {
-        Decoder { data, tables: None, frame_size: None, shift: 0, parsed: None }
+        Decoder { data, tables: None, frame_size: None, shift: 0, threads: 1, parsed: None }
     }
 
     /// Start from shared tables; the stream's own tables replace them slot by
@@ -254,6 +267,18 @@ impl<'a> Decoder<'a> {
     /// reduced pixels, while [`Decoder::header`] keeps the frame's own size.
     pub fn with_scale(mut self, shift: u32) -> Self {
         self.shift = shift;
+        self
+    }
+
+    /// Decode on up to `threads` threads, the caller among them.
+    ///
+    /// They share a sequential scan without restart markers that holds every
+    /// component and some 8 KB of coded data or more, in any decode but one
+    /// with [`Options::strict`] or a table of segments. Any other stream is
+    /// decoded by the caller alone. The pixels and the errors are the same on
+    /// any number of threads.
+    pub fn with_threads(mut self, threads: usize) -> Self {
+        self.threads = threads;
         self
     }
 
@@ -506,6 +531,13 @@ impl<'a> Decoder<'a> {
             let mut st = p.st.clone();
             let frame = f.clone();
             return progressive::decode(data, &mut st, &frame, p.scan.clone(), p.entropy, convert, opts.strict, sink);
+        }
+        if self.threads > 1
+            && !opts.strict
+            && p.st.restart == 0
+            && apart::run(data, p.entropy, &p.st, f, &p.scan, convert, sink, self.threads, apart::Cut::USUAL)?
+        {
+            return Ok(());
         }
         Sequential::new(data, p.entropy, &p.st, f, &p.scan, convert, opts.strict, sink)?.run(sink)
     }

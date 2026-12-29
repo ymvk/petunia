@@ -661,7 +661,7 @@ where
                 return;
             }
             let share = shares.next();
-            crate::concurrency::as_walk_worker(share, threads, || {
+            share.as_walk_worker(threads, || {
                 let _walking = Walking::enter();
                 let (cc, cr) = ((i % chunk_cols) as u32, (i / chunk_cols) as u32);
                 let crect = tile_rect(info, cc, cr);
@@ -681,7 +681,7 @@ where
                     let sub = crop(&decoded, x - crect.x0, y - crect.y0, w, h)?;
                     f(plan.tile_from(x / tw, y / th, LevelRect { x0: x, y0: y, x1: x + w, y1: y + h }, sub))
                 };
-                let helpers = share.min(count);
+                let helpers = share.threads.min(count);
                 if helpers <= 1 {
                     for k in 0..count {
                         if stop.load(Ordering::Relaxed) {
@@ -714,7 +714,7 @@ where
                 return;
             }
             let share = shares.next();
-            crate::concurrency::as_walk_worker(share, threads, || {
+            share.as_walk_worker(threads, || {
                 let _walking = Walking::enter();
                 let cols = plan.cols as u64;
                 let i = i as u64;

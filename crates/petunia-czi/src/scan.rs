@@ -345,7 +345,7 @@ impl Level {
                 }
             }
         }
-        let mut out = petunia_core::array::zeroed(rect.width() as usize * rect.height() as usize * bpp);
+        let mut out = petunia_core::array::zeroed_for(rect.width() as usize * rect.height() as usize * bpp, jobs.len());
         let overlaps = overlapping(&jobs);
         self.paste_checked(Canvas::new(&mut out, rect.width(), rect.height(), bpp)?, &jobs, bpp, overlaps)?;
         Array::from_raw(out, [1, 1, rect.height(), rect.width(), inner], ChannelStorage::Interleaved, st)
@@ -507,7 +507,9 @@ impl Level {
         let n_z = z.1 - z.0;
         let bps = self.info.sample_type.bytes();
         let plane_bytes = out_h as usize * out_w as usize * bps;
-        let mut data = petunia_core::array::zeroed(n_t as usize * n_c as usize * n_z as usize * plane_bytes);
+        let planes = n_t as usize * n_c as usize * n_z as usize;
+        let tiles = self.info.tiles_under(LevelRect::new(x.0, y.0, x.1, y.1)).saturating_mul(planes);
+        let mut data = petunia_core::array::zeroed_for(planes * plane_bytes, tiles);
         let slab_row = |ti: u32, ci: u32, zi: u32| ((ti * n_c + ci) * n_z + zi) * out_h;
 
         if inner == 1 {

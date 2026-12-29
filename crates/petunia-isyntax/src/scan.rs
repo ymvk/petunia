@@ -607,13 +607,16 @@ impl LevelBackend for IsyntaxLevel {
             IsyntaxLevel::Wsi { level, geom, order, shared, .. } => {
                 let (w, h) = (x.1 - x.0, y.1 - y.0);
                 let nc = c.1 - c.0;
-                let mut out = petunia_core::array::zeroed(w as usize * h as usize * nc as usize);
+                // Before the buffer, as the slide's first read parses these:
+                // threads awake for the clearing would only wait through that.
+                let (index, white) = (shared.index()?, shared.white()?);
+                let mut out = petunia_core::array::zeroed_for(w as usize * h as usize * nc as usize, info.tiles_under(rect));
                 wsi::read_region_into(
                     &shared.blocks,
-                    &*shared.index()?,
+                    &index,
                     *geom,
                     *order,
-                    shared.white()?,
+                    white,
                     &shared.decoded,
                     *level,
                     x.0,

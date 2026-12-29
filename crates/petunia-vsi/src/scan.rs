@@ -798,7 +798,7 @@ impl VsiLevel {
                 info.sample_type,
             ));
         }
-        let mut out = petunia_core::array::zeroed(out_w as usize * out_h as usize * bpp);
+        let mut out = petunia_core::array::zeroed_for(out_w as usize * out_h as usize * bpp, info.tiles_under(petunia_core::LevelRect::new(x.0, y.0, x.1, y.1)));
         self.read_region_into(plane, y, x, &mut out)?;
         Array::from_raw(
             out,

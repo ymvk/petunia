@@ -256,9 +256,26 @@ impl Array {
     /// codecs.
     pub fn read(&self, start: &[u64], size: &[u64], threads: usize) -> Result<Vec<u8>> {
         let n = self.region_bytes(start, size)?;
-        let mut out = petunia_core::array::zeroed(n);
+        let mut out = petunia_kernels::mem::zeroed_on(n, self.clearing_threads(start, size, n, threads));
         self.read_region(start, size, threads, &mut out, true)?;
         Ok(out)
+    }
+
+    /// How many of `threads` clear the `n` bytes a read of the region returns:
+    /// one for each chunk to decode, as they are awake for it.
+    ///
+    /// One alone clears less than 1 MiB. The caller mostly turns these planes
+    /// into pixels in a second buffer as long, and an allocator gave both back
+    /// to the system after each such read, so that the next got zeros that
+    /// needed no clearing. Thumbnails of three chunks took 1.08 times as long
+    /// when three threads cleared theirs all the same.
+    fn clearing_threads(&self, start: &[u64], size: &[u64], n: usize, threads: usize) -> usize {
+        if n < 1 << 20 {
+            return 1;
+        }
+        let chunk = self.meta.codecs.sharding().map_or(&self.meta.chunk_shape, |s| &s.chunk_shape);
+        let across = |a: usize| (start[a] + size[a]).div_ceil(chunk[a].max(1)) - start[a] / chunk[a].max(1);
+        (0..size.len()).map(across).fold(1, u64::saturating_mul).min(threads as u64) as usize
     }
 
     /// [`Array::read`] into `out`, which holds exactly the region's bytes.

@@ -18,9 +18,10 @@ pub mod partial;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use petunia_core::concurrency::{inner_parallelism, inner_parallelism_at_cost};
 use petunia_core::schedule::DstRows;
 use petunia_core::{Array, ChannelStorage, Error, LevelRect, Result, SampleType};
-use petunia_jpeg::{Color, Decoder, Options, Tables, Window};
+use petunia_jpeg::{Color, Decoder, Image, Options, Tables, Window};
 use petunia_kernels::pool;
 
 pub use petunia_jpeg::{Coding, Header, Segments};
@@ -61,10 +62,15 @@ fn decode_error(e: petunia_jpeg::Error) -> Error {
 }
 
 /// An 8-bit [`Array`] of a decoded image.
-fn array(img: petunia_jpeg::Image) -> Result<Array> {
+fn array(img: Image) -> Result<Array> {
     let shape = [1, 1, img.height, img.width, img.channels];
     Array::from_raw(img.pixels, shape, ChannelStorage::Interleaved, SampleType::U8)
 }
+
+/// What decoding a stream without restart markers in parts takes, over
+/// decoding it whole. A part decodes some data only to find its first block,
+/// and its coefficients are written out and read again.
+const UNMARKED_COST: f32 = 1.5;
 
 /// One JPEG to decode, with the samples to make of it and how.
 ///
@@ -87,7 +93,10 @@ pub struct Jpeg<'a> {
     channels: Channels,
     max_dim: usize,
     shift: u32,
+    /// The threads for a stream cut at its restart markers, and for one that
+    /// has none.
     threads: usize,
+    unmarked: usize,
     /// Where each restart interval starts, for a decode through them.
     starts: Option<&'a dyn Segments>,
     /// The frame's size where the SOF does not record it.
@@ -96,9 +105,21 @@ pub struct Jpeg<'a> {
 
 impl<'a> Jpeg<'a> {
     /// A request for `body` as `channels`, refusing a frame wider or taller
-    /// than `max_dim`.
+    /// than `max_dim`. It decodes on the threads this one may use
+    /// ([`inner_parallelism`]), where that helps, unless [`Jpeg::threads`] says
+    /// otherwise.
     pub fn new(body: &'a [u8], channels: Channels, max_dim: usize) -> Self {
-        Jpeg { body, tables: &[], channels, max_dim, shift: 0, threads: 1, starts: None, frame: None }
+        Jpeg {
+            body,
+            tables: &[],
+            channels,
+            max_dim,
+            shift: 0,
+            threads: inner_parallelism(),
+            unmarked: inner_parallelism_at_cost(UNMARKED_COST),
+            starts: None,
+            frame: None,
+        }
     }
 
     /// Decode with the Huffman and quantisation tables of an abbreviated
@@ -114,22 +135,23 @@ impl<'a> Jpeg<'a> {
     ///
     /// Each sample is close to the mean of its `2^shift` square of the full
     /// decode (exactly so for luma below 1/8), while the decode skips most
-    /// of the work for the samples it does not make. A reduced decode runs
-    /// on one thread.
+    /// of the work for the samples it does not make.
     pub fn reduced(mut self, shift: u32) -> Self {
         self.shift = shift;
         self
     }
 
-    /// Decode on up to `budget` threads, the caller among them, where the
-    /// stream's restart intervals let bands of its MCU rows decode apart.
+    /// Decode on up to `budget` threads, the caller among them.
     ///
-    /// A stream is cut where its restart interval divides a row of MCUs and
-    /// the rows asked for hold at least two bands. A stream that does not
-    /// divide that way, and one whose bands do not all decode, is decoded on
-    /// one thread, so the pixels and the errors are those of the one decode.
+    /// A stream whose restart interval divides a row of MCUs is cut there, and
+    /// one without restart markers wherever its coded data divides evenly, each
+    /// part finding its first block (see [`Decoder::with_threads`]). Any other
+    /// stream, and one too short to cut or whose parts do not all decode, is
+    /// decoded on one thread, so the pixels and the errors are those of the one
+    /// decode. [`Jpeg::segments`] decodes on one thread too.
     pub fn threads(mut self, budget: usize) -> Self {
         self.threads = budget;
+        self.unmarked = budget;
         self
     }
 
@@ -159,38 +181,42 @@ impl<'a> Jpeg<'a> {
     /// that cannot make the channels asked for, malformed headers or tables,
     /// or a reduction past 3.
     pub fn decode(self) -> Result<Array> {
-        let Jpeg { body, tables, channels, max_dim, shift, threads, .. } = self;
-        if shift > 0 {
-            decode_reduced(tables, body, channels, max_dim, shift)
-        } else if threads > 1 {
-            decode_with_tables_split(tables, body, channels, max_dim, threads)
-        } else {
-            decode_with_tables(tables, body, channels, max_dim)
+        match self.in_bands() {
+            Some(img) => Ok(img),
+            None => self.whole(|decoder, opts| decoder.decode_with(opts, petunia_kernels::mem::reserved)),
         }
+    }
+
+    /// The whole frame through its restart intervals on several threads, or
+    /// `None` when it does not divide that way.
+    fn in_bands(&self) -> Option<Array> {
+        if self.shift > 0 || self.threads < 2 {
+            return None;
+        }
+        whole_in_bands(self.tables, self.body, self.channels, self.max_dim, self.threads)
+    }
+
+    /// The whole frame, as `decode` makes it.
+    fn whole(&self, decode: impl FnOnce(&mut Decoder<'_>, &Options) -> std::result::Result<Image, petunia_jpeg::Error>) -> Result<Array> {
+        let tables = parse_tables(self.tables)?;
+        let mut decoder = decoder(self.body, tables.as_ref(), self.shift, self.unmarked);
+        array(decode(&mut decoder, &self.channels.options(self.max_dim)).map_err(decode_error)?)
     }
 
     /// [`Jpeg::decode`] into `buf`, reusing its allocation, as from
     /// [`TileCache::buffer`](petunia_core::TileCache::buffer). Every byte of
     /// the result is written, so what `buf` held does not matter. The buffer
-    /// is reused for a full-scale stream that carries its own tables, and
-    /// dropped for any other request.
+    /// is dropped when the frame decodes through its restart intervals on
+    /// several threads.
     ///
     /// # Errors
     ///
     /// As [`Jpeg::decode`].
     pub fn decode_reusing(self, buf: Vec<u8>) -> Result<Array> {
-        if self.shift > 0 || self.threads > 1 {
-            return self.decode();
+        match self.in_bands() {
+            Some(img) => Ok(img),
+            None => self.whole(|decoder, opts| decoder.decode_reusing(opts, buf)),
         }
-        if !self.tables.is_empty() {
-            let tables = Tables::parse(self.tables).map_err(decode_error)?;
-            let img = Decoder::new(self.body)
-                .with_tables(&tables)
-                .decode_reusing(&self.channels.options(self.max_dim), buf)
-                .map_err(decode_error)?;
-            return array(img);
-        }
-        decode_reusing(self.body, self.channels, self.max_dim, buf)
     }
 
     /// Decode rectangle `src` of the frame straight into `dst`, one row of
@@ -213,31 +239,35 @@ impl<'a> Jpeg<'a> {
     /// restart interval that does not divide a row of MCUs, or starts that
     /// do not match the frame.
     pub fn decode_rect(self, src: LevelRect, dst: &mut DstRows) -> Result<(u32, u32)> {
-        let Jpeg { body, tables, channels, max_dim, shift, threads, starts, frame } = self;
+        let Jpeg { body, tables, channels, max_dim, shift, threads, unmarked, starts, frame } = self;
         if let Some(starts) = starts {
-            decode_rect_segments(body, starts, frame, channels, max_dim, shift, src, dst)
-        } else if shift > 0 {
-            decode_rect_reduced(tables, body, channels, max_dim, shift, src, dst)
-        } else if threads > 1 {
-            decode_rect_split(tables, body, channels, max_dim, src, dst, threads)
-        } else {
-            decode_rect(tables, body, channels, max_dim, src, dst)
+            return decode_rect_segments(body, starts, frame, channels, max_dim, shift, src, dst);
         }
+        if shift == 0
+            && threads > 1
+            && let Some(size) = rect_in_bands(tables, body, channels, max_dim, src, dst, threads)
+        {
+            return Ok(size);
+        }
+        let tables = parse_tables(tables)?;
+        let mut decoder = decoder(body, tables.as_ref(), shift, unmarked);
+        fill_rect(&mut decoder, None, channels, max_dim, shift, src, dst)
     }
 }
 
-/// Decode a complete JPEG into an 8-bit [`Array`].
-///
-/// The output is forced to `channels`, and `max_dim` caps the decoded width and
-/// height as a guard against absurd SOF dimensions.
-///
-/// # Errors
-///
-/// [`Error::Decode`] for a stream that is not JPEG, a coding process or layout
-/// the decoder does not handle, a frame past `max_dim`, a stream that cannot
-/// make `channels`, or malformed headers.
-fn decode(bytes: &[u8], channels: Channels, max_dim: usize) -> Result<Array> {
-    array(Decoder::new(bytes).decode_with(&channels.options(max_dim), petunia_kernels::mem::reserved).map_err(decode_error)?)
+/// The tables of an abbreviated stream, or none when it is empty.
+fn parse_tables(tables: &[u8]) -> Result<Option<Tables>> {
+    if tables.is_empty() { Ok(None) } else { Tables::parse(tables).map(Some).map_err(decode_error) }
+}
+
+/// A decoder of `body` with the `tables` given it, reduced `2^shift` times, on
+/// up to `threads` threads.
+fn decoder<'a>(body: &'a [u8], tables: Option<&'a Tables>, shift: u32, threads: usize) -> Decoder<'a> {
+    let decoder = Decoder::new(body).with_scale(shift).with_threads(threads);
+    match tables {
+        Some(t) => decoder.with_tables(t),
+        None => decoder,
+    }
 }
 
 /// A frame's buffer of `len` zeros, on large pages where the system grants
@@ -247,18 +277,6 @@ fn decode(bytes: &[u8], channels: Channels, max_dim: usize) -> Result<Array> {
 /// the buffer has a length.
 fn frame(len: usize) -> Vec<u8> {
     petunia_kernels::mem::zeroed(len)
-}
-
-/// [`decode`] into `buf`, reusing its allocation, as from
-/// [`TileCache::buffer`](petunia_core::TileCache::buffer). Every byte of the
-/// result is written, so what `buf` held does not matter.
-///
-/// # Errors
-///
-/// As [`decode`].
-fn decode_reusing(bytes: &[u8], channels: Channels, max_dim: usize, buf: Vec<u8>) -> Result<Array> {
-    let img = Decoder::new(bytes).decode_reusing(&channels.options(max_dim), buf).map_err(decode_error)?;
-    array(img)
 }
 
 /// The width and height a complete JPEG's frame header states, read without
@@ -302,100 +320,6 @@ pub fn restart_starts(bytes: &[u8]) -> Result<Vec<u64>> {
     petunia_jpeg::restart_starts(bytes).map_err(decode_error)
 }
 
-/// Decode a JPEG tile whose quantization and Huffman tables live in a separate
-/// abbreviated `JPEGTables` stream, as the TIFF family stores them.
-///
-/// The tables are parsed and the tile decoded with them, as if they were
-/// spliced in front of it. Empty `tables` decode `body` on its own.
-///
-/// # Errors
-///
-/// As [`decode`], plus [`Error::Decode`] for malformed tables.
-fn decode_with_tables(tables: &[u8], body: &[u8], channels: Channels, max_dim: usize) -> Result<Array> {
-    if tables.is_empty() {
-        return decode(body, channels, max_dim);
-    }
-    let tables = Tables::parse(tables).map_err(decode_error)?;
-    let img = Decoder::new(body).with_tables(&tables).decode_with(&channels.options(max_dim), petunia_kernels::mem::reserved).map_err(decode_error)?;
-    array(img)
-}
-
-/// Decode a JPEG reduced `2^shift` times in each direction, `shift` being 0
-/// to 3, its size rounded up, for a thumbnail or overview.
-///
-/// Each sample is close to the mean of its `2^shift` square of the full
-/// decode (exactly so for luma below 1/8), while the decode skips most of
-/// the work for the samples it does not make. `tables` is an abbreviated
-/// `JPEGTables` stream, empty for a complete stream, as in
-/// [`decode_with_tables`].
-///
-/// # Errors
-///
-/// As [`decode_with_tables`], plus [`Error::Decode`] for a `shift` past 3.
-fn decode_reduced(tables: &[u8], body: &[u8], channels: Channels, max_dim: usize, shift: u32) -> Result<Array> {
-    let parsed = if tables.is_empty() { None } else { Some(Tables::parse(tables).map_err(decode_error)?) };
-    let mut decoder = Decoder::new(body).with_scale(shift);
-    if let Some(t) = &parsed {
-        decoder = decoder.with_tables(t);
-    }
-    array(decoder.decode_with(&channels.options(max_dim), petunia_kernels::mem::reserved).map_err(decode_error)?)
-}
-
-/// Decode rectangle `src` of a JPEG tile straight into `dst`, one row of `dst`
-/// per row of `src`, as decoding the whole tile and copying `src` out of it
-/// would. Returns the frame's width and height.
-///
-/// `tables` is the tile's abbreviated `JPEGTables` stream, empty for a
-/// complete stream, as in [`decode_with_tables`]. Each row of `dst` holds
-/// `src.width()` pixels of the samples `channels` makes (three, or one for
-/// [`Channels::Luma`]). Only the part of `src` inside the frame is written,
-/// and no MCU row below it is decoded.
-///
-/// # Errors
-///
-/// As [`decode_with_tables`], plus [`Error::Decode`] when the rows of `dst`
-/// are not `src.width()` pixels wide or are fewer than `src.height()`.
-fn decode_rect(
-    tables: &[u8],
-    body: &[u8],
-    channels: Channels,
-    max_dim: usize,
-    src: LevelRect,
-    dst: &mut DstRows,
-) -> Result<(u32, u32)> {
-    decode_rect_reduced(tables, body, channels, max_dim, 0, src, dst)
-}
-
-/// [`decode_rect`] on up to `budget` threads, the caller among them, where
-/// the tile's restart intervals let bands of its MCU rows decode apart.
-///
-/// A tile is cut where its restart interval divides a row of MCUs and `src`
-/// holds at least two bands of [`partial::JpegInfo::band_least`] rows. Each
-/// band then decodes through the intervals it needs, found by a scan of the
-/// tile's markers, and writes its own rows of `dst`. Any other tile, and one
-/// whose bands do not all decode, is decoded by [`decode_rect`], so the
-/// pixels and the errors are those of the one decode.
-///
-/// # Errors
-///
-/// As [`decode_rect`].
-fn decode_rect_split(
-    tables: &[u8],
-    body: &[u8],
-    channels: Channels,
-    max_dim: usize,
-    src: LevelRect,
-    dst: &mut DstRows,
-    budget: usize,
-) -> Result<(u32, u32)> {
-    if budget > 1
-        && let Some(size) = rect_in_bands(tables, body, channels, max_dim, src, dst, budget)
-    {
-        return Ok(size);
-    }
-    decode_rect(tables, body, channels, max_dim, src, dst)
-}
-
 /// Decode `src` of a tile into `dst` in bands of MCU rows shared between
 /// `budget` threads, and return the frame's size, or `None` when the tile
 /// does not divide that way or a band fails.
@@ -420,22 +344,6 @@ fn rect_in_bands(
     }
     let starts = every_start(body, &info)?;
     rows_in_bands(tables, body, &starts, channels, max_dim, &info, src, rows, budget)
-}
-
-/// [`decode_with_tables`] on up to `budget` threads, the caller among them,
-/// where the tile's restart intervals let bands of its MCU rows decode apart,
-/// as [`decode_rect_split`] does for part of a tile.
-///
-/// # Errors
-///
-/// As [`decode_with_tables`].
-fn decode_with_tables_split(tables: &[u8], body: &[u8], channels: Channels, max_dim: usize, budget: usize) -> Result<Array> {
-    if budget > 1
-        && let Some(img) = whole_in_bands(tables, body, channels, max_dim, budget)
-    {
-        return Ok(img);
-    }
-    decode_with_tables(tables, body, channels, max_dim)
 }
 
 /// A whole tile decoded in bands shared between `budget` threads, or `None`
@@ -524,31 +432,7 @@ fn rows_in_bands(
     (!failed.into_inner()).then_some((width, height))
 }
 
-/// [`decode_rect`] of the frame reduced `2^shift` times, as [`decode_reduced`]
-/// makes it. `src` counts reduced pixels, and the reduced frame's size is
-/// returned.
-///
-/// # Errors
-///
-/// As [`decode_rect`], plus [`Error::Decode`] for a `shift` past 3.
-fn decode_rect_reduced(
-    tables: &[u8],
-    body: &[u8],
-    channels: Channels,
-    max_dim: usize,
-    shift: u32,
-    src: LevelRect,
-    dst: &mut DstRows,
-) -> Result<(u32, u32)> {
-    let parsed = if tables.is_empty() { None } else { Some(Tables::parse(tables).map_err(decode_error)?) };
-    let mut decoder = Decoder::new(body).with_scale(shift);
-    if let Some(t) = &parsed {
-        decoder = decoder.with_tables(t);
-    }
-    fill_rect(&mut decoder, None, channels, max_dim, shift, src, dst)
-}
-
-/// [`decode_rect`] of a complete stream through its restart intervals,
+/// [`Jpeg::decode_rect`] of a complete stream through its restart intervals,
 /// reading only those the rectangle overlaps, for a frame too large to walk.
 ///
 /// `starts` holds the offset into `body` of every restart interval's first
@@ -557,12 +441,12 @@ fn decode_rect_reduced(
 /// `frame` is the frame's width and height where the SOF records 0 for either,
 /// as a strip wider or taller than an SOF can record may, and is ignored where
 /// it records the size. With a `shift` above 0 the frame is
-/// reduced `2^shift` times, as in [`decode_rect_reduced`]. A rectangle wholly
+/// reduced `2^shift` times. A rectangle wholly
 /// outside the frame writes nothing.
 ///
 /// # Errors
 ///
-/// As [`decode_rect`], plus [`Error::Decode`] for a progressive or multi-scan
+/// As [`Jpeg::decode_rect`], plus [`Error::Decode`] for a progressive or multi-scan
 /// frame, a restart interval that does not divide a row of MCUs, or `starts`
 /// that do not match the frame.
 #[allow(clippy::too_many_arguments)]
@@ -725,6 +609,73 @@ mod tests {
             .unwrap();
             assert_eq!(size, (40, 24), "threads {threads}");
             assert_eq!(out, want.as_slice(), "threads {threads}");
+        }
+    }
+
+    /// `bytes` as an abbreviated stream, with the tables taken out of it.
+    fn abbreviated(bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let (mut tables, mut body) = (vec![0xFF, 0xD8], vec![0xFF, 0xD8]);
+        let mut at = 2;
+        loop {
+            let len = 2 + usize::from(u16::from_be_bytes([bytes[at + 2], bytes[at + 3]]));
+            let segment = &bytes[at..at + len];
+            match segment[1] {
+                0xDB | 0xC4 => tables.extend_from_slice(segment),
+                0xDA => {
+                    tables.extend_from_slice(&[0xFF, 0xD9]);
+                    body.extend_from_slice(&bytes[at..]);
+                    return (tables, body);
+                }
+                _ => body.extend_from_slice(segment),
+            }
+            at += len;
+        }
+    }
+
+    /// A stream without restart markers decodes to the same pixels on any
+    /// number of threads, whole, reduced, into a used buffer and through a
+    /// rectangle, with its tables in it or apart.
+    #[test]
+    fn a_stream_without_restart_markers_is_the_same_on_any_threads() {
+        use petunia_core::schedule::{self, Canvas, Job};
+
+        let (w, h) = (331u32, 293u32);
+        let mut state = 0x9E37_79B9u32;
+        let mut px = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let noise = (state >> 26) as u8;
+                px.extend_from_slice(&[(x / 2) as u8 + noise, (y / 2) as u8 + noise / 2, 200 - noise]);
+            }
+        }
+        let img = Array::from_raw(px, [1, 1, h, w, 3], ChannelStorage::Interleaved, SampleType::U8).unwrap();
+        let bytes = encode(&img, 92, None).unwrap();
+        assert_eq!(partial::parse(&bytes).unwrap().restart_interval, 0);
+        assert!(bytes.len() > 40_000, "{} bytes are too few to split", bytes.len());
+        let (tables, body) = abbreviated(&bytes);
+        for (tables, body) in [(&[][..], &bytes), (&tables[..], &body)] {
+            for channels in [Channels::Rgb, Channels::Luma] {
+                for shift in 0..4 {
+                    let request = Jpeg::new(body, channels, 4096).tables(tables).reduced(shift);
+                    let whole = request.threads(1).decode().unwrap();
+                    let nch = whole.channels() as usize;
+                    let src = LevelRect::new(17 >> shift, 40 >> shift, 300 >> shift, 270 >> shift);
+                    let want = whole.crop(src.x0, src.y0, src.width(), src.height()).unwrap();
+                    for threads in [2, 3, 8] {
+                        let request = request.threads(threads);
+                        assert!(request.decode().unwrap().as_slice() == whole.as_slice(), "1/{} on {threads}", 1 << shift);
+                        assert!(request.decode_reusing(vec![7; 999]).unwrap().as_slice() == whole.as_slice(), "reused, 1/{} on {threads}", 1 << shift);
+                        let mut out = vec![0u8; want.as_slice().len()];
+                        let job = [Job { unit: (), src, dst: LevelRect::new(0, 0, src.width(), src.height()) }];
+                        schedule::run_into(Canvas::new(&mut out, src.width(), src.height(), nch).unwrap(), &job, |job, dst| {
+                            request.decode_rect(job.src, dst).map(drop)
+                        })
+                        .unwrap();
+                        assert!(out == want.as_slice(), "rectangle, 1/{} on {threads}", 1 << shift);
+                    }
+                }
+            }
         }
     }
 

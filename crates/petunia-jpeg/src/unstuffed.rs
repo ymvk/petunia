@@ -47,7 +47,7 @@ const CHUNK: usize = 16 << 10;
 /// a progressive scan takes less. A first AC scan has at most 64 codes of 31
 /// bits. A refinement has at most 63 codes of 17 bits with their sign bits,
 /// a correction bit for each of up to 63 coefficients and an end of band of 30.
-const BLOCK_BYTES: usize = (32 + 63 * 31 + 16usize).div_ceil(8);
+pub(crate) const BLOCK_BYTES: usize = (32 + 63 * 31 + 16usize).div_ceil(8);
 
 /// Per zig-zag position just past a coefficient, the natural position of
 /// that coefficient, and the same again [`LAST_MOVE`] on for a last
@@ -117,7 +117,7 @@ impl ReadHead {
     }
 
     /// The bit of the copy it is at.
-    #[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
+    #[inline(always)]
     pub(crate) fn pos(&self) -> usize {
         self.pos
     }
@@ -753,6 +753,98 @@ fn exact_block(
         }
     }
     Ok((cur, pred, used))
+}
+
+/// Decode one block's coefficients as coded into `c` in natural order, which is
+/// all zero on entry, the spare slot 64 aside. Returns its DC difference, which
+/// `c` does not take, and the bitwise OR of the natural indices of its AC
+/// coefficients, or `None` for a block that [`block`] leaves to [`exact_block`]
+/// or refuses.
+#[inline(always)]
+pub(crate) fn coded_block(cur: &mut ReadHead, bytes: &[u8], t: &Tables<'_>, c: &mut [i16; 65]) -> Option<(i32, usize)> {
+    let start = *cur;
+    let e = t.dc_codes[cur.index()];
+    let (diff, mut i) = if e != 0 {
+        cur.take(bytes, e)
+    } else {
+        let (diff, _) = cur.take(bytes, t.dc.long_code(cur.buf).ok()?);
+        cur.load(bytes);
+        (diff, cur.span_index())
+    };
+    let mut k = 1usize;
+    let mut used = 0usize;
+    loop {
+        let f = &t.ac_spans[i];
+        if f[0] != 0 {
+            let s = Span::of(f);
+            let z = usize::from(NATURAL[(k + s.first_moves) & 511]);
+            c[z] = i16::from(s.first);
+            used |= z;
+            let v;
+            (v, i) = cur.span(bytes, f);
+            k += s.moves;
+            let z = usize::from(NATURAL[k & 511]);
+            c[z] = v as i16;
+            used |= z;
+            if k >= 64 {
+                break;
+            }
+            continue;
+        }
+        let mut e = t.ac_codes[i >> (SPAN_BITS - CODE_BITS)];
+        let v;
+        if e & 63 == 0 {
+            if e != 0 {
+                let next = (cur.buf >> 48) as usize & ((1 << (16 - CODE_BITS)) - 1);
+                e = t.ac_long[(e >> 8) as usize + next];
+            }
+            if e == 0 {
+                e = t.ac.long_code(cur.buf).ok()?;
+            }
+            if e & RUN16 != 0 {
+                cur.skip(bytes, e & 63);
+                i = cur.span_index();
+                k += 16;
+                if k >= 64 {
+                    break;
+                }
+                continue;
+            }
+            (v, _) = cur.take_ac(bytes, e);
+            cur.load(bytes);
+            i = cur.span_index();
+        } else {
+            (v, i) = cur.take_ac(bytes, e);
+        }
+        k += (e >> 24) as usize;
+        let z = usize::from(NATURAL[k & 511]);
+        c[z] = v as i16;
+        used |= z;
+        if k >= 64 {
+            break;
+        }
+    }
+    if matches!(k, 65..128 | 192..209) {
+        return coded_exactly(cur, start, bytes, t, c);
+    }
+    Some((diff, used & 63))
+}
+
+/// [`coded_block`] through [`exact_block`], from `start`.
+#[cold]
+#[inline(never)]
+fn coded_exactly(cur: &mut ReadHead, start: ReadHead, bytes: &[u8], t: &Tables<'_>, c: &mut [i16; 65]) -> Option<(i32, usize)> {
+    let mut wide = [0; 65];
+    let (after, diff, used) = exact_block(start, bytes, t, &[1; 65], 0, &mut wide).ok()?;
+    if used & 64 != 0 {
+        return None;
+    }
+    *cur = after;
+    wide[0] = 0;
+    for (to, &x) in c.iter_mut().zip(&wide) {
+        *to = x as i16;
+    }
+    Some((diff, used))
 }
 
 #[cfg(test)]

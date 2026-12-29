@@ -16,8 +16,17 @@
 //! it, as they are by default on most distributions), which makes that a
 //! hundred traps. Any other system, and a Linux that has the feature off or
 //! always on, gets an ordinary zeroed buffer.
+//!
+//! A buffer too small for that comes from memory the process has used before,
+//! which has to be cleared. One thread clearing it is the longest part of some
+//! reads that no other thread can help with, so [`zeroed_on`] and [`filled_on`]
+//! share it out.
 
 #![allow(unsafe_code)]
+
+use std::mem::MaybeUninit;
+
+use crate::pool::{Grain, for_range_into};
 
 /// The length from which a buffer asks for large pages. At 4 MiB it spans two
 /// of them.
@@ -37,6 +46,103 @@ pub fn zeroed(len: usize) -> Vec<u8> {
         imp::ask_for_large_pages(buf.as_ptr() as usize, len);
     }
     buf
+}
+
+/// The length from which an allocator hands out memory fresh from the system,
+/// which is zeros already. The common one on Linux may recycle anything
+/// shorter.
+const FRESH: usize = 32 << 20;
+
+/// The fewest bytes a thread is asked in to write. Miri is too slow for as
+/// many.
+const LEAST: usize = if cfg!(miri) { 4 << 10 } else { 256 << 10 };
+
+/// [`zeroed`], where up to `threads` threads clear memory that was used before.
+///
+/// Memory the allocator has since given back to the system comes back as
+/// zeros. [`zeroed`] can know that and skip the clearing, and this cannot, so
+/// a caller whose buffers are given back after every use is better off there.
+///
+/// ```
+/// let buf = petunia_kernels::mem::zeroed_on(3 << 20, 4);
+/// assert!(buf.len() == 3 << 20 && buf.iter().all(|&b| b == 0));
+/// ```
+pub fn zeroed_on(len: usize, threads: usize) -> Vec<u8> {
+    if threads <= 1 || !(2 * LEAST..FRESH).contains(&len) {
+        return zeroed(len);
+    }
+    painted(len, &[0], threads)
+}
+
+/// A buffer of `len` bytes that repeat `pixel`, written on up to `threads`
+/// threads. An empty `pixel` counts as a zero.
+///
+/// ```
+/// let buf = petunia_kernels::mem::filled_on(7, &[1, 2, 3], 4);
+/// assert_eq!(buf, [1, 2, 3, 1, 2, 3, 1]);
+/// ```
+pub fn filled_on(len: usize, pixel: &[u8], threads: usize) -> Vec<u8> {
+    match flat(pixel) {
+        [] | [0] => zeroed_on(len, threads),
+        pixel => painted(len, pixel, threads),
+    }
+}
+
+/// Fill `out` with copies of `pixel` on up to `threads` threads. An empty
+/// `pixel` leaves it as it is.
+///
+/// ```
+/// let mut out = [0u8; 8];
+/// petunia_kernels::mem::fill_on(&mut out, &[1, 2, 3], 4);
+/// assert_eq!(out, [1, 2, 3, 1, 2, 3, 1, 2]);
+/// ```
+pub fn fill_on(out: &mut [u8], pixel: &[u8], threads: usize) {
+    paint(out, flat(pixel), threads);
+}
+
+/// `pixel`, or one byte of it when all are the same.
+fn flat(pixel: &[u8]) -> &[u8] {
+    match pixel {
+        [first, rest @ ..] if rest.iter().all(|b| b == first) => &pixel[..1],
+        _ => pixel,
+    }
+}
+
+/// A new buffer of `len` bytes that repeat `pixel`, which is not empty.
+fn painted(len: usize, pixel: &[u8], threads: usize) -> Vec<u8> {
+    let mut buf = reserved(len);
+    let pixel: Vec<MaybeUninit<u8>> = pixel.iter().map(|&b| MaybeUninit::new(b)).collect();
+    assert!(!pixel.is_empty(), "a pixel to paint");
+    paint(&mut buf.spare_capacity_mut()[..len], &pixel, threads);
+    // SAFETY: the buffer has room for `len` bytes, and `paint` wrote each of
+    // them, since `pixel` is not empty. It returns once every piece is done,
+    // and panics if one was not.
+    unsafe { buf.set_len(len) };
+    buf
+}
+
+/// Write copies of `pixel` over all of `out`, unless `pixel` is empty.
+fn paint<T: Copy + Send + Sync>(out: &mut [T], pixel: &[T], threads: usize) {
+    /// The pixels a piece is a multiple of.
+    const RUN: usize = 1 << 12;
+    if pixel.is_empty() {
+        return;
+    }
+    let step = RUN * pixel.len();
+    let grain = Grain { align: 1, least: LEAST.div_ceil(step) };
+    for_range_into(out, 0, step, grain, threads, |_, part| {
+        if let &[one] = pixel {
+            return part.fill(one);
+        }
+        // Seed a pixel and keep doubling what is written.
+        let mut done = pixel.len().min(part.len());
+        part[..done].copy_from_slice(&pixel[..done]);
+        while done < part.len() {
+            let take = (part.len() - done).min(done);
+            part.copy_within(..take, done);
+            done += take;
+        }
+    });
 }
 
 /// An empty buffer with room for `len` bytes, the room on large pages as in
@@ -114,6 +220,28 @@ mod tests {
             buf.resize(len, 3);
             assert!(buf.iter().all(|&b| b == 3), "{len}");
         }
+    }
+
+    #[test]
+    fn a_buffer_painted_on_any_threads_repeats_its_pixel() {
+        let lens = [0, 1, 2, 12_289, 2 * LEAST - 1, 2 * LEAST, 40_000, (3 << 20) + 5, LARGE + 1];
+        for &len in &lens[..if cfg!(miri) { 7 } else { lens.len() }] {
+            for threads in [1, 2, 8] {
+                for pixel in [&[0u8][..], &[7], &[0, 0, 0], &[1, 2, 3], &[9, 9, 9], &[1, 2, 3, 4, 5]] {
+                    // Memory another buffer has just left dirty.
+                    drop(vec![0xA5u8; len]);
+                    let right = |buf: &[u8]| buf.len() == len && buf.chunks(pixel.len()).all(|p| *p == pixel[..p.len()]);
+                    assert!(right(&filled_on(len, pixel, threads)), "{len} bytes of {pixel:?} on {threads}");
+                    let mut buf = vec![0xA5; len];
+                    fill_on(&mut buf, pixel, threads);
+                    assert!(right(&buf), "{len} bytes over with {pixel:?} on {threads}");
+                }
+                drop(vec![0xA5u8; len]);
+                let buf = zeroed_on(len, threads);
+                assert!(buf.len() == len && buf.iter().all(|&b| b == 0), "{len} on {threads}");
+            }
+        }
+        assert_eq!(filled_on(3, &[], 2), [0; 3]);
     }
 
     #[test]

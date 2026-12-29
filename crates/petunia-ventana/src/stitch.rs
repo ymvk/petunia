@@ -239,8 +239,9 @@ impl StitchLevel {
         let st = self.info.sample_type;
         let nch = self.info.axes.c.size.max(1);
         let bpp = st.bytes() * nch as usize;
-        let mut out = petunia_core::array::zeroed((x1 - x0) as usize * (y1 - y0) as usize * bpp);
-        self.paste_region(LevelRect::new(x0, y0, x1, y1), &mut out)?;
+        let rect = LevelRect::new(x0, y0, x1, y1);
+        let mut out = petunia_core::array::zeroed_for((x1 - x0) as usize * (y1 - y0) as usize * bpp, self.info.tiles_under(rect));
+        self.paste_region(rect, &mut out)?;
         Array::from_raw(out, [1, 1, y1 - y0, x1 - x0, nch], ChannelStorage::Interleaved, st)
     }
 
@@ -264,7 +265,7 @@ impl StitchLevel {
         let jobs = self.slot_jobs(rect);
         let filled: u64 = jobs.iter().map(|job| job.dst.width() as u64 * job.dst.height() as u64).sum();
         if filled < ow as u64 * oh as u64 {
-            out.fill(0);
+            petunia_core::array::fill_for(out, &[0], jobs.len());
         }
         // Decode the source bounding box once when it is small enough to hold.
         //

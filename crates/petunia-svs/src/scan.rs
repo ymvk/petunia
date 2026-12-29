@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 use petunia_core::{Array, Axes, ChannelStorage, Error, ImageDesc, ImageRole, Photometric, Metadata, Result, SampleType, Source, metadata};
 use petunia_core::ImageParts;
+use petunia_core::concurrency::{inner_parallelism, pin};
 
 use crate::aperio::Parsed;
 use crate::level::{AssociatedLevel, Level};
@@ -344,6 +345,19 @@ fn decode_associated_source(
     }
 }
 
+/// Each strip of an associated image as `decode` makes it, in order, decoded
+/// on the threads the caller may use. The error is that of the first strip
+/// that has one.
+fn strips<T: Send>(source: &dyn Source, src: &AssociatedSource, decode: impl Fn(&[u8]) -> Result<T> + Sync) -> Result<Vec<T>> {
+    let one = |i: usize| decode(&source.range(src.strip_offsets[i], src.strip_byte_counts[i] as usize)?);
+    let n = src.strip_offsets.len();
+    // One strip leaves its decode every thread.
+    if n == 1 {
+        return Ok(vec![one(0)?]);
+    }
+    petunia_kernels::pool::map_units(n, inner_parallelism(), |i| pin(1, || one(i))).into_iter().collect()
+}
+
 fn decode_associated_lzw(
     source: &dyn Source,
     width: u32,
@@ -355,9 +369,8 @@ fn decode_associated_lzw(
     let expected = (width as usize * height as usize).saturating_mul(bpp);
     // Grown as the strips decode, since the header may claim any size.
     let mut out: Vec<u8> = Vec::new();
-    for (&off, &cnt) in src.strip_offsets.iter().zip(&src.strip_byte_counts) {
-        let bytes = source.range(off, cnt as usize)?;
-        out.extend_from_slice(&petunia_codec::lzw::decode_tiff(&bytes)?);
+    for strip in strips(source, src, petunia_codec::lzw::decode_tiff)? {
+        out.extend_from_slice(&strip);
     }
     if out.len() < expected {
         return Err(Error::InvalidFormat(format!(
@@ -375,18 +388,12 @@ fn decode_associated_jpeg(
     height: u32,
     src: &AssociatedSource,
 ) -> Result<Array> {
-    let n = src.strip_offsets.len();
-    if n == 0 {
+    if src.strip_offsets.is_empty() {
         return Err(Error::InvalidFormat(
             "associated JPEG image has zero strips".into(),
         ));
     }
-    let mut bands: Vec<Array> = Vec::with_capacity(n);
-    for i in 0..n {
-        let strip = source.range(src.strip_offsets[i], src.strip_byte_counts[i] as usize)?;
-        bands.push(decode_strip_jpeg(&strip, &src.jpeg_tables_prefix, src.jpeg_channels)?);
-    }
-
+    let bands = strips(source, src, |strip| decode_strip_jpeg(strip, &src.jpeg_tables_prefix, src.jpeg_channels))?;
     let band_width = bands[0].width();
     let sample_type = bands[0].sample_type();
     let n_channels = bands[0].channels();
@@ -540,6 +547,54 @@ mod tests {
         }
         // A strip that claims every byte the size does, past the end of the file.
         assert!(decode(tags::COMP_NONE, &pixels, 3 << 44, 1 << 20, 1 << 24).is_err());
+    }
+
+    /// An image in strips is the same on any number of threads, and a strip
+    /// that does not decode is an error on all of them.
+    #[test]
+    fn an_associated_image_in_strips_is_the_same_on_any_threads() {
+        use petunia_codec::jpeg::Channels;
+        let (w, rows, n) = (60u32, 16u32, 23u32);
+        let strip = |i: u32| {
+            let px: Vec<u8> = (0..w * rows * 3).map(|k| (k / 7 + i * 11) as u8).collect();
+            Array::from_raw(px, [1, 1, rows, w, 3], ChannelStorage::Interleaved, SampleType::U8).unwrap()
+        };
+        for compression in [tags::COMP_LZW, tags::COMP_JPEG] {
+            let (mut file, mut offsets, mut counts, mut want) = (vec![0u8; 5], Vec::new(), Vec::new(), Vec::new());
+            for i in 0..n {
+                let img = strip(i);
+                let bytes = if compression == tags::COMP_LZW {
+                    want.extend_from_slice(img.as_slice());
+                    petunia_codec::lzw::encode_tiff(img.as_slice()).unwrap()
+                } else {
+                    let bytes = petunia_codec::jpeg::encode(&img, 90, None).unwrap();
+                    want.extend_from_slice(decode_strip_jpeg(&bytes, &[], Channels::Rgb).unwrap().as_slice());
+                    bytes
+                };
+                offsets.push(file.len() as u64);
+                counts.push(bytes.len() as u64);
+                file.extend_from_slice(&bytes);
+            }
+            let src = AssociatedSource {
+                compression,
+                samples_per_pixel: 3,
+                bits_per_sample: 8,
+                width: w,
+                height: n * rows,
+                strip_offsets: offsets,
+                strip_byte_counts: counts,
+                jpeg_tables_prefix: Vec::new(),
+                jpeg_channels: Channels::Rgb,
+            };
+            let decode = |src: &AssociatedSource, threads| {
+                pin(threads, || decode_associated_source(&MemSource::new(file.clone()), src.width, src.height, src))
+            };
+            let bad = AssociatedSource { strip_byte_counts: src.strip_byte_counts.iter().map(|_| 0).collect(), ..src.clone() };
+            for threads in [1, 2, 8] {
+                assert!(decode(&src, threads).unwrap().as_slice() == want, "compression {compression} on {threads}");
+                assert!(decode(&bad, threads).is_err(), "compression {compression} on {threads}");
+            }
+        }
     }
 
     /// Every one of these is a byte sequence a corrupt or misnamed file could

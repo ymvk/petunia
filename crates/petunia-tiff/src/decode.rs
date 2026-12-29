@@ -714,14 +714,14 @@ impl InnerLevel {
         let st = self.info.sample_type;
         if self.pastes_as(c0, c1, layout) {
             let n = c1 - c0;
-            let mut out = petunia_core::array::zeroed(w as usize * h as usize * n as usize * st.bytes());
+            let mut out = petunia_core::array::zeroed_for(w as usize * h as usize * n as usize * st.bytes(), self.info.tiles_under(rect));
             self.paste_into(rect, (c0, c1), layout, &mut out)?;
             return Array::from_raw(out, [1, 1, h, w, n], layout, st);
         }
         // A chunky level asked for some of its samples, or for planes: stitch
         // every sample interleaved, then take what was asked.
         let bpp = st.bytes() * spp as usize;
-        let mut out = petunia_core::array::zeroed(w as usize * h as usize * bpp);
+        let mut out = petunia_core::array::zeroed_for(w as usize * h as usize * bpp, self.info.tiles_under(rect));
         self.paste_into(rect, (0, spp), ChannelStorage::Interleaved, &mut out)?;
         Ok(Array::from_raw(out, [1, 1, h, w, spp], ChannelStorage::Interleaved, st)?
             .select_channels(c0, c1)?
@@ -1108,10 +1108,8 @@ impl InnerLevel {
         } else {
             petunia_codec::jpeg::Channels::Luma
         };
-        // The threads a read's tiles leave over go to the tile's own bands.
-        let spare = petunia_core::concurrency::inner_parallelism();
         let (w, h) = self.with_unit(idx, |bytes| {
-            petunia_codec::jpeg::Jpeg::new(bytes, channels, tw.max(th) as usize).tables(&self.jpeg_prefix).threads(spare).decode_rect(src, dst)
+            petunia_codec::jpeg::Jpeg::new(bytes, channels, tw.max(th) as usize).tables(&self.jpeg_prefix).decode_rect(src, dst)
         })?;
         if (w, h) != (tw, th) {
             return Err(Error::InvalidFormat(format!("jpeg tile {w}x{h} doesn't match declared {tw}x{th}")));
@@ -1136,10 +1134,8 @@ impl InnerLevel {
         } else {
             petunia_codec::jpeg::Channels::Luma
         };
-        let spare = petunia_core::concurrency::inner_parallelism();
         let img = petunia_codec::jpeg::Jpeg::new(bytes, channels, tw.max(th) as usize)
             .tables(&self.jpeg_prefix)
-            .threads(spare)
             .decode()?;
         if tw != img.width() || th != img.height() {
             return Err(Error::InvalidFormat(format!(

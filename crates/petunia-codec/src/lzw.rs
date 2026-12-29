@@ -28,8 +28,20 @@
 //! stream still fails, with a better message than the codec could give, while a
 //! stream that merely says too much is accepted. An error before any output is
 //! propagated, because there is nothing to adjudicate.
+//!
+//! # Threads
+//!
+//! An encoder clears the string table each time it is full, about every 5 KB
+//! of codes, and nothing after a Clear code refers to what came before it. So a
+//! decode into a buffer of a known size starts at several of them at once, on
+//! the threads its caller may use. A Clear code is not marked in the stream,
+//! and other codes can hold the same bits, so a part counts only when the
+//! decode of the part before it reads a Clear code at that very bit. A stream
+//! whose parts do not meet so is decoded in one.
 
+use petunia_core::concurrency::inner_parallelism_at_cost;
 use petunia_core::{Error, Result};
+use petunia_kernels::pool::{Grain, for_range_into};
 
 /// Decode one TIFF-LZW strip or tile into raw bytes.
 ///
@@ -72,7 +84,133 @@ pub fn decode_tiff_sized(input: &[u8], len: usize) -> Result<Vec<u8>> {
 ///
 /// [`Error::Decode`] when the stream fails before producing any output.
 pub fn decode_tiff_into(input: &[u8], out: &mut [u8]) -> Result<usize> {
+    if input.len() >= 2 * LEAST_BYTES {
+        let threads = inner_parallelism_at_cost(PARTS_COST);
+        if threads > 1
+            && let Some(n) = decode_in_parts(input, out, threads, LEAST_BYTES)
+        {
+            return Ok(n);
+        }
+    }
     decode_loop_slice(input, out)
+}
+
+/// The fewest coded bytes of a part, a few times what lies between two Clear
+/// codes, so that the parts differ little in length. A fuzzer's streams are
+/// shorter.
+const LEAST_BYTES: usize = if cfg!(fuzzing) { 2 << 10 } else { 24 << 10 };
+
+/// What a decode in parts takes over one in whole, for the copy of each part
+/// to its place, which is known once those before it are decoded.
+const PARTS_COST: f32 = 1.2;
+
+/// The width of a Clear code that follows a full table.
+const CLEAR_BITS: usize = 12;
+
+/// The most bytes a thread keeps of the parts' buffers for its next decode.
+const KEPT_BYTES: usize = 4 << 20;
+
+thread_local! {
+    static KEPT: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// [`decode_loop_slice`] in parts of at least `least` coded bytes on up to
+/// `threads` threads, or `None` when they do not meet.
+fn decode_in_parts(input: &[u8], out: &mut [u8], threads: usize, least: usize) -> Option<usize> {
+    let n = (input.len() / least).min(threads);
+    if n < 2 || out.is_empty() {
+        return None;
+    }
+    // The bit of the first Clear code of part `i`. Each part finds its own and
+    // that of the next.
+    let start = |i: usize| match i {
+        0 => Some(0),
+        _ => find_clear(input, 8 * (input.len() / n * i)),
+    };
+    let spare = || KEPT.with(|k| k.borrow_mut().pop()).unwrap_or_default();
+    let mut parts: Vec<(Vec<u8>, bool)> = (0..n).map(|_| (spare(), false)).collect();
+    let limit = out.len();
+    for_range_into(&mut parts, 0, 1, Grain::ONE, threads, |units, parts| {
+        for (i, (buf, met)) in units.zip(parts) {
+            let last = i + 1 == n;
+            let (Some(from), to) = (start(i), if last { None } else { start(i + 1) }) else { continue };
+            if !last && to.is_none_or(|to| to <= from) {
+                continue;
+            }
+            // The table starts afresh after the Clear code, at 9 bits a code.
+            let first = if i == 0 { 0 } else { from + CLEAR_BITS };
+            let end = decode_growing(input, first, to, limit, buf);
+            *met = if last { end != End::Bad || !buf.is_empty() } else { end == End::Met };
+        }
+    });
+    let all_met = parts.iter().all(|(_, met)| *met);
+    let mut total = 0;
+    if all_met {
+        let mut rest = &mut *out;
+        let mut copies: Vec<(&[u8], &mut [u8])> = Vec::with_capacity(n);
+        for (buf, _) in &parts {
+            let len = buf.len().min(rest.len());
+            let (to, more) = std::mem::take(&mut rest).split_at_mut(len);
+            copies.push((&buf[..len], to));
+            rest = more;
+            total += len;
+        }
+        for_range_into(&mut copies, 0, 1, Grain::ONE, threads, |_, copies| {
+            for (from, to) in copies {
+                to.copy_from_slice(from);
+            }
+        });
+    }
+    KEPT.with(|kept| {
+        let mut kept = kept.borrow_mut();
+        let mut held: usize = kept.iter().map(Vec::capacity).sum();
+        for (buf, _) in parts {
+            held += buf.capacity();
+            if held > KEPT_BYTES {
+                break;
+            }
+            kept.push(buf);
+        }
+    });
+    all_met.then_some(total)
+}
+
+/// The first bit from bit `from` on where a Clear code of [`CLEAR_BITS`] seems
+/// to be, going by whether valid codes follow it.
+fn find_clear(input: &[u8], from: usize) -> Option<usize> {
+    /// Bits looked at for a code's start at a time, of the 64 loaded.
+    const STEP: usize = 48;
+    let mut at = from / 8;
+    while let Some(word) = input.get(at..at + 8) {
+        let x = u64::from_be_bytes(word.try_into().expect("eight bytes"));
+        // Bit 63 - i says whether the code 0001 0000 0000 starts at bit i, from
+        // where eight zeros in a row start.
+        let y = !x;
+        let mut zeros = y & y << 1;
+        zeros &= zeros << 2;
+        zeros &= zeros << 4;
+        let mut found = y & y << 1 & y << 2 & x << 3 & zeros << 4 & !0 << (64 - STEP);
+        while found != 0 {
+            let i = found.leading_zeros() as usize;
+            if 8 * at + i >= from && starts_a_table(input, 8 * at + i + CLEAR_BITS) {
+                return Some(8 * at + i);
+            }
+            found &= !(1 << (63 - i));
+        }
+        at += STEP / 8;
+    }
+    None
+}
+
+/// Whether the codes from bit `at` on are ones a decode could read after a
+/// Clear code. At random bits, about half of the codes are.
+fn starts_a_table(input: &[u8], at: usize) -> bool {
+    let code = |k: usize| {
+        let bit = at + 9 * k;
+        let word = input.get(bit / 8..bit / 8 + 2)?;
+        Some(usize::from(u16::from_be_bytes([word[0], word[1]]) << (bit % 8) >> 7))
+    };
+    code(0).is_some_and(|c| c < CLEAR) && (1..64).all(|k| code(k).is_some_and(|c| c < CLEAR || (c >= FIRST && c < FIRST + k)))
 }
 
 /// Codes 0 to 255 are literals, then come Clear and end-of-information.
@@ -159,7 +297,13 @@ thread_local! {
 fn decode(input: &[u8], len: Option<usize>) -> Result<Vec<u8>> {
     match len {
         Some(len) => decode_tiff_sized(input, len),
-        None => decode_loop_growing(input),
+        None => {
+            let mut out = Vec::new();
+            match decode_growing(input, 0, None, usize::MAX, &mut out) {
+                End::Bad if out.is_empty() => Err(Error::Decode("LZW: a code past the end of the table".into())),
+                _ => Ok(out),
+            }
+        }
     }
 }
 
@@ -293,29 +437,47 @@ fn decode_loop_slice(input: &[u8], out: &mut [u8]) -> Result<usize> {
     Ok(p.min(limit))
 }
 
-/// Unsized TIFF-LZW decode into a growing buffer.
-fn decode_loop_growing(input: &[u8]) -> Result<Vec<u8>> {
+/// How a decode into a growing buffer ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    /// At the Clear code it was to end at.
+    Met,
+    /// At an end-of-information code, the end of the input, or enough bytes.
+    Done,
+    /// At a code that is not in the table.
+    Bad,
+}
+
+/// Decode `input` from bit `from` on into `out`, whose contents and length do
+/// not matter, up to a Clear code at bit `to`, the end of the stream, or at
+/// least `most` bytes.
+fn decode_growing(input: &[u8], from: usize, to: Option<usize>, most: usize, out: &mut Vec<u8>) -> End {
     let mut table = TABLE
         .with(|cell| cell.borrow_mut().take())
         .unwrap_or_else(|| Box::new([0u64; MAX_CODES]));
-    let mut out = vec![0u8; input.len().saturating_mul(2) + MAX_STRING + SLACK];
-    let (mut pos, mut buf, mut count) = (0usize, 0u64, 0u32);
+    let coded = to.map_or(input.len(), |to| to.div_ceil(8)) - from / 8;
+    out.resize(out.capacity().max(coded.saturating_mul(2) + MAX_STRING + SLACK), 0);
+    let (mut pos, mut buf, mut count) = refill(input, from / 8, 0, 0);
+    let skip = (from % 8) as u32;
+    (buf, count) = (buf << skip, count.saturating_sub(skip));
     let (mut width, mut next) = (9u32, FIRST);
     let (mut prev, mut prev_len) = (0usize, 0usize);
     let mut p = 0usize;
-    let mut bad = false;
-    loop {
+    let end = loop {
         if count < width {
             (pos, buf, count) = refill(input, pos, buf, count);
             if count < width {
-                break;
+                break End::Done;
             }
         }
         let code = (buf >> (64 - width)) as usize;
         buf <<= width;
         count -= width;
         if p + MAX_STRING + SLACK > out.len() {
-            grow(&mut out);
+            if p >= most {
+                break End::Done;
+            }
+            grow(out);
         }
         let n = if code < CLEAR {
             out[p] = code as u8;
@@ -323,20 +485,22 @@ fn decode_loop_growing(input: &[u8]) -> Result<Vec<u8>> {
         } else if code >= FIRST && code < next {
             let entry = table[code];
             let n = (entry & 0xffff) as usize;
-            copy_string(&mut out, (entry >> 16) as usize, p, n);
+            copy_string(out, (entry >> 16) as usize, p, n);
             n
         } else if code == CLEAR {
+            if to == Some(8 * pos - (count + width) as usize) {
+                break End::Met;
+            }
             (width, next, prev_len) = (9, FIRST, 0);
             continue;
         } else if code == EOI {
-            break;
+            break End::Done;
         } else if code == next && prev_len > 0 {
-            copy_string(&mut out, prev, p, prev_len);
+            copy_string(out, prev, p, prev_len);
             out[p + prev_len] = out[prev];
             prev_len + 1
         } else {
-            bad = true;
-            break;
+            break End::Bad;
         };
         if prev_len > 0 && next < MAX_CODES {
             table[next] = ((prev as u64) << 16) | (prev_len + 1) as u64;
@@ -347,13 +511,10 @@ fn decode_loop_growing(input: &[u8]) -> Result<Vec<u8>> {
         }
         (prev, prev_len) = (p, n);
         p += n;
-    }
+    };
     TABLE.with(|cell| *cell.borrow_mut() = Some(table));
-    if bad && p == 0 {
-        return Err(Error::Decode("LZW: a code past the end of the table".into()));
-    }
     out.truncate(p);
-    Ok(out)
+    end
 }
 
 /// Encode one TIFF-LZW strip or tile from raw bytes.
@@ -403,6 +564,53 @@ mod tests {
         let data: Vec<u8> = (0u32..3000).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
         let encoded = encode_tiff(&data).expect("encode");
         assert_eq!(decode_tiff(&encoded).expect("decode"), data);
+    }
+
+    /// Whether a decode in parts is the decode in one, for streams as an
+    /// encoder makes them, longer or shorter than the buffer, and damaged.
+    /// Most have to decode in parts for that to say anything.
+    #[test]
+    fn a_decode_in_parts_is_the_decode_in_one() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 16) as usize % n
+        };
+        let (mut done, mut whole) = (0, 0);
+        for round in 0..200u32 {
+            // Runs of steps and of noise, so that strings are short and long.
+            let len = 60_000 + next(200_000);
+            let mut data = Vec::with_capacity(len);
+            while data.len() < len {
+                let (step, noise, from) = (next(4), 1 + next(40), next(256));
+                data.extend((0..1 + next(20_000)).map(|i| (from + i * step + next(noise)) as u8));
+            }
+            data.truncate(len);
+            let mut coded = encode_tiff(&data).unwrap();
+            let sound = !round.is_multiple_of(4);
+            if !sound {
+                for _ in 0..1 + next(3) {
+                    let at = next(coded.len());
+                    coded[at] = next(256) as u8;
+                }
+                if next(3) == 0 {
+                    coded.truncate(next(coded.len()));
+                }
+            }
+            let size = [len, len / 2 + next(len / 2), len + next(5000)][next(3)];
+            let (mut one, mut apart) = (vec![1; size], vec![2; size]);
+            let n = decode_loop_slice(&coded, &mut one);
+            let threads = [2, 3, 8][next(3)];
+            whole += u32::from(sound);
+            if let Some(m) = decode_in_parts(&coded, &mut apart, threads, 9000) {
+                done += u32::from(sound);
+                assert_eq!(n.unwrap(), m, "round {round}");
+                assert!(one[..m] == apart[..m], "round {round}: {threads} threads, {size} of {len} bytes");
+            }
+        }
+        assert!(10 * done >= 9 * whole, "{done} of {whole} sound streams decoded in parts");
     }
 
     /// Pack `codes` MSB-first at `width` bits each, as a minimal TIFF-LZW

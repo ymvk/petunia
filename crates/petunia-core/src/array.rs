@@ -30,6 +30,7 @@
 //! Planar order is the OME-NGFF axis order, which makes the zarr writer a
 //! byte-for-byte pass-through.
 
+use crate::concurrency::inner_parallelism;
 use crate::pixel::{ChannelStorage, SampleType};
 use crate::{Error, Result};
 
@@ -358,9 +359,49 @@ impl Array {
 
 /// A buffer of `len` zeros for a read to fill. One the size of a whole level
 /// asks the system for large pages, which makes filling it measurably faster
-/// where the system grants them (see [`petunia_kernels::mem`]).
+/// where the system grants them (see [`petunia_kernels::mem`]). The threads the
+/// caller may use share the clearing of memory used before, one for each MiB.
+/// A read that knows how many tiles it has uses [`zeroed_for`].
 pub fn zeroed(len: usize) -> Vec<u8> {
-    petunia_kernels::mem::zeroed(len)
+    zeroed_for(len, len.div_ceil(1 << 20))
+}
+
+/// [`zeroed`] for a read of `units` tiles, or whatever else its threads take
+/// one at a time.
+///
+/// As many threads clear the buffer as will have a tile to decode, and are
+/// awake for it. One more would only slow the others down. A read of four large
+/// tiles on eight threads took twice as long when all eight cleared its buffer
+/// first.
+///
+/// ```
+/// assert_eq!(petunia_core::array::zeroed_for(6, 4), [0; 6]);
+/// ```
+pub fn zeroed_for(len: usize, units: usize) -> Vec<u8> {
+    petunia_kernels::mem::zeroed_on(len, inner_parallelism().min(units))
+}
+
+/// A buffer of `len` bytes that repeat `pixel`, for a read of `units` tiles
+/// to paint over the background of a sparse level, as [`zeroed_for`] makes one
+/// of zeros.
+///
+/// ```
+/// assert_eq!(petunia_core::array::filled_for(7, &[1, 2, 3], 4), [1, 2, 3, 1, 2, 3, 1]);
+/// ```
+pub fn filled_for(len: usize, pixel: &[u8], units: usize) -> Vec<u8> {
+    petunia_kernels::mem::filled_on(len, pixel, inner_parallelism().min(units))
+}
+
+/// Fill a caller's `out` with copies of `pixel`, as [`filled_for`] does a new
+/// buffer.
+///
+/// ```
+/// let mut out = [0u8; 8];
+/// petunia_core::array::fill_for(&mut out, &[1, 2, 3], 4);
+/// assert_eq!(out, [1, 2, 3, 1, 2, 3, 1, 2]);
+/// ```
+pub fn fill_for(out: &mut [u8], pixel: &[u8], units: usize) {
+    petunia_kernels::mem::fill_on(out, pixel, inner_parallelism().min(units));
 }
 
 /// `bytes` as samples of `T`. A buffer that holds nothing is no samples: an

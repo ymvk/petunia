@@ -74,6 +74,12 @@
 //! that then slept at once was woken again for the next job and was late
 //! again, and a walk of short jobs on eight threads took 1.04 to 1.16 times
 //! as long.
+//!
+//! The thread that fell asleep last is the first one woken. Its core has
+//! rested the least, and one that has rested long starts at a low clock. When
+//! the longest sleeper was woken first, reads with fewer tiles than threads
+//! moved from core to core and decoded each tile on a slow one: four tiles
+//! took 4.4 ms on eight threads and 3.2 ms on four.
 
 #![allow(unsafe_code)]
 
@@ -511,7 +517,7 @@ impl Blocked {
             q.call_threads(None, (1, usize::MAX))
         };
         let blocked = Blocked(team);
-        pool.wake(wakes);
+        wakes.send();
         blocked
     }
 }
@@ -587,9 +593,16 @@ impl Drop for EndOnDrop<'_> {
 struct Queue {
     jobs: VecDeque<Arc<Job>>,
     threads: usize,
-    /// Threads asleep that no call has been sent to.
-    sleeping: usize,
-    /// Calls sent to sleeping threads that none has woken to take yet.
+    /// Threads asleep that no call has been sent to, the last to fall asleep
+    /// on top.
+    ///
+    /// A call goes to the top one. Work with fewer pieces than there are
+    /// threads then runs on the same few each time, on cores still at speed
+    /// and with their buffers in reach. Woken in turn, every thread's core had
+    /// slowed down between its pieces, and four tiles took 1.4 times as long on
+    /// eight threads as on four.
+    asleep: Vec<Arc<Sleeper>>,
+    /// Calls sent to sleeping threads that have not woken to take them yet.
     wakes: usize,
     /// Threads looking for work before they sleep.
     lingering: usize,
@@ -608,6 +621,30 @@ struct Queue {
     nested: usize,
 }
 
+/// Where one of the pool's threads sleeps.
+#[derive(Default)]
+struct Sleeper {
+    /// Told when the thread is to wake.
+    ready: Condvar,
+    /// Whether a call was sent to it. Read and written with the queue locked.
+    called: AtomicBool,
+}
+
+/// The sleepers to wake once the queue is unlocked.
+#[derive(Default)]
+struct Wakes([Option<Arc<Sleeper>>; MOST_WAKES]);
+
+/// The most sleepers one thread wakes at a time.
+const MOST_WAKES: usize = 4;
+
+impl Wakes {
+    fn send(self) {
+        for sleeper in self.0.into_iter().flatten() {
+            sleeper.ready.notify_one();
+        }
+    }
+}
+
 /// How an arriving thread calls others. The first number is how many threads
 /// it counts on per job, and the second the most it calls. It counts on a
 /// thread for every seat that would find a piece and calls two, so the
@@ -621,8 +658,8 @@ const ARRIVAL: (usize, usize) = (usize::MAX, 2);
 enum Called {
     /// A thread is on its way without a wake.
     Coming,
-    /// A sleeper is to be woken once the queue is unlocked.
-    Wake,
+    /// This sleeper is to be woken once the queue is unlocked.
+    Wake(Arc<Sleeper>),
     /// No thread could be called.
     Nobody,
 }
@@ -744,14 +781,16 @@ impl Queue {
 
     /// Call threads, at most `most` of them, until as many are on their way
     /// as the queued jobs have use for at `per_job` a job, and give the
-    /// number of sleepers to wake for it once the queue is unlocked.
-    fn call_threads(&mut self, seated: Option<&Arc<Job>>, (per_job, most): (usize, usize)) -> usize {
-        let (mut calls, mut wakes) = (0, 0);
-        while calls < most && self.short_of_threads(seated, per_job) {
-            calls += 1;
+    /// sleepers to wake for it once the queue is unlocked.
+    fn call_threads(&mut self, seated: Option<&Arc<Job>>, (per_job, most): (usize, usize)) -> Wakes {
+        let mut wakes = Wakes::default();
+        for wake in wakes.0.iter_mut().take(most) {
+            if !self.short_of_threads(seated, per_job) {
+                break;
+            }
             match self.call() {
                 Called::Coming => {}
-                Called::Wake => wakes += 1,
+                Called::Wake(sleeper) => *wake = Some(sleeper),
                 Called::Nobody => break,
             }
         }
@@ -768,11 +807,11 @@ impl Queue {
             self.expected += 1;
             return Called::Coming;
         }
-        if self.sleeping > 0 {
-            self.sleeping -= 1;
+        if let Some(sleeper) = self.asleep.pop() {
+            sleeper.called.store(true, Ordering::Relaxed);
             self.wakes += 1;
             tally::wake();
-            return Called::Wake;
+            return Called::Wake(sleeper);
         }
         if self.threads < self.most_threads() {
             let slot = self.threads;
@@ -822,8 +861,6 @@ pub fn cores() -> usize {
 /// What the callers and the pool's threads share.
 struct Pool {
     queue: Mutex<Queue>,
-    /// Told when a sleeping thread is to wake.
-    ready: Condvar,
     /// How many jobs a thread may join as of the queue's last change. Threads
     /// that linger read it over and over, so it is away from the lock.
     open: &'static CachePadded<AtomicUsize>,
@@ -835,7 +872,7 @@ impl Pool {
         let queue = Queue {
             jobs: VecDeque::new(),
             threads: 0,
-            sleeping: 0,
+            asleep: Vec::new(),
             wakes: 0,
             lingering: 0,
             expected: 0,
@@ -845,17 +882,11 @@ impl Pool {
             open,
             nested: 0,
         };
-        Pool { queue: Mutex::new(queue), ready: Condvar::new(), open }
+        Pool { queue: Mutex::new(queue), open }
     }
 
     fn lock(&self) -> MutexGuard<'_, Queue> {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn wake(&self, sleepers: usize) {
-        for _ in 0..sleepers {
-            self.ready.notify_one();
-        }
     }
 }
 
@@ -981,6 +1012,7 @@ fn serve(pool: &'static Pool, slot: usize) {
     let mut deadline: Option<Instant> = None;
     let mut team: Option<Arc<Team>> = None;
     let open = &pool.open.0;
+    let bed = Arc::new(Sleeper::default());
     loop {
         // The last job had no more pieces, so this thread leaves its team.
         let left = team.take().is_some_and(|team| {
@@ -1031,14 +1063,11 @@ fn serve(pool: &'static Pool, slot: usize) {
                     deadline = None;
                 }
                 // A job pushed after this look finds this thread counted as
-                // sleeping and wakes it. A wake is taken once, so a thread
-                // woken with no call to take sleeps on.
-                q.sleeping += 1;
-                loop {
-                    q = pool.ready.wait(q).unwrap_or_else(PoisonError::into_inner);
-                    if q.wakes > 0 {
-                        break;
-                    }
+                // sleeping and may wake it. One woken without a call to it
+                // sleeps on.
+                q.asleep.push(Arc::clone(&bed));
+                while !bed.called.swap(false, Ordering::Relaxed) {
+                    q = bed.ready.wait(q).unwrap_or_else(PoisonError::into_inner);
                 }
                 q.wakes -= 1;
                 called = true;
@@ -1046,7 +1075,7 @@ fn serve(pool: &'static Pool, slot: usize) {
             let wakes = q.call_threads(Some(&job), ARRIVAL);
             (job, wakes)
         };
-        pool.wake(wakes);
+        wakes.send();
         worked = {
             let _back = job.team.as_ref().map(|team| PutBack::after(team, true));
             job.work()
@@ -2028,7 +2057,7 @@ fn run_driver(
         // when it finds pieces left for others.
         q.call_threads(Some(&job), (1, usize::MAX))
     };
-    pool.wake(wakes);
+    wakes.send();
     match &place {
         None => {
             job.work();
@@ -2069,7 +2098,7 @@ fn help_team(pool: &Pool, job: &Job, team: &Arc<Team>) {
             let wakes = q.call_threads(Some(&other), ARRIVAL);
             (other, wakes)
         };
-        pool.wake(wakes);
+        wakes.send();
         let _back = PutBack::after(team, true);
         other.work();
         until = Instant::now() + LINGER;
@@ -2231,7 +2260,7 @@ mod tests {
                 && q.lingering == 0
                 && q.expected == 0
                 && q.starting == 0
-                && q.sleeping == q.threads;
+                && q.asleep.len() == q.threads;
             last = format!(
                 "jobs {} open {open} blocked {} wakes {} lingering {} expected {} starting {} sleeping {} of {}",
                 q.jobs.len(),
@@ -2240,7 +2269,7 @@ mod tests {
                 q.lingering,
                 q.expected,
                 q.starting,
-                q.sleeping,
+                q.asleep.len(),
                 q.threads
             );
             drop(q);
@@ -2849,7 +2878,7 @@ mod tests {
             while stop.load(Ordering::Relaxed) < 3 {
                 let q = pool().lock();
                 assert!(q.expected <= q.lingering, "expected {} lingering {}", q.expected, q.lingering);
-                let counted = q.sleeping + q.wakes + q.lingering + q.starting;
+                let counted = q.asleep.len() + q.wakes + q.lingering + q.starting;
                 assert!(counted <= q.threads, "{counted} counted of {} threads", q.threads);
                 assert!(q.threads <= MAX_THREADS);
                 drop(q);

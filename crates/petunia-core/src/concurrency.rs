@@ -21,6 +21,10 @@
 //! decode another's. The threads at work never pass the budget all the same
 //! (see [`petunia_kernels::pool::team`]).
 //!
+//! Some codecs can only split a tile by doing part of its work twice. They ask
+//! [`inner_parallelism_at_cost`], which counts the tiles that share the
+//! threads and says when the split pays.
+//!
 //! [`set_num_threads`] replaces "every core" as the process-wide default, and
 //! so does `PETUNIA_NUM_THREADS` when it is set to a positive number. They
 //! are for a caller that cannot reach [`pin`], such as a Python program, or
@@ -35,6 +39,9 @@ pub use petunia_kernels::pool::{blocked, cores};
 
 thread_local! {
     static BUDGET: Cell<Budget> = const { Cell::new(Budget::Ambient) };
+    /// How many units the threads of `BUDGET` are for, this thread's and those
+    /// that run beside it.
+    static SHARING: Cell<usize> = const { Cell::new(1) };
 }
 
 /// What this thread may use.
@@ -60,6 +67,17 @@ pub fn inner_parallelism() -> usize {
         Budget::Ambient => num_threads(),
         Budget::Pinned(n) | Budget::Walk { share: n, .. } => n,
     }
+}
+
+/// [`inner_parallelism`] for a decode whose parts take `cost` times the work
+/// of the whole between them, as when each has to find where it starts.
+///
+/// That is `1` unless enough threads have nothing else to do. Two tiles on
+/// eight threads are worth splitting at half again the work, and four tiles on
+/// four threads are not, as every thread has one.
+pub fn inner_parallelism_at_cost(cost: f32) -> usize {
+    let threads = inner_parallelism();
+    if SHARING.with(Cell::get) as f32 * cost <= threads as f32 { threads } else { 1 }
 }
 
 /// What [`set_num_threads`] was last given, or zero.
@@ -120,7 +138,7 @@ pub fn shared_parallelism() -> usize {
 /// the previous value afterward. Inside `f`, [`shared_parallelism`] is `n`
 /// too, so a pin inside a `par_tiles` worker holds for what `f` builds.
 pub fn pin<R>(n: usize, f: impl FnOnce() -> R) -> R {
-    let _restore = Restore::set(Budget::Pinned(n.max(1)));
+    let _restore = Restore::set(Budget::Pinned(n.max(1)), 1);
     f()
 }
 
@@ -132,7 +150,7 @@ pub fn pin<R>(n: usize, f: impl FnOnce() -> R) -> R {
 /// work after, such as a pool thread.
 pub fn as_walk_worker<R>(share: usize, walk: usize, f: impl FnOnce() -> R) -> R {
     let share = share.max(1);
-    let _restore = Restore::set(Budget::Walk { share, walk: walk.max(share) });
+    let _restore = Restore::set(Budget::Walk { share, walk: walk.max(share) }, 1);
     f()
 }
 
@@ -147,38 +165,70 @@ pub(crate) struct UnitThreads {
     units: usize,
     budget: usize,
     begun: AtomicUsize,
+    /// How many units the call's own budget is for.
+    sharing: usize,
+}
+
+/// The threads of one unit of a call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Share {
+    pub(crate) threads: usize,
+    /// How many units those threads are for.
+    sharing: usize,
+}
+
+impl Share {
+    /// [`pin`] to the share.
+    pub(crate) fn pin<R>(self, f: impl FnOnce() -> R) -> R {
+        let _restore = Restore::set(Budget::Pinned(self.threads), self.sharing);
+        f()
+    }
+
+    /// [`as_walk_worker`] with the share.
+    pub(crate) fn as_walk_worker<R>(self, walk: usize, f: impl FnOnce() -> R) -> R {
+        let _restore = Restore::set(Budget::Walk { share: self.threads, walk: walk.max(self.threads) }, self.sharing);
+        f()
+    }
 }
 
 impl UnitThreads {
     pub(crate) fn new(units: usize, budget: usize) -> Self {
-        UnitThreads { units, budget: budget.max(1), begun: AtomicUsize::new(0) }
+        UnitThreads { units, budget: budget.max(1), begun: AtomicUsize::new(0), sharing: SHARING.with(Cell::get) }
     }
 
     /// The threads of the unit that starts now, for units that start in no
     /// known order.
-    pub(crate) fn next(&self) -> usize {
+    pub(crate) fn next(&self) -> Share {
         self.of(self.begun.fetch_add(1, Ordering::Relaxed))
     }
 
     /// The threads of a unit that `before` others started ahead of.
-    pub(crate) fn of(&self, before: usize) -> usize {
-        if self.units.saturating_sub(before) < self.budget { self.budget } else { 1 }
+    ///
+    /// Units take about as long as each other, so they run in rounds of one to
+    /// a thread, and those of the last round share the threads.
+    pub(crate) fn of(&self, before: usize) -> Share {
+        if self.units.saturating_sub(before) >= self.budget {
+            return Share { threads: 1, sharing: 1 };
+        }
+        let round = self.units.saturating_sub(before - before % self.budget).clamp(1, self.budget);
+        Share { threads: self.budget, sharing: self.sharing * round }
     }
 }
 
 /// This thread's budget as it was, put back when dropped, so a panic that a
 /// pool thread survives does not leave the setting behind.
-struct Restore(Budget);
+struct Restore(Budget, usize);
 
 impl Restore {
-    fn set(budget: Budget) -> Self {
-        Restore(BUDGET.with(|b| b.replace(budget)))
+    fn set(budget: Budget, sharing: usize) -> Self {
+        Restore(BUDGET.with(|b| b.replace(budget)), SHARING.with(|s| s.replace(sharing)))
     }
 }
 
 impl Drop for Restore {
     fn drop(&mut self) {
         BUDGET.with(|b| b.set(self.0));
+        SHARING.with(|s| s.set(self.1));
     }
 }
 
@@ -204,11 +254,30 @@ mod tests {
     #[test]
     fn a_unit_gets_every_thread_once_some_have_no_unit() {
         let few = UnitThreads::new(3, 8);
-        assert_eq!([few.next(), few.next(), few.next()], [8, 8, 8]);
+        assert_eq!([few.next().threads, few.next().threads, few.next().threads], [8, 8, 8]);
         let many = UnitThreads::new(10, 4);
-        let given: Vec<usize> = (0..10).map(|_| many.next()).collect();
+        let given: Vec<usize> = (0..10).map(|_| many.next().threads).collect();
         assert_eq!(given, [1, 1, 1, 1, 1, 1, 1, 4, 4, 4]);
-        assert_eq!(UnitThreads::new(5, 1).next(), 1);
+        assert_eq!(UnitThreads::new(5, 1).next().threads, 1);
+    }
+
+    #[test]
+    fn a_split_that_costs_work_waits_for_enough_free_threads() {
+        // The threads each unit splits on, at half again the work.
+        let given = |units: usize, budget: usize| -> Vec<usize> {
+            let shares = UnitThreads::new(units, budget);
+            (0..units).map(|i| shares.of(i).pin(|| inner_parallelism_at_cost(1.5))).collect()
+        };
+        assert_eq!(given(1, 2), [2]);
+        assert_eq!(given(2, 8), [8, 8]);
+        assert_eq!(given(4, 4), [1; 4], "every thread has a unit");
+        assert_eq!(given(6, 8), [1; 6], "two threads are too few to pay for six splits");
+        assert_eq!(given(9, 8), [1, 1, 1, 1, 1, 1, 1, 1, 8], "the ninth has all eight to itself");
+        assert_eq!(given(11, 4), [1; 11]);
+        // Units of a unit share what it shares.
+        let inside = UnitThreads::new(2, 8).of(0).pin(|| given(4, 8));
+        assert_eq!(inside, [1; 4]);
+        assert_eq!(pin(8, || inner_parallelism_at_cost(1.5)), 8, "a pin starts afresh");
     }
 
     #[test]

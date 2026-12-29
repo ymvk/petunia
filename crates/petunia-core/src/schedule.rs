@@ -24,7 +24,11 @@
 //! threads of the pool in `petunia_kernels`, kept from one read to the next.
 //! A decode runs on its worker alone while there is a job for every worker.
 //! Once fewer are left to start, a codec with threads of its own gets the
-//! whole budget, and the workers with no job left help it. The run is one
+//! whole budget, and the workers with no job left help it. A codec whose
+//! threads do more work between them than one alone uses them only where
+//! enough would otherwise stand idle
+//! ([`inner_parallelism_at_cost`](crate::concurrency::inner_parallelism_at_cost)).
+//! No reader decides any of this, so every format is scheduled alike. The run is one
 //! [`pool::team`], so its threads at work never pass the budget. With one
 //! worker, [`run`] is a plain loop on the calling thread that leaves the codec
 //! the whole budget.
@@ -492,7 +496,7 @@ fn disjoint<U: Sync>(
                 return;
             }
             let mut rows = DstRows(DstRowsInner::Block(bm));
-            if let Err(e) = pin(threads.next(), || fill(&jobs[i], &mut rows)) {
+            if let Err(e) = threads.next().pin(|| fill(&jobs[i], &mut rows)) {
                 stop.store(true, Ordering::Relaxed);
                 failed.record(i, e);
             }
@@ -649,7 +653,7 @@ fn in_order<U: Sync, D: Send>(
             if gate.stopped() {
                 return;
             }
-            match pin(threads.of(i), || decode(job)) {
+            match threads.of(i).pin(|| decode(job)) {
                 Ok(unit) => {
                     let mut h = lock(&held);
                     let slot = i & h.mask;

@@ -403,10 +403,9 @@ impl KfbLevel {
         // what a brightfield scanner leaves where it declined to image - the
         // rendered slide is continuous under it, with the absent slots reading
         // as slide glass rather than as holes.
-        let mut out = vec![0xFFu8; out_w as usize * out_h as usize * bpp];
-
         let region = LevelRect::new(x.0, y.0, x.1, y.1);
         let jobs: Vec<Job<(u32, u32)>> = schedule::grid_jobs(region, (tw, th)).collect();
+        let mut out = petunia_core::array::filled_for(out_w as usize * out_h as usize * bpp, &[0xFF], jobs.len());
 
         let decode = |job: &Job<(u32, u32)>| -> Result<Option<Array>> {
             let (ox, oy) = (job.unit.0 * tw, job.unit.1 * th);

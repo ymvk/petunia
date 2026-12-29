@@ -270,11 +270,15 @@ impl Level {
             return Ok(Array::new([1, 1, out_h, out_w, n_ch], ChannelStorage::Interleaved, st));
         }
         let whole = y0 == 0 && x0 == 0 && y1 == self.info.height && x1 == self.info.width;
-        if whole && self.partial_geometry()?.is_none() {
+        // Before the buffer, as it may read the strip's headers: threads awake
+        // for the clearing would only wait through that.
+        let geometry = self.partial_geometry()?;
+        if whole && geometry.is_none() {
             return self.decode_full_strip();
         }
-        let mut out = petunia_core::array::zeroed(out_w as usize * out_h as usize * st.bytes() * n_ch as usize);
-        self.paste_region(y0, y1, x0, x1, &mut out)?;
+        let bands = geometry.as_ref().map_or(1, |g| out_h.div_ceil(g.mcu_h * g.info.band_least(0).max(1)));
+        let mut out = petunia_core::array::zeroed_for(out_w as usize * out_h as usize * st.bytes() * n_ch as usize, bands as usize);
+        self.paste_region(geometry.as_ref(), y0, y1, x0, x1, &mut out)?;
         Array::from_raw(out, [1, 1, out_h, out_w, n_ch], ChannelStorage::Interleaved, st)
     }
 
@@ -304,11 +308,11 @@ impl Level {
     /// Decode the non-empty region `[y0..y1) x [x0..x1)` into `out`, which
     /// holds exactly its interleaved pixels.
     ///
-    /// Partial-decodes when the level allows it, and otherwise decodes the
-    /// whole strip and copies the region out of it.
-    fn paste_region(&self, y0: u32, y1: u32, x0: u32, x1: u32, out: &mut [u8]) -> Result<()> {
-        if self.paste_bands(y0, y1, x0, x1, out)? {
-            return Ok(());
+    /// Partial-decodes through `geometry`, and without one decodes the whole
+    /// strip and copies the region out of it.
+    fn paste_region(&self, geometry: Option<&Geometry<'_>>, y0: u32, y1: u32, x0: u32, x1: u32, out: &mut [u8]) -> Result<()> {
+        if let Some(geometry) = geometry {
+            return self.paste_bands(geometry, y0, y1, x0, x1, out);
         }
         let bpp = self.info.sample_type.bytes() * self.info.axes.c.size as usize;
         let jobs = [Job { unit: (), src: LevelRect::new(x0, y0, x1, y1), dst: LevelRect::new(0, 0, x1 - x0, y1 - y0) }];
@@ -395,8 +399,7 @@ impl Level {
     }
 
     /// Decode the region into `out` through the partial decode, in bands of
-    /// whole MCU rows that decode concurrently. `false`, with `out`
-    /// untouched, when the level cannot be partial-decoded.
+    /// whole MCU rows that decode concurrently.
     ///
     /// Each band reads and decodes only its own MCU rows and restart chunks,
     /// and the rows next to them where smoothing the chroma reaches into
@@ -404,18 +407,14 @@ impl Level {
     /// goes, none shorter than the frame's sampling allows without decoding
     /// more beyond the bands than inside them. On one thread this is the
     /// single partial decode it always was.
-    fn paste_bands(&self, y0: u32, y1: u32, x0: u32, x1: u32, out: &mut [u8]) -> Result<bool> {
-        let Some(geometry) = self.partial_geometry()? else {
-            return Ok(false);
-        };
+    fn paste_bands(&self, geometry: &Geometry<'_>, y0: u32, y1: u32, x0: u32, x1: u32, out: &mut [u8]) -> Result<()> {
         let mcu_h = geometry.mcu_h;
         let bpp = self.info.sample_type.bytes() * self.info.axes.c.size as usize;
         let canvas = Canvas::new(out, x1 - x0, y1 - y0, bpp)?;
         schedule::run_bands(canvas, y0 % mcu_h, mcu_h, geometry.info.band_least(0), |rows, dst| {
             let at = LevelRect::new(x0, y0 + rows.start, x1, y0 + rows.end);
-            self.with_band(&geometry, at, 0, |strip, starts| decode_segments(strip, starts, geometry.frame, 0, at, dst))
-        })?;
-        Ok(true)
+            self.with_band(geometry, at, 0, |strip, starts| decode_segments(strip, starts, geometry.frame, 0, at, dst))
+        })
     }
 
     /// The whole level reduced `2^shift` times in each direction, or `None`
@@ -638,7 +637,7 @@ impl LevelBackend for Level {
         let full = sel.c == (0, n) && (layout == ChannelStorage::Interleaved || n == 1);
         if full && !rect.is_empty() {
             self.check(rect.y0, rect.y1, rect.x0, rect.x1)?;
-            return self.paste_region(rect.y0, rect.y1, rect.x0, rect.x1, out);
+            return self.paste_region(self.partial_geometry()?.as_ref(), rect.y0, rect.y1, rect.x0, rect.x1, out);
         }
         petunia_core::backend::fill_from(out, self.decode(rect, sel, layout)?.as_slice())
     }

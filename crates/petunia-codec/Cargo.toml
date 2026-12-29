@@ -50,3 +50,7 @@ webp = ["dep:petunia-webp"]
 [dev-dependencies]
 # Encodes the lossless test files the WebP tests decode.
 image-webp = "0.2.4"
+
+[lints.rust]
+# cargo-fuzz sets `fuzzing`, which cuts LZW streams into parts as small as its inputs.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }

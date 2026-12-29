@@ -641,8 +641,7 @@ pub fn decode_jpeg_into(bytes: &[u8], dims: TileDims, hints: &CodecHints<'_>, sr
     } else {
         petunia_codec::jpeg::Channels::Rgb
     };
-    let spare = petunia_core::concurrency::inner_parallelism();
-    let (w, h) = petunia_codec::jpeg::Jpeg::new(bytes, channels, dims.width.max(dims.height) as usize).threads(spare).decode_rect(src, dst)?;
+    let (w, h) = petunia_codec::jpeg::Jpeg::new(bytes, channels, dims.width.max(dims.height) as usize).decode_rect(src, dst)?;
     if (w, h) != (dims.width, dims.height) {
         return Err(Error::InvalidFormat(format!(
             "DICOM JPEG frame {w}x{h} doesn't match declared {}x{}",
