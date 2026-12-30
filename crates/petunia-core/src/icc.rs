@@ -74,9 +74,9 @@ impl SrgbTransform {
 
     /// Apply in place to a raw 8-bit interleaved buffer of `n_channels`.
     ///
-    /// Handles 3 (RGB) and 4 (RGBA) channels; other counts are a no-op
-    /// returning `false`. Callers holding loose bytes rather than an [`Array`]
-    /// use this directly.
+    /// Handles 3 (RGB) and 4 (RGBA) channels; other counts, and a buffer that
+    /// ends inside a pixel, are a no-op returning `false`. Callers holding
+    /// loose bytes rather than an [`Array`] use this directly.
     #[must_use = "`false` means the bytes were left as they were"]
     pub fn apply_rgb8(&self, data: &mut [u8], n_channels: u32) -> bool {
         let (transform, step) = match n_channels {
@@ -84,8 +84,11 @@ impl SrgbTransform {
             4 => (&self.rgba, 4usize),
             _ => return false,
         };
+        if !data.len().is_multiple_of(step) {
+            return false;
+        }
         const PARALLEL_BYTES: usize = 256 * 1024;
-        let budget = if data.len() >= PARALLEL_BYTES && data.len().is_multiple_of(step) {
+        let budget = if data.len() >= PARALLEL_BYTES {
             crate::concurrency::inner_parallelism()
         } else {
             1
@@ -108,7 +111,20 @@ impl SrgbTransform {
 
 #[cfg(test)]
 mod tests {
-    use super::SrgbTransform;
+    use super::{DataType, Intent, Profile, SrgbTransform, Transform};
+
+    /// A buffer that ends inside a pixel is left as it was, like one whose
+    /// channel count has no colour to convert.
+    #[test]
+    fn a_buffer_that_ends_inside_a_pixel_is_refused() {
+        let to = |kind| Transform::new(&Profile::new_sRGB(), &Profile::new_sRGB(), kind, Intent::Perceptual).unwrap();
+        let transform = SrgbTransform { rgb: to(DataType::RGB8), rgba: to(DataType::RGBA8) };
+        for (channels, len, whole) in [(3, 12, true), (3, 13, false), (4, 12, true), (4, 13, false), (3, 0, true), (5, 10, false)] {
+            let mut data = vec![90u8; len];
+            assert_eq!(transform.apply_rgb8(&mut data, channels), whole, "{len} bytes of {channels} channels");
+            assert!(whole || data.iter().all(|&b| b == 90));
+        }
+    }
 
     /// The transform must be `Send + Sync` so one built handle can be
     /// shared across the `par_tiles` decode threads (`apply(&self, ..)`).

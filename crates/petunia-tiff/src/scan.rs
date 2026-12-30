@@ -216,6 +216,16 @@ impl Level {
         &self.inner.info
     }
 
+    /// [`Level::level_info`], without [`LevelBackend`] in scope.
+    pub fn info(&self) -> &LevelInfo {
+        &self.inner.info
+    }
+
+    /// TIFF compression tag value for this level (e.g. `7` for JPEG,
+    /// `1` for uncompressed).
+    pub fn compression(&self) -> u16 {
+        self.inner.compression()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -257,26 +267,20 @@ impl LevelBackend for Level {
         sel: Selection,
         layout: ChannelStorage,
     ) -> Result<Array> {
-        let rect = petunia_core::tile_rect(LevelBackend::info(self), col, row);
-        if !self.inner.tiled() || self.inner.planar_separate() {
+        let info = &self.inner.info;
+        let rect = petunia_core::tile_rect(info, col, row);
+        // A stored tile is always the full `tile_width x tile_height`, padded
+        // where the level runs out, and only the part inside the level is the
+        // tile's. A tile past the grid is empty.
+        let edge = !rect.is_empty() && (rect.width(), rect.height()) != (info.tile_width, info.tile_height);
+        if edge || !self.inner.tiled() || self.inner.planar_separate() {
             // Stripped TIFFs have no tile grid to decode from; the default's
             // region path is the only one there is. A planar-separate tile
             // reads as a region too, which decodes only the planes asked for,
             // each straight into its place in the layout asked for.
             return self.decode(rect, sel, layout);
         }
-        // A stored tile is always the full `tile_width x tile_height`, padded
-        // where the level runs out. `decode_tile` promises the same pixels
-        // `decode(tile_rect(..))` returns, so the padding is cropped off here -
-        // otherwise an edge tile carries rows and columns that are not in the
-        // level, and a caller cropping by `tile_rect` reads past its own data.
         let tile = self.inner.decode_tile(col, row)?;
-        let tile = if tile.width() != rect.width() || tile.height() != rect.height() {
-            let (w, h) = (rect.width().min(tile.width()), rect.height().min(tile.height()));
-            tile.crop(0, 0, w, h)?
-        } else {
-            tile
-        };
         Ok(tile.select_channels(sel.c.0, sel.c.1)?.to_layout(layout))
     }
 }

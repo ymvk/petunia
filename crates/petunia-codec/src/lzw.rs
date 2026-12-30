@@ -48,11 +48,34 @@ use petunia_kernels::pool::{Grain, for_range_into};
 /// Tolerates a stream that ends by running out of input, or that carries junk
 /// after the data, leaving the size judgement to the caller.
 ///
+/// The result is as long as the stream says, which can be over two thousand
+/// times the length of `input`. A caller that knows how many bytes it can use
+/// says so to [`decode_tiff_up_to`].
+///
 /// # Errors
 ///
 /// [`Error::Decode`] when the stream fails before producing any output.
 pub fn decode_tiff(input: &[u8]) -> Result<Vec<u8>> {
     decode(input, None)
+}
+
+/// [`decode_tiff`] for a caller that uses at most `most` bytes.
+///
+/// Decodes no more than those, in memory that grows as they come, so a stream
+/// that stands for far more than its image takes no more than the image does.
+///
+/// # Errors
+///
+/// [`Error::Decode`] when the stream fails before producing any output.
+pub fn decode_tiff_up_to(input: &[u8], most: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    match decode_growing(input, 0, None, most, &mut out) {
+        End::Bad if out.is_empty() => Err(Error::Decode("LZW: a code past the end of the table".into())),
+        _ => {
+            out.truncate(most);
+            Ok(out)
+        }
+    }
 }
 
 /// Decode one TIFF-LZW strip or tile whose decoded length is known.
@@ -297,21 +320,18 @@ thread_local! {
 fn decode(input: &[u8], len: Option<usize>) -> Result<Vec<u8>> {
     match len {
         Some(len) => decode_tiff_sized(input, len),
-        None => {
-            let mut out = Vec::new();
-            match decode_growing(input, 0, None, usize::MAX, &mut out) {
-                End::Bad if out.is_empty() => Err(Error::Decode("LZW: a code past the end of the table".into())),
-                _ => Ok(out),
-            }
-        }
+        None => decode_tiff_up_to(input, usize::MAX),
     }
 }
 
-/// Double `out`, for a decode whose size is not known.
+/// Double `out`, for a decode whose size is not known, or give it what a
+/// decode of `most` bytes needs when that is less.
 #[cold]
 #[inline(never)]
-fn grow(out: &mut Vec<u8>) {
-    out.resize(out.len() * 2, 0);
+fn grow(out: &mut Vec<u8>, most: usize) {
+    let len = (out.len() * 2).min(most.saturating_add(MAX_STRING + SLACK));
+    out.reserve_exact(len - out.len());
+    out.resize(len, 0);
 }
 
 /// Decode directly into a fixed-length output slice. Uses the unguarded fast
@@ -397,9 +417,15 @@ fn decode_loop_slice(input: &[u8], out: &mut [u8]) -> Result<usize> {
                 let entry = table[code];
                 let n = (entry & 0xffff) as usize;
                 let src = (entry >> 16) as usize;
-                let take = n.min(rem);
-                let (done, ahead) = out.split_at_mut(p);
-                ahead[..take].copy_from_slice(&done[src..src + take]);
+                // Most strings are short, and all of a strip of a few rows is
+                // decoded here.
+                if n <= SLACK && rem >= SLACK {
+                    copy_string(out, src, p, n);
+                } else {
+                    let take = n.min(rem);
+                    let (done, ahead) = out.split_at_mut(p);
+                    ahead[..take].copy_from_slice(&done[src..src + take]);
+                }
                 n
             } else if code == CLEAR {
                 (width, next, prev_len) = (9, FIRST, 0);
@@ -477,7 +503,7 @@ fn decode_growing(input: &[u8], from: usize, to: Option<usize>, most: usize, out
             if p >= most {
                 break End::Done;
             }
-            grow(out);
+            grow(out, most);
         }
         let n = if code < CLEAR {
             out[p] = code as u8;
@@ -555,6 +581,56 @@ mod tests {
         let mut junk = encoded.clone();
         junk.extend_from_slice(&[0xFF; 16]);
         assert_eq!(decode_tiff_sized(&junk, data.len()).unwrap(), data);
+    }
+
+    /// A strip of a few rows is decoded without the room the fast loop needs,
+    /// and stops at its last byte wherever in a string that is.
+    #[test]
+    fn a_short_output_is_the_start_of_the_full_decode() {
+        let mut state = 0x9e37_79b9_u32;
+        let mut next = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as usize % n
+        };
+        for round in 0..if cfg!(miri) { 6 } else { 400 } {
+            let len = 1 + next(6000);
+            let mut data = Vec::with_capacity(len);
+            while data.len() < len {
+                let (value, step, run) = (next(256), next(3), 1 + next(60));
+                data.extend((0..run).map(|i| (value + i * step) as u8));
+            }
+            data.truncate(len);
+            let coded = encode_tiff(&data).unwrap();
+            for size in [len, len.saturating_sub(1), len + 1 + next(40), next(len + 1), next(len + 1).min(40)] {
+                let mut out = vec![7; size];
+                let n = decode_loop_slice(&coded, &mut out).unwrap();
+                assert_eq!(n, size.min(len), "round {round}: {size} of {len} bytes");
+                assert!(out[..n] == data[..n], "round {round}: {size} of {len} bytes");
+            }
+        }
+    }
+
+    /// A stream that stands for far more than its caller can use gives the
+    /// head of it, in memory for the head alone.
+    #[test]
+    fn a_decode_up_to_a_size_neither_goes_past_it_nor_grows_past_it() {
+        let data: Vec<u8> = (0..4u32 << 20).map(|i| (i >> 16) as u8).collect();
+        let encoded = encode_tiff(&data).expect("encode");
+        assert!(encoded.len() < data.len() / 100);
+        for most in [0, 1, 5000, 65_536, 1_000_003, data.len() - 1, data.len(), data.len() + 9, usize::MAX] {
+            let got = decode_tiff_up_to(&encoded, most).expect("decode");
+            assert!(got == data[..most.min(data.len())], "{most}");
+            if most < data.len() {
+                let room = most + 2 * encoded.len() + MAX_STRING + SLACK;
+                assert!(got.capacity() <= room, "{} bytes set aside for {most}", got.capacity());
+            }
+        }
+        // As with no size given, junk after the data ends it and junk before
+        // it is an error.
+        assert_eq!(decode_tiff_up_to(&[&encode_tiff(&data[..100]).unwrap()[..], &[0xFF; 8]].concat(), 200).unwrap(), data[..100]);
+        assert!(decode_tiff_up_to(&[0xFF; 8], 200).is_err());
     }
 
     /// Incompressible input must still round-trip, because LZW can expand and

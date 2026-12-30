@@ -9,21 +9,21 @@
 //! Rust-side parallel tile iteration, exposed to Python as pull iterators.
 //!
 //! The core parallel tile walks are push-based, driving a sink from an internal
-//! thread pool. This module bridges push to pull with a bounded channel. A
-//! background thread runs the parallel walk with a sink that sends each decoded
-//! tile, and the Python iterator receives one per step. The parallelism is in
+//! thread pool. This module bridges push to pull with a bounded queue. A
+//! background thread runs the parallel walk with a sink that queues each decoded
+//! tile, and the Python iterator takes one per step. The parallelism is in
 //! the decode, with the interpreter lock released throughout, and the iterator
 //! reacquires it only to move a finished buffer into an array.
 //!
 //! Two knobs are distinct from each other. `threads` is the degree of
 //! parallelism, meaning how many tiles decode at once, and `queue` is the
-//! channel capacity, meaning how far ahead decoding runs before it blocks.
+//! queue's capacity, meaning how far ahead decoding runs before it blocks.
 //! Keep `queue` at least `threads`, or a full queue starves the workers.
 //! Tiles arrive in completion order rather than grid order, so every yielded
 //! item carries its own coordinates.
 
-use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::{Mutex, PoisonError};
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread::JoinHandle;
 
 use petunia_core::{ChannelStorage, Error, Image, Plane, Result, TileOut as Tile, Tiles};
@@ -38,35 +38,154 @@ use crate::to_pyerr;
 type Coords = (u32, u32, u32, u32, u32, u32);
 type Msg = std::result::Result<Tile, Error>;
 
+/// The tiles decoded and not yet asked for, at most `capacity` of them.
+///
+/// Threads wait here on a [`Condvar`] and not in a channel of the standard
+/// library, whose waits on macOS use a semaphore that belongs to the thread
+/// and that a forked child does not inherit. Once a thread had waited for a
+/// tile that way, a walk in a child forked by it would end the child.
+struct Queue {
+    capacity: usize,
+    state: Mutex<Queued>,
+    /// A tile was queued, or the last one has been.
+    filled: Condvar,
+    /// A place came free, or nothing is wanted any more.
+    freed: Condvar,
+}
+
+#[derive(Default)]
+struct Queued {
+    tiles: VecDeque<Msg>,
+    /// No more tiles will come.
+    ended: bool,
+    /// No more tiles are wanted.
+    closed: bool,
+    /// The threads that wait for a place, and for a tile. Waking costs a
+    /// system call even when no thread waits, so it is left out then.
+    pushing: usize,
+    taking: usize,
+}
+
+impl Queue {
+    fn new(capacity: usize) -> Self {
+        Queue { capacity: capacity.max(1), state: Mutex::default(), filled: Condvar::new(), freed: Condvar::new() }
+    }
+
+    /// The lock is held for a few instructions, so a thread that finds it
+    /// taken tries again a few times before it sleeps.
+    fn lock(&self) -> MutexGuard<'_, Queued> {
+        for _ in 0..100 {
+            match self.state.try_lock() {
+                Ok(state) => return state,
+                Err(TryLockError::Poisoned(state)) => return state.into_inner(),
+                Err(TryLockError::WouldBlock) => std::hint::spin_loop(),
+            }
+        }
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The state, after a short wait for `ready` that does not sleep. Small
+    /// tiles come every few microseconds, and to sleep and be woken for each
+    /// takes longer than that.
+    fn lock_once(&self, ready: impl Fn(&Queued) -> bool) -> MutexGuard<'_, Queued> {
+        for step in 0..10u32 {
+            let state = self.lock();
+            if ready(&state) {
+                return state;
+            }
+            drop(state);
+            if step < 7 {
+                (0..step * step).for_each(|_| std::hint::spin_loop());
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        self.lock()
+    }
+
+    /// Queue `tile` once there is a place for it, or give it back when no more
+    /// are wanted.
+    fn push(&self, tile: Msg) -> std::result::Result<(), Msg> {
+        let mut state = self.lock_once(|state| state.tiles.len() < self.capacity || state.closed);
+        while state.tiles.len() >= self.capacity && !state.closed {
+            state.pushing += 1;
+            state = self.freed.wait(state).unwrap_or_else(PoisonError::into_inner);
+            state.pushing -= 1;
+        }
+        if state.closed {
+            return Err(tile);
+        }
+        state.tiles.push_back(tile);
+        let wake = state.taking > 0;
+        drop(state);
+        if wake {
+            self.filled.notify_one();
+        }
+        Ok(())
+    }
+
+    /// The next tile once there is one, or `None` when no more will come.
+    fn take(&self) -> Option<Msg> {
+        let mut state = self.lock_once(|state| !state.tiles.is_empty() || state.ended);
+        while state.tiles.is_empty() && !state.ended {
+            state.taking += 1;
+            state = self.filled.wait(state).unwrap_or_else(PoisonError::into_inner);
+            state.taking -= 1;
+        }
+        let tile = state.tiles.pop_front();
+        let wake = state.pushing > 0;
+        drop(state);
+        if wake {
+            self.freed.notify_one();
+        }
+        tile
+    }
+
+    /// Say that no more tiles will come.
+    fn end(&self) {
+        self.lock().ended = true;
+        self.filled.notify_all();
+    }
+
+    /// Say that no more tiles are wanted, and let go of those queued.
+    fn close(&self) {
+        let mut state = self.lock();
+        state.closed = true;
+        let unwanted = std::mem::take(&mut state.tiles);
+        drop(state);
+        self.freed.notify_all();
+        drop(unwanted);
+    }
+}
+
 /// Spawn the background decoder.
 ///
-/// Returns the receiving end of the bounded channel plus the join handle. The
-/// sink stays pure Rust, so no Python object ever crosses into a worker.
-#[allow(clippy::too_many_arguments)]
-fn spawn_par(
-    image: Image,
-    spec: Tiles,
-    queue: usize,
-) -> (Receiver<Msg>, JoinHandle<()>) {
-    let (tx, rx): (SyncSender<Msg>, Receiver<Msg>) = mpsc::sync_channel(queue.max(1));
-    let handle = std::thread::spawn(move || {
-        // Pure-Rust sink: push each decoded tile into the bounded channel. A
-        // failed send means the consumer dropped the receiver (early `break` /
-        // GC); return an Err so the core parallel-for stops its workers.
-        let sink = |tile: Tile| -> Result<()> {
-            tx.send(Ok(tile))
-                .map_err(|_| Error::Parse("petunia: tile receiver dropped".into()))
-        };
-        let result = image.par_tiles(spec, sink);
-        // A real decode error is delivered to the consumer. The "receiver
-        // dropped" sentinel is sent into a now-dead channel and quietly
-        // discarded - there is no one to tell, and it isn't the user's error.
-        if let Err(e) = result {
-            let _ = tx.send(Err(e));
+/// Returns the queue it fills plus the join handle. The sink stays pure Rust,
+/// so no Python object ever crosses into a worker.
+fn spawn_par(image: Image, spec: Tiles, queue: usize) -> Running {
+    /// Ends the queue when the walk does, by a panic too.
+    struct End(Arc<Queue>);
+    impl Drop for End {
+        fn drop(&mut self) {
+            self.0.end();
         }
-        // `tx` drops here -> the receiver observes Disconnected -> StopIteration.
+    }
+    let tiles = Arc::new(Queue::new(queue));
+    let to = End(Arc::clone(&tiles));
+    let handle = std::thread::spawn(move || {
+        // A push that fails means the iterator has gone (early `break` / GC),
+        // and the error it becomes stops the walk's workers.
+        let sink = |tile: Tile| -> Result<()> {
+            to.0.push(Ok(tile)).map_err(|_| Error::Parse("petunia: tile receiver dropped".into()))
+        };
+        // A real decode error is delivered to the consumer. The one the sink
+        // makes goes to a closed queue, which discards it: there is no one to
+        // tell, and it isn't the user's error.
+        if let Err(e) = image.par_tiles(spec, sink) {
+            let _ = to.0.push(Err(e));
+        }
     });
-    (rx, handle)
+    Running { tiles, handle }
 }
 
 /// Zero-pad tiles into one `(N, tile_h, tile_w[, C])` numpy stack, or
@@ -134,19 +253,22 @@ fn coords_of(t: &Tile) -> Coords {
     (t.col, t.row, t.x, t.y, t.width, t.height)
 }
 
-/// A walk in progress, which is the channel its tiles arrive on and the
-/// thread that feeds it.
+/// A walk in progress, which is the queue its tiles arrive in and the thread
+/// that feeds it.
 struct Running {
-    rx: Receiver<Msg>,
+    tiles: Arc<Queue>,
     handle: JoinHandle<()>,
 }
 
 impl Running {
-    /// Stop the walk. Dropping the receiver makes the workers' sends fail, so
+    /// Stop the walk. Closing the queue makes the workers' pushes fail, so
     /// they stop, and the feeding thread is joined, which leaves no thread
     /// behind an early `break` or a collected iterator.
+    ///
+    /// The join waits for the tiles in hand, so the caller has the interpreter
+    /// lock released.
     fn stop(self) {
-        drop(self.rx);
+        self.tiles.close();
         let _ = self.handle.join();
     }
 }
@@ -167,14 +289,14 @@ impl Walk {
     /// or ends is stopped here, so what follows finds it finished.
     fn next(&mut self) -> Result<Option<Tile>> {
         let Walk::Running(running) = self else { return Ok(None) };
-        match running.rx.recv() {
-            Ok(Ok(tile)) => Ok(Some(tile)),
+        match running.tiles.take() {
+            Some(Ok(tile)) => Ok(Some(tile)),
             ended => {
                 if let Walk::Running(running) = std::mem::replace(self, Walk::Finished) {
                     running.stop();
                 }
                 match ended {
-                    Ok(Err(e)) => Err(e),
+                    Some(Err(e)) => Err(e),
                     _ => Ok(None),
                 }
             }
@@ -208,25 +330,47 @@ impl Walk {
 
 /// A walk's tiles behind a lock, so the iterator can be passed between
 /// threads and whichever asks next gets the next tile.
-struct Shared(Mutex<Walk>);
+struct Shared {
+    walk: Mutex<Walk>,
+    /// The process the walk's threads run in. A forked child has a copy of the
+    /// walk, whose locks may be held for ever, and none of the threads.
+    process: u32,
+}
 
 impl Shared {
     fn new(running: Running) -> Self {
-        Shared(Mutex::new(Walk::Running(running)))
+        Shared { walk: Mutex::new(Walk::Running(running)), process: std::process::id() }
     }
 
     /// Run `f` on the walk with the interpreter lock released, since `f`
     /// waits on the decoding threads.
-    fn with<T: Send>(&self, py: Python<'_>, f: impl FnOnce(&mut Walk) -> T + Send) -> T {
-        py.detach(|| f(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner)))
+    fn with<T: Send>(&self, py: Python<'_>, f: impl FnOnce(&mut Walk) -> T + Send) -> PyResult<T> {
+        if self.process != std::process::id() {
+            return Err(crate::InvalidOperationError::new_err(
+                "this iterator was started in another process, which decodes its tiles; start one in this process",
+            ));
+        }
+        Ok(py.detach(|| f(&mut self.walk.lock().unwrap_or_else(PoisonError::into_inner))))
     }
 }
 
 impl Drop for Shared {
     fn drop(&mut self) {
-        let walk = self.0.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let walk = self.walk.get_mut().unwrap_or_else(PoisonError::into_inner);
         if let Walk::Running(running) = std::mem::replace(walk, Walk::Finished) {
-            running.stop();
+            if self.process != std::process::id() {
+                std::mem::forget(running);
+                return;
+            }
+            // Python drops an iterator with the interpreter lock held, and the
+            // threads that wait for it have nothing to do with this walk.
+            // There is no lock to release once the interpreter is shutting
+            // down.
+            let mut running = Some(running);
+            let _ = Python::try_attach(|py| py.detach(|| running.take().map(Running::stop)));
+            if let Some(running) = running {
+                running.stop();
+            }
         }
     }
 }
@@ -263,9 +407,8 @@ impl ParTileIterator {
         c: (u32, u32),
     ) -> Self {
         let plane = spec.plane_of();
-        let (rx, handle) = spawn_par(image, spec, queue);
         ParTileIterator {
-            walk: Shared::new(Running { rx, handle }),
+            walk: Shared::new(spawn_par(image, spec, queue)),
             tile_h: tile_size.1,
             tile_w: tile_size.0,
             plane,
@@ -284,7 +427,7 @@ impl ParTileIterator {
         let next = self.walk.with(py, |walk| match walk {
             Walk::Taken(by) => Err(*by),
             walk => Ok(walk.next()),
-        });
+        })?;
         let tile = match next {
             Err(by) => {
                 return Err(crate::InvalidOperationError::new_err(format!(
@@ -327,7 +470,7 @@ impl ParTileIterator {
     /// PetuniaError
     ///     When the iterator is already consumed.
     fn batched(&self, py: Python<'_>, n: usize) -> PyResult<BatchedParIterator> {
-        let running = self.walk.with(py, |walk| walk.hand_over("batched"))?;
+        let running = self.walk.with(py, |walk| walk.hand_over("batched"))??;
         Ok(BatchedParIterator {
             walk: Shared::new(running),
             batch: n.max(1),
@@ -360,9 +503,9 @@ impl ParTileIterator {
     // `to_*` is the intended numpy-conversion API name.
     #[allow(clippy::wrong_self_convention)]
     fn to_numpy_stack<'py>(&self, py: Python<'py>) -> PyResult<(Bound<'py, PyAny>, Vec<Coords>)> {
-        let running = self.walk.with(py, |walk| walk.hand_over("to_numpy_stack"))?;
+        let running = self.walk.with(py, |walk| walk.hand_over("to_numpy_stack"))??;
         let rest = Shared::new(running);
-        let tiles = rest.with(py, |walk| walk.take(usize::MAX)).map_err(to_pyerr)?;
+        let tiles = rest.with(py, |walk| walk.take(usize::MAX))?.map_err(to_pyerr)?;
         let coords: Vec<Coords> = tiles.iter().map(coords_of).collect();
         let stack = stack_tiles(py, &tiles, self.tile_h, self.tile_w)?;
         Ok((stack, coords))
@@ -392,7 +535,7 @@ impl BatchedParIterator {
         // One batch is filled with the interpreter lock released, then
         // marshalled under it. The last batch may be short.
         let batch = self.batch;
-        let tiles = self.walk.with(py, |walk| walk.take(batch)).map_err(to_pyerr)?;
+        let tiles = self.walk.with(py, |walk| walk.take(batch))?.map_err(to_pyerr)?;
         if tiles.is_empty() {
             return Ok(None);
         }

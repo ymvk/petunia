@@ -299,7 +299,7 @@ impl Sequences {
                 }
                 continue;
             }
-            #[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
+            #[cfg(all(target_arch = "aarch64", not(petunia_force_scalar), not(miri)))]
             if !self.huge && crate::kernel::fours(br, &l, out.as_ptr().cast(), out.len(), plain) != 0 {
                 // SAFETY: `fours` is not 0, and no offset takes 31 extra bits.
                 // The reader is reloaded here and by everything in this loop,

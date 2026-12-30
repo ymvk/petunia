@@ -26,23 +26,30 @@
 //! `file`, `http`, `https`, `s3`, `gs`, `azure`, `webdav`, `webdavs`, `ftp` and
 //! `ftps`. S3 reads its region from `AWS_REGION`, defaulting to `us-east-1`, an
 //! endpoint override from `AWS_ENDPOINT_URL`, and falls back to anonymous
-//! access when `AWS_ACCESS_KEY_ID` is unset.
+//! access when `AWS_ACCESS_KEY_ID` is unset, unless
+//! [`S3Options::credential_chain`](crate::options::S3Options::credential_chain)
+//! asks for the other places a credential may be. GCS falls back to it when it
+//! finds no credential, and Azure always needs one.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use opendal::{Operator, blocking};
 use petunia_core::{Error, Result};
+use reqwest::header::HeaderValue;
 use tokio::runtime::Runtime;
 use url::Url;
 
 use crate::options::RemoteOptions;
+use crate::process::PerProcess;
+
+static RT: PerProcess<Runtime> = PerProcess::new();
 
 /// Shared multi-thread runtime driving the blocking operator's async core.
 ///
 /// Two workers is enough for network-bound range fetches. It is built once and
-/// kept for the process, so repeat opens do not re-pay the spin-up.
+/// kept for the process, so repeat opens do not re-pay the spin-up. A forked
+/// child builds its own, as its parent's has no threads there.
 fn shared_runtime() -> &'static Runtime {
-    static RT: OnceLock<Runtime> = OnceLock::new();
     RT.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -69,6 +76,9 @@ enum Root {
 /// Both handles wrap the *same* built operator, since `blocking::Operator::new`
 /// takes the async one, so they share its configuration and connection pool
 /// rather than being two independent clients.
+///
+/// They work in the process that built them. In a child forked from it their
+/// requests are never answered, so a child builds its own.
 #[derive(Debug)]
 pub struct ObjectAccess {
     /// Handle for synchronous reads.
@@ -122,7 +132,7 @@ pub fn object_operator_with(url: &str, opts: &RemoteOptions) -> Result<ObjectAcc
     })
 }
 
-/// The runtime the blocking handles park on, for callers that need to spawn
+/// The runtime the blocking handles of this process park on, for callers that need to spawn
 /// their own async work against an [`ObjectAccess::asynchronous`] handle.
 pub fn runtime_handle() -> tokio::runtime::Handle {
     shared_runtime().handle().clone()
@@ -130,7 +140,8 @@ pub fn runtime_handle() -> tokio::runtime::Handle {
 
 /// Build a blocking operator rooted at `url`'s path, treated as a container.
 ///
-/// Keys handed to the operator afterwards resolve relative to it.
+/// Keys handed to the operator afterwards resolve relative to it. As with
+/// [`ObjectAccess`], a forked child builds its own.
 ///
 /// # Errors
 ///
@@ -165,9 +176,34 @@ fn blocking_operator(url: &Url, root: Root, opts: &RemoteOptions) -> Result<bloc
         .map_err(|e| io_err(format!("OpenDAL blocking::Operator::new failed: {e}")))
 }
 
+/// Whether requests to `url` are encrypted, and the server's certificate thus
+/// checked.
+fn checks_certificates(url: &Url, opts: &RemoteOptions) -> bool {
+    let endpoint = match url.scheme() {
+        "file" | "http" | "webdav" | "ftp" => return false,
+        "s3" => opts.s3.endpoint.clone().or_else(|| std::env::var("AWS_ENDPOINT_URL").ok()),
+        "azure" => opts.azure.endpoint.clone(),
+        _ => None,
+    };
+    !endpoint.is_some_and(|at| at.starts_with("http://"))
+}
+
 /// Scheme dispatch. The caller is responsible for holding a runtime guard when
 /// the result will be wrapped in a `blocking::Operator`.
 fn build(url: &Url, root: Root, opts: &RemoteOptions) -> Result<Operator> {
+    if cfg!(target_os = "macos") && (RT.inherited() || petunia_core::concurrency::forked()) && checks_certificates(url, opts) {
+        return Err(Error::InvalidOperation {
+            operation: "open",
+            reason: format!(
+                "{}:// is out of reach in a process forked from one that has read a slide, as macOS checks certificates \
+                 through services that a forked process cannot use; start the process another way, such as `spawn` in Python",
+                url.scheme()
+            ),
+        });
+    }
+    // Before a service, as building one waits for a client of the storage
+    // layer's own that this makes sure is there. See `PerProcess` on waiting.
+    let client = http_client();
     let async_op = match url.scheme() {
         "file" => build_fs(url, root)?,
         "http" | "https" => build_http(url, root)?,
@@ -183,7 +219,7 @@ fn build(url: &Url, root: Root, opts: &RemoteOptions) -> Result<Operator> {
             )));
         }
     };
-    Ok(with_layers(async_op, opts))
+    Ok(with_layers(async_op, client, opts))
 }
 
 /// What every request names its client as.
@@ -192,15 +228,18 @@ fn build(url: &Url, root: Root, opts: &RemoteOptions) -> Result<Operator> {
 /// like a permissions problem rather than a missing header.
 const USER_AGENT: &str = concat!("petunia/", env!("CARGO_PKG_VERSION"), " (+https://github.com/ymvk/petunia)");
 
-/// The client every operator sends through, built once so that every open
-/// shares one connection pool. It is the storage layer's default client with
+/// The client every operator sends through, built once in a process so that
+/// every open there shares one connection pool. It is the storage layer's default client with
 /// [`USER_AGENT`] set, and the default itself if that cannot be built.
 fn http_client() -> opendal::raw::HttpClient {
-    static CLIENT: OnceLock<opendal::raw::HttpClient> = OnceLock::new();
+    static CLIENT: PerProcess<opendal::raw::HttpClient> = PerProcess::new();
     CLIENT
-        .get_or_init(|| match reqwest::Client::builder().user_agent(USER_AGENT).build() {
-            Ok(client) => opendal::raw::HttpClient::with(client),
-            Err(_) => opendal::raw::HttpClient::default(),
+        .get_or_init(|| {
+            let default = opendal::raw::HttpClient::default();
+            match reqwest::Client::builder().user_agent(USER_AGENT).build() {
+                Ok(client) => opendal::raw::HttpClient::with(client),
+                Err(_) => default,
+            }
         })
         .clone()
 }
@@ -216,8 +255,8 @@ fn http_client() -> opendal::raw::HttpClient {
 ///
 /// The request limit sits between the two, so a request waiting for a slot is
 /// not timed, and one backing off before its retry holds no slot.
-fn with_layers(op: Operator, opts: &RemoteOptions) -> Operator {
-    let mut op = op.layer(opendal::layers::HttpClientLayer::new(http_client()));
+fn with_layers(op: Operator, client: opendal::raw::HttpClient, opts: &RemoteOptions) -> Operator {
+    let mut op = op.layer(opendal::layers::HttpClientLayer::new(client));
     if let Some(t) = opts.timeout {
         op = op.layer(
             opendal::layers::TimeoutLayer::new()
@@ -357,8 +396,8 @@ fn build_s3(url: &Url, root: Root, opts: &RemoteOptions) -> Result<Operator> {
     if let Some(t) = &cfg.session_token {
         builder = builder.session_token(t);
     }
-    let anonymous = cfg.force_anonymous
-        || (cfg.access_key_id.is_none() && std::env::var("AWS_ACCESS_KEY_ID").is_err());
+    let named = cfg.access_key_id.is_some() || std::env::var("AWS_ACCESS_KEY_ID").is_ok();
+    let anonymous = cfg.force_anonymous || !(named || cfg.credential_chain);
     if anonymous {
         // No keys -> public bucket. `allow_anonymous` lets OpenDAL skip
         // signing, but the credential chain still probes the EC2 instance
@@ -380,17 +419,66 @@ fn build_gcs(url: &Url, root: Root, opts: &RemoteOptions) -> Result<Operator> {
     let mut builder = opendal::services::Gcs::default()
         .bucket(bucket)
         .root(&root_of(&decoded_path(url), root));
-    if let Some(c) = &opts.gcs.credential {
+    let cfg = &opts.gcs;
+    if cfg.force_anonymous {
+        // `allow_anonymous` alone still signs with a credential it finds, so
+        // every place it would look in is closed.
+        builder = builder.allow_anonymous().disable_config_load().disable_vm_metadata();
+        return Ok(Operator::new(builder).map_err(opendal_err)?.finish());
+    }
+    if let Some(c) = &cfg.credential {
         builder = builder.credential(c);
     }
-    if let Some(p) = &opts.gcs.credential_path {
+    if let Some(p) = &cfg.credential_path {
         builder = builder.credential_path(p);
     }
-    if opts.gcs.force_anonymous {
+    let named = cfg.credential.is_some()
+        || cfg.credential_path.is_some()
+        || std::env::var("GOOGLE_APPLICATION_CREDENTIALS").is_ok_and(|p| !p.is_empty());
+    // A credential the caller named and that does not load stays an error. One
+    // that might be in the user's configuration or come from the machine may
+    // not be there, and the bucket is then read as a public one.
+    if !named {
         builder = builder.allow_anonymous();
+        if !on_google_cloud() {
+            builder = builder.disable_vm_metadata();
+        }
     }
     Ok(Operator::new(builder).map_err(opendal_err)?.finish())
 }
+
+/// Whether this machine is one of Google's, which gives it a credential
+/// through a metadata service. Asked once in a process.
+///
+/// Without a credential every request would ask the service for one anew, and
+/// away from Google's machines that is a failed lookup a request, or a wait
+/// where the network drops it.
+fn on_google_cloud() -> bool {
+    static ANSWER: PerProcess<bool> = PerProcess::new();
+    *ANSWER.get_or_init(|| {
+        let host = std::env::var("GCE_METADATA_HOST").unwrap_or_else(|_| "metadata.google.internal".to_string());
+        let answer = Arc::new((Mutex::new(None), Condvar::new()));
+        let asker = Arc::clone(&answer);
+        shared_runtime().spawn(async move {
+            let asked = reqwest::Client::new().get(format!("http://{host}/")).header("Metadata-Flavor", "Google").send().await;
+            // A proxy or a captive network may answer for a host that is not
+            // there. The service signs its answers with this header.
+            let flavor = asked.ok().and_then(|a| a.headers().get("Metadata-Flavor").cloned());
+            let (found, told) = &*asker;
+            *found.lock().unwrap_or_else(PoisonError::into_inner) = Some(flavor == Some(HeaderValue::from_static("Google")));
+            told.notify_all();
+        });
+        let (found, told) = &*answer;
+        let found = found.lock().unwrap_or_else(PoisonError::into_inner);
+        let (found, _) =
+            told.wait_timeout_while(found, METADATA_WAIT, |found| found.is_none()).unwrap_or_else(PoisonError::into_inner);
+        found.unwrap_or(false)
+    })
+}
+
+/// The longest an open waits for Google's metadata service to answer. On a
+/// machine that has it, it is a hop away.
+const METADATA_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 fn build_azure(url: &Url, root: Root, opts: &RemoteOptions) -> Result<Operator> {
     // `azure://account/container/key/path` - account is the host, the first
@@ -483,6 +571,23 @@ fn build_ftp(url: &Url, root: Root, opts: &RemoteOptions) -> Result<Operator> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_encrypted_endpoint_checks_certificates() {
+        let mut opts = RemoteOptions::default();
+        let checks = |url: &str, opts: &RemoteOptions| checks_certificates(&Url::parse(url).unwrap(), opts);
+        for url in ["https://h/a.svs", "gs://b/a.svs", "azure://a/c/a.svs", "webdavs://h/a.svs", "ftps://h/a.svs"] {
+            assert!(checks(url, &opts), "{url}");
+        }
+        for url in ["file:///a.svs", "http://h/a.svs", "webdav://h/a.svs", "ftp://h/a.svs"] {
+            assert!(!checks(url, &opts), "{url}");
+        }
+        opts.s3.endpoint = Some("https://minio.example".into());
+        assert!(checks("s3://b/a.svs", &opts));
+        opts.s3.endpoint = Some("http://127.0.0.1:9000".into());
+        opts.azure.endpoint = Some("http://127.0.0.1:10000".into());
+        assert!(!checks("s3://b/a.svs", &opts) && !checks("azure://a/c/a.svs", &opts));
+    }
 
     #[test]
     fn parent_rooting_strips_the_object_name() {
@@ -584,7 +689,7 @@ mod tests {
     /// names a scheme the crate cannot open.
     ///
     /// `file` is covered elsewhere, and the rest need no network to construct
-    /// an operator.
+    /// an operator. `gs` asks for a metadata service, and builds without one.
     #[test]
     fn an_ftps_url_keeps_its_scheme() {
         let endpoint = |u: &str| ftp_endpoint(&Url::parse(u).unwrap()).unwrap();

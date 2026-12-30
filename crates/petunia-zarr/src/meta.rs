@@ -192,6 +192,13 @@ impl ArrayMeta {
         if self.chunk_shape.contains(&0) {
             return Err(bad("a chunk of no elements"));
         }
+        // Past this, the products of the shapes below are taken unchecked.
+        let bytes_of = |shape: &[u64], each: usize| {
+            shape.iter().try_fold(each as u64, |n, &s| n.checked_mul(s)).filter(|&n| n <= isize::MAX as u64)
+        };
+        if bytes_of(&self.chunk_shape, self.element_size()).is_none() {
+            return Err(bad(format!("a chunk of shape {:?} is too large", self.chunk_shape)));
+        }
         if let Some(order) = &self.codecs.transpose
             && order.len() != rank
         {
@@ -203,6 +210,10 @@ impl ArrayMeta {
             }
             if s.chunk_shape.iter().zip(&self.chunk_shape).any(|(i, o)| o % i != 0) {
                 return Err(bad(format!("inner chunks {:?} do not divide shards {:?}", s.chunk_shape, self.chunk_shape)));
+            }
+            let per: Vec<u64> = self.chunk_shape.iter().zip(&s.chunk_shape).map(|(o, i)| o / i).collect();
+            if bytes_of(&per, 16).is_none() {
+                return Err(bad(format!("a shard of {per:?} inner chunks is too large")));
             }
             if s.codecs.sharding().is_some() {
                 return Err(Error::UnsupportedFormat("zarr shards inside shards".into()));

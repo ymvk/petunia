@@ -173,6 +173,21 @@ fn an_image_of_more_macroblocks_than_the_data_has_bits_is_refused() {
 }
 
 #[test]
+fn an_image_of_more_coded_components_than_the_data_has_bits_is_refused() {
+    // 64 macroblocks, whose DC coefficients take a bit or more a component:
+    // 256 bytes at 32 components. The headers and all three bands have fewer.
+    let of = |side, components, band| Stream { width: side, height: side, components, band, ..Stream::default() }.decoded();
+    for (components, band) in [(32, 40), (16, 5)] {
+        let got = of(128, components, band);
+        let want = "coded tiles, too few bytes for the image's size";
+        assert!(matches!(got, Err(DecodeError::Truncated { at, .. }) if at == want), "{components}: {got:?}");
+    }
+    for (side, components) in [(128, 1), (64, 16), (32, 32)] {
+        assert_eq!(of(side, components, 20_000).unwrap(), (side, side, components as usize));
+    }
+}
+
+#[test]
 fn an_index_table_longer_than_the_data_is_refused() {
     let mut w = Stream { width: 1 << 16, height: 1 << 16, tiles: (4096, 4096), ..Stream::default() }.header();
     w.u(16, 1);

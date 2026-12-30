@@ -554,28 +554,35 @@ where
     let next = AtomicUsize::new(0);
     let err: Mutex<Option<crate::error::Error>> = Mutex::new(None);
     std::thread::scope(|scope| {
-        for _ in 0..threads {
-            scope.spawn(|| {
-                // This worker owns the chunk-level parallelism; keep each
-                // source read + codec single-threaded so the two don't stack.
-                petunia_core::concurrency::enter_worker(1);
-                loop {
-                    if err.lock().expect("stream err lock").is_some() {
-                        break;
-                    }
-                    let ci = next.fetch_add(1, Ordering::Relaxed) as u64;
-                    if ci >= total {
-                        break;
-                    }
-                    if let Err(e) = run_one(ci) {
-                        let mut slot = err.lock().expect("stream err lock");
-                        if slot.is_none() {
-                            *slot = Some(e);
-                        }
-                        break;
-                    }
+        let work = || {
+            // This worker owns the chunk-level parallelism; keep each
+            // source read + codec single-threaded so the two don't stack.
+            petunia_core::concurrency::enter_worker(1);
+            loop {
+                if err.lock().expect("stream err lock").is_some() {
+                    break;
                 }
-            });
+                let ci = next.fetch_add(1, Ordering::Relaxed) as u64;
+                if ci >= total {
+                    break;
+                }
+                if let Err(e) = run_one(ci) {
+                    let mut slot = err.lock().expect("stream err lock");
+                    if slot.is_none() {
+                        *slot = Some(e);
+                    }
+                    break;
+                }
+            }
+        };
+        // Joined one by one, as the scope's own wait for them uses on macOS a
+        // semaphore of this thread, which a child forked by it does not
+        // inherit: a conversion in the child would end it.
+        let workers: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
+        for worker in workers {
+            if let Err(panic) = worker.join() {
+                std::panic::resume_unwind(panic);
+            }
         }
     });
     match err.into_inner().expect("stream err lock") {

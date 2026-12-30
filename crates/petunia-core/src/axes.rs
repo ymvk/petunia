@@ -194,8 +194,9 @@ pub fn resolve_range<R: RangeBounds<u32>>(r: R, extent: u32) -> Result<(u32, u32
 ///
 /// # Errors
 ///
-/// [`Error::AxisOutOfRange`] when the range ends past `extent.size`, or when
-/// the axis is `Absent` and the request is not `0..1`.
+/// [`Error::AxisOutOfRange`], naming the last index asked for, when the range
+/// ends past `extent.size`, or when the axis is `Absent` and the request is not
+/// `0..1`.
 /// [`Error::AxisUnreadable`] when the axis is `Pinned(i)` and the request is
 /// not exactly `i..i + 1`.
 pub fn check_axis(
@@ -205,10 +206,12 @@ pub fn check_axis(
     backend: &'static str,
 ) -> Result<()> {
     let (a, b) = range;
+    // An empty range has no last index, and answers with its start.
+    let last = b.saturating_sub(1).max(a);
     if b > extent.size {
         return Err(Error::AxisOutOfRange {
             axis,
-            requested: b,
+            requested: last,
             extent: extent.size,
         });
     }
@@ -222,7 +225,7 @@ pub fn check_axis(
             if !(a == 0 && b == 1) {
                 return Err(Error::AxisOutOfRange {
                     axis,
-                    requested: b,
+                    requested: last,
                     extent: 1,
                 });
             }
@@ -276,6 +279,26 @@ mod tests {
             check_axis(e, (0, 6), Axis::Z, "test"),
             Err(Error::AxisOutOfRange { .. })
         ));
+    }
+
+    /// The error names the index that was asked for, not the end of the range
+    /// it became.
+    #[test]
+    fn an_index_out_of_range_is_named_as_it_was_asked_for() {
+        for (extent, range, asked) in [
+            (AxisExtent::ABSENT, (3, 4), 3),
+            (AxisExtent::full(5), (2, 9), 8),
+            (AxisExtent::full(5), (7, 7), 7),
+            (AxisExtent::full(5), (u32::MAX, u32::MAX), u32::MAX),
+        ] {
+            match check_axis(extent, range, Axis::Z, "test") {
+                Err(e @ Error::AxisOutOfRange { requested, .. }) => {
+                    assert_eq!(requested, asked, "{range:?}");
+                    assert_eq!(e.to_string(), format!("axis Z: index {asked} out of bounds (size {})", extent.size));
+                }
+                other => panic!("{range:?} gave {other:?}"),
+            }
+        }
     }
 
     #[test]

@@ -54,6 +54,7 @@ mod tests {
         assert!(looks_like_url("https://example.org/a.svs"));
         assert!(looks_like_url("s3://bucket/a.svs"));
         assert!(looks_like_url("file:///tmp/a.svs"));
+        assert!(looks_like_url("HTTPS://example.org/a.svs"));
     }
 
     #[test]

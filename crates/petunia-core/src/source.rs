@@ -30,7 +30,7 @@
 use std::borrow::Cow;
 use std::io;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use crate::error::{Error, Result};
@@ -237,11 +237,11 @@ impl MmapSource {
     ///
     /// # Errors
     ///
-    /// [`Error::Io`] when the file cannot be opened or mapped.
+    /// [`Error::Io`], naming `path`, when the file cannot be opened or mapped.
     pub fn open(path: &Path) -> Result<Self> {
-        let file = std::fs::File::open(path)?;
+        let file = std::fs::File::open(path).map_err(|e| at_path(path, e))?;
         // SAFETY: see the doc comment above - standard mmap caveat.
-        let mmap = unsafe { memmap2::Mmap::map(&file)? };
+        let mmap = unsafe { memmap2::Mmap::map(&file) }.map_err(|e| at_path(path, e))?;
         let len = mmap.len() as u64;
         Ok(MmapSource { mmap, len })
     }
@@ -297,10 +297,9 @@ impl MappedWalk {
     ///
     /// # Errors
     ///
-    /// [`Error::Io`] when the file cannot be opened or measured.
+    /// [`Error::Io`], naming `path`, when the file cannot be opened or measured.
     pub fn open(path: &Path) -> Result<Self> {
-        let file = std::fs::File::open(path)?;
-        let len = file.metadata()?.len();
+        let (file, len) = open_measured(path)?;
         Ok(MappedWalk { file, len, window: None })
     }
 
@@ -430,6 +429,59 @@ impl<'a> HeaderWalk<'a> {
     }
 }
 
+/// The file called `name` in `dir`, when it is there, for a name that a
+/// slide's own metadata gives.
+///
+/// Metadata written on another computer can hold a path of that computer, so a
+/// name that is not a plain relative path is looked for by its last part. Only
+/// `dir` and folders within it are looked in, so a slide cannot name a file
+/// that is not its own. A `\` separates folders on every system.
+pub fn sibling(dir: &Path, name: &str) -> Option<PathBuf> {
+    let plain = |p: &Path| p.components().next().is_some() && p.components().all(|c| matches!(c, Component::Normal(_)));
+    let folders = name.replace('\\', "/");
+    let last = folders.rsplit('/').next().unwrap_or_default();
+    [name, &folders, last].into_iter().map(Path::new).filter(|p| plain(p)).map(|p| dir.join(p)).find(|p| p.is_file())
+}
+
+/// The system's reason why the file at `path` could not be opened, which does
+/// not say which file that was.
+///
+/// The message is written only when it is asked for. A sparse Zarr array stores
+/// no file for an empty chunk, and its reads learn that from this error.
+#[derive(Debug)]
+struct Unopened {
+    path: PathBuf,
+    why: io::Error,
+}
+
+impl std::fmt::Display for Unopened {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.path.display(), self.why)
+    }
+}
+
+impl std::error::Error for Unopened {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.why)
+    }
+}
+
+/// A failure to open `path`, which its message names. The kind is kept, since
+/// callers tell a missing file by it.
+fn at_path(path: &Path, why: io::Error) -> Error {
+    Error::Io(io::Error::new(why.kind(), Unopened { path: path.to_path_buf(), why }))
+}
+
+/// The file at `path` opened read-only, and its length.
+fn open_measured(path: &Path) -> Result<(std::fs::File, u64)> {
+    let open = || {
+        let file = std::fs::File::open(path)?;
+        let len = file.metadata()?.len();
+        Ok((file, len))
+    };
+    open().map_err(|e| at_path(path, e))
+}
+
 /// Open the local file at `path` as the source a reader reads it through.
 ///
 /// The file is read through positioned reads ([`FileSource`]). A mapping
@@ -440,7 +492,7 @@ impl<'a> HeaderWalk<'a> {
 ///
 /// # Errors
 ///
-/// [`Error::Io`] when the file cannot be opened.
+/// [`Error::Io`], naming `path`, when the file cannot be opened.
 pub fn open_file(path: &Path) -> Result<Arc<dyn Source>> {
     Ok(Arc::new(FileSource::open(path)?))
 }
@@ -524,10 +576,9 @@ impl FileSource {
     ///
     /// # Errors
     ///
-    /// [`Error::Io`] when the file cannot be opened or measured.
+    /// [`Error::Io`], naming `path`, when the file cannot be opened or measured.
     pub fn open(path: &Path) -> Result<Self> {
-        let file = std::fs::File::open(path)?;
-        let len = file.metadata()?.len();
+        let (file, len) = open_measured(path)?;
         Ok(FileSource { file, len })
     }
 
@@ -860,6 +911,23 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
+    /// A file that is not there is named in the error, once, whichever way it
+    /// was to be opened, and the error is still a missing file.
+    #[test]
+    fn a_missing_file_is_named_in_the_error() {
+        let path = std::env::temp_dir().join(format!("petunia-source-missing-{}.svs", std::process::id()));
+        let mut failed = vec![FileSource::open(&path).err(), open_file(&path).err()];
+        #[cfg(feature = "mmap")]
+        failed.extend([MmapSource::open(&path).err(), MappedWalk::open(&path).err()]);
+        for e in failed {
+            let Some(Error::Io(e)) = e else { panic!("{e:?}") };
+            assert_eq!(e.kind(), io::ErrorKind::NotFound);
+            let (text, name) = (e.to_string(), path.display().to_string());
+            assert_eq!(text.matches(&name).count(), 1, "{text}");
+            assert!(text.len() > name.len() + 2, "the system's own words are kept: {text}");
+        }
+    }
+
     #[test]
     fn mem_range_borrows() {
         let src = MemSource::new(BYTES.to_vec());
@@ -1069,5 +1137,27 @@ mod tests {
         assert!(held.is_held(), "a fetching source is read once, when built");
         assert_eq!(held.iter().collect::<Vec<_>>(), vec![1, 70_000, 0xdead_beef]);
         assert_eq!(OffsetTable::held(vec![9, 8]).iter().collect::<Vec<_>>(), vec![9, 8]);
+    }
+
+    #[test]
+    fn a_sibling_is_looked_for_in_its_folder_alone() {
+        let dir = std::env::temp_dir().join(format!("petunia-sibling-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("set/more")).unwrap();
+        for file in ["outside.tif", "set/a b.tif", "set/more/c.tif"] {
+            std::fs::write(dir.join(file), b"x").unwrap();
+        }
+        let set = dir.join("set");
+        let found = |name: &str| sibling(&set, name).map(|p| p.strip_prefix(&dir).unwrap().to_path_buf());
+        assert_eq!(found("a b.tif").as_deref(), Some(Path::new("set/a b.tif")));
+        assert_eq!(found("more/c.tif").as_deref(), Some(Path::new("set/more/c.tif")));
+        assert_eq!(found("more\\c.tif").as_deref(), Some(Path::new("set/more/c.tif")));
+        for elsewhere in ["C:\\scans\\a b.tif", "/data/scans/a b.tif", "../set/a b.tif"] {
+            assert_eq!(found(elsewhere).as_deref(), Some(Path::new("set/a b.tif")), "{elsewhere}");
+        }
+        for none in ["../outside.tif", "outside.tif", "more", "", ".", "..", "/"] {
+            assert_eq!(found(none), None, "{none:?}");
+        }
+        assert_eq!(sibling(&set, dir.join("outside.tif").to_str().unwrap()), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

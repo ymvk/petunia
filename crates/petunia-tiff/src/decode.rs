@@ -20,6 +20,7 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 
+use petunia_codec::jpeg::{Channels, Jpeg};
 use petunia_core::schedule::{self, copy_rect, Canvas, DstRows, Job};
 use petunia_core::source::OffsetTable;
 use petunia_core::{Array, Axes, AxisExtent, ChannelStorage, DimensionOrder, Error, LevelInfo, LevelRect, Result, SampleType, Source};
@@ -92,6 +93,14 @@ pub struct InnerLevel {
     ///
     /// Philips TIFF uses this for background-only regions (fill = 255 = white).
     background: Option<u8>,
+    /// Whether three-sample JPEG tiles hold the pixels themselves, with no
+    /// colour transform to undo.
+    jpeg_unconverted: bool,
+    /// Whether a JPEG tile may be of another size than its cell.
+    jpeg_any_size: bool,
+    /// Whether JPEG 2000 tiles of 8-bit samples hold YCbCr that their stream
+    /// does not say is transformed.
+    jpeg2000_ycc: bool,
 }
 
 /// What a palette page's units decode through.
@@ -120,6 +129,38 @@ impl InnerLevel {
     /// Off by default; dialect readers opt in (Philips -> white).
     pub fn set_background(&mut self, fill: Option<u8>) {
         self.background = fill;
+    }
+
+    /// Read the three components of a JPEG tile as red, green and blue as
+    /// they are, instead of undoing the YCbCr transform the stream implies.
+    ///
+    /// Off by default. For a dialect whose tags say so where the stream does
+    /// not.
+    pub fn set_jpeg_unconverted(&mut self, unconverted: bool) {
+        self.jpeg_unconverted = unconverted;
+    }
+
+    /// Read a JPEG tile of another size than its cell, up to the longer side
+    /// of the cell, instead of refusing it. It fills the pixels it shares with
+    /// the cell, and any others of the cell are zero.
+    ///
+    /// Off by default.
+    pub fn set_jpeg_any_size(&mut self, any: bool) {
+        self.jpeg_any_size = any;
+    }
+
+    /// Convert 8-bit JPEG 2000 tiles from YCbCr to RGB after their decode, for
+    /// a dialect that leaves the transform to the reader.
+    ///
+    /// Off by default, as such a tile reads as the components it holds.
+    pub fn set_jpeg2000_ycc(&mut self, ycc: bool) {
+        self.jpeg2000_ycc = ycc;
+    }
+
+    /// The page's `Compression` tag, 7 for JPEG and 1 for samples stored as
+    /// they are.
+    pub fn compression(&self) -> u16 {
+        self.compression
     }
 
     /// Override the level's logical dimensions.
@@ -166,7 +207,9 @@ impl InnerLevel {
         let width = reader.entry_scalar_u32(require(ifd, tags::IMAGE_WIDTH)?)?;
         let height = reader.entry_scalar_u32(require(ifd, tags::IMAGE_LENGTH)?)?;
         let compression = optional_scalar(reader, ifd, tags::COMPRESSION, 1)? as u16;
-        let samples = optional_scalar(reader, ifd, tags::SAMPLES_PER_PIXEL, 1)? as u8;
+        let samples = optional_scalar(reader, ifd, tags::SAMPLES_PER_PIXEL, 1)?;
+        let samples = u8::try_from(samples)
+            .map_err(|_| Error::UnsupportedFormat(format!("TIFF SamplesPerPixel = {samples}, and at most 255 are read")))?;
         // One width and one format for every sample. The whole tile is keyed
         // on one dtype, so mixed widths such as 8, 8 and 16 would mis-stride.
         let bits = uniform(reader, ifd, tags::BITS_PER_SAMPLE, 8)? as u8;
@@ -267,6 +310,9 @@ impl InnerLevel {
             big_endian,
             palette: None,
             background: None,
+            jpeg_unconverted: false,
+            jpeg_any_size: false,
+            jpeg2000_ycc: false,
         };
         if photometric != tags::PHOTO_PALETTE || palette == PaletteAs::Indices {
             return Ok(level);
@@ -365,6 +411,12 @@ impl InnerLevel {
         let cols = self.info.width.div_ceil(self.info.tile_width);
         let rows = self.info.height.div_ceil(self.cell().1);
         (cols, rows)
+    }
+
+    /// Whether the tiles are in memory or in a local file, where
+    /// [`InnerLevel::prefetch_tiles`] has nothing to do.
+    pub fn is_local(&self) -> bool {
+        self.source.is_local()
     }
 
     /// Turn upcoming `(col, row)` tiles into byte ranges and hand them to the
@@ -680,6 +732,28 @@ impl InnerLevel {
         self.read_region(LevelRect::new(x0, y0, x1, y1), all, ChannelStorage::Interleaved)
     }
 
+    /// Every sample of the level, interleaved, for an image a reader decodes
+    /// whole and keeps, such as a label.
+    ///
+    /// # Errors
+    ///
+    /// As [`InnerLevel::read_region`], and [`Error::InvalidFormat`] for a level
+    /// of more than 4 GiB, or one whose units store too few bytes for its
+    /// pixels. The size comes from the header alone, which in a damaged file
+    /// may claim any, so both are refused before memory is set aside for it.
+    pub fn decode_whole(&self) -> Result<Array> {
+        let (w, h) = (self.info.width, self.info.height);
+        unit_bytes(w, h, self.samples_per_pixel as usize, self.info.sample_type.bytes())?;
+        let stored = self.palette.as_ref().map_or(self, |p| &p.indices);
+        let blank = |n| n == 0 && self.background.is_some();
+        let most = |n: u64| if blank(n) { usize::MAX } else { self.most_decoded(usize::try_from(n).unwrap_or(usize::MAX)) };
+        let held = self.byte_counts.iter().fold(0usize, |sum, n| sum.saturating_add(most(n)));
+        if held < stored.raw_tile_len(w, h) {
+            return Err(Error::InvalidFormat(format!("an image of {w}x{h} stores too few bytes to decode to that")));
+        }
+        self.decode_region(0, h, 0, w)
+    }
+
     /// Samples `c0..c1` of `rect` in `layout`.
     ///
     /// A planar-separate level decodes only the requested planes. Read
@@ -974,10 +1048,7 @@ impl InnerLevel {
     fn finish_raw(&self, spec: UnitSpec, mut raw: Vec<u8>, tw: u32, th: u32) -> Result<Array> {
         let expected = self.raw_tile_len_spec(spec.spp, tw, th);
         if raw.len() < expected {
-            return Err(Error::InvalidFormat(format!(
-                "decoded tile has {} bytes, expected at least {expected}",
-                raw.len()
-            )));
+            return Err(short_unit(raw.len(), expected));
         }
         raw.truncate(expected);
         self.fix_up(spec, &mut raw, tw, th)?;
@@ -1041,6 +1112,12 @@ impl InnerLevel {
     }
 
     fn finish_webp(&self, spec: UnitSpec, bytes: &[u8], tw: u32, th: u32) -> Result<Array> {
+        // A tile of another size than the IFD's is refused before a buffer is
+        // made for it: a damaged header may claim an image of gigabytes.
+        let (w, h) = petunia_codec::webp::size(bytes)?;
+        if (w, h) != (tw, th) {
+            return Err(Error::InvalidFormat(format!("webp tile {w}x{h} doesn't match declared {tw}x{th}")));
+        }
         // An all-opaque tile of an RGBA image carries no alpha flag, so a
         // four-sample level decodes every tile as RGBA.
         let img = if spec.spp == 4 {
@@ -1050,13 +1127,6 @@ impl InnerLevel {
         };
         if img.sample_type() != SampleType::U8 {
             return Err(Error::UnsupportedFormat("WebP tile is not 8-bit".into()));
-        }
-        if img.width() != tw || img.height() != th {
-            return Err(Error::InvalidFormat(format!(
-                "webp tile {}x{} doesn't match declared {tw}x{th}",
-                img.width(),
-                img.height()
-            )));
         }
         if img.channels() != spec.spp as u32 {
             return Err(Error::InvalidFormat(format!(
@@ -1094,27 +1164,89 @@ impl InnerLevel {
         let (cols, _, tw, th) = self.unit_size(col, row)?;
         let idx = row as usize * cols as usize + col as usize;
         if self.unit_len(idx)? == 0 {
-            let fill = self.sparse_fill()?;
-            let w = src.x1.min(tw).saturating_sub(src.x0) as usize * self.samples_per_pixel as usize;
-            let h = src.y1.min(th).saturating_sub(src.y0) as usize;
-            for row in dst.rows_mut().take(h) {
-                let n = w.min(row.len());
-                row[..n].fill(fill);
-            }
-            return Ok(());
+            return self.fill_blank_rows((tw, th), src, dst);
         }
-        let channels = if self.samples_per_pixel == 3 {
-            petunia_codec::jpeg::Channels::Rgb
-        } else {
-            petunia_codec::jpeg::Channels::Luma
-        };
-        let (w, h) = self.with_unit(idx, |bytes| {
-            petunia_codec::jpeg::Jpeg::new(bytes, channels, tw.max(th) as usize).tables(&self.jpeg_prefix).decode_rect(src, dst)
-        })?;
+        let (w, h) = self.with_unit(idx, |bytes| self.jpeg(self.samples_per_pixel, bytes, tw, th).decode_rect(src, dst))?;
+        self.check_jpeg_size((w, h), (tw, th))?;
         if (w, h) != (tw, th) {
-            return Err(Error::InvalidFormat(format!("jpeg tile {w}x{h} doesn't match declared {tw}x{th}")));
+            // The frame leaves the rows and columns past it as they were, and
+            // a caller's buffer may hold anything.
+            let held = w.saturating_sub(src.x0) as usize * self.samples_per_pixel as usize;
+            for (y, row) in (src.y0..).zip(dst.rows_mut()) {
+                let held = if y < h { held.min(row.len()) } else { 0 };
+                row[held..].fill(0);
+            }
         }
         Ok(())
+    }
+
+    /// Fill `src` of the `tw x th` unit that stores nothing with the background,
+    /// into `dst`.
+    fn fill_blank_rows(&self, (tw, th): (u32, u32), src: LevelRect, dst: &mut DstRows) -> Result<()> {
+        let fill = self.sparse_fill()?;
+        let bpp = self.samples_per_pixel as usize * self.info.sample_type.bytes();
+        let w = src.x1.min(tw).saturating_sub(src.x0) as usize * bpp;
+        let h = src.y1.min(th).saturating_sub(src.y0) as usize;
+        for row in dst.rows_mut().take(h) {
+            let n = w.min(row.len());
+            row[..n].fill(fill);
+        }
+        Ok(())
+    }
+
+    /// Whether the stored bytes of a unit are its pixels, of `bpp` bytes each,
+    /// so that a read copies the part it takes from where the source keeps
+    /// them.
+    fn holds_pixels(&self, bpp: usize) -> bool {
+        self.compression == tags::COMP_NONE
+            && self.predictor == Predictor::None
+            && !self.invert
+            && self.palette.is_none()
+            && !self.planar_separate()
+            && (self.info.sample_type.bytes() == 1 || self.big_endian == cfg!(target_endian = "big"))
+            && self.raw_tile_len(1, 1) == bpp
+    }
+
+    /// Copy `src` of the unit at `(col, row)` into `dst`, as
+    /// [`InnerLevel::decode_tile`] and a paste would, for a level that
+    /// [`InnerLevel::holds_pixels`].
+    fn copy_unit(&self, col: u32, row: u32, src: LevelRect, dst: &mut DstRows) -> Result<()> {
+        let (cols, _, tw, th) = self.unit_size(col, row)?;
+        let idx = row as usize * cols as usize + col as usize;
+        let (len, stored) = (self.raw_tile_len(tw, th), self.unit_len(idx)?);
+        if stored == 0 {
+            return self.fill_blank_rows((tw, th), src, dst);
+        }
+        if stored < len {
+            return Err(short_unit(stored, len));
+        }
+        petunia_core::source::with_range(&*self.source, self.unit_offset(idx)?, len, |bytes| {
+            let bpp = self.raw_tile_len(1, 1);
+            let src = LevelRect::new(src.x0, src.y0, src.x1.min(tw), src.y1.min(th));
+            copy_rect(bytes, tw as usize * bpp, src, bpp, dst);
+            Ok(())
+        })
+    }
+
+    /// The decode of a `tw x th` JPEG tile to the `spp` samples the IFD
+    /// declares, three as RGB and one as luma. A frame larger than the tile is
+    /// refused before it decodes.
+    fn jpeg<'a>(&'a self, spp: u8, bytes: &'a [u8], tw: u32, th: u32) -> Jpeg<'a> {
+        let channels = match spp {
+            3 if self.jpeg_unconverted => Channels::RgbNoConvert,
+            3 => Channels::Rgb,
+            _ => Channels::Luma,
+        };
+        Jpeg::new(bytes, channels, tw.max(th) as usize).tables(&self.jpeg_prefix)
+    }
+
+    /// An error for a JPEG tile that is not its cell's size, unless the level
+    /// takes any ([`InnerLevel::set_jpeg_any_size`]).
+    fn check_jpeg_size(&self, (w, h): (u32, u32), (tw, th): (u32, u32)) -> Result<()> {
+        if (w, h) == (tw, th) || self.jpeg_any_size {
+            return Ok(());
+        }
+        Err(Error::InvalidFormat(format!("jpeg tile {w}x{h} doesn't match declared {tw}x{th}")))
     }
 
     fn finish_jpeg(&self, spec: UnitSpec, bytes: &[u8], tw: u32, th: u32) -> Result<Array> {
@@ -1127,31 +1259,32 @@ impl InnerLevel {
                 spec.spp, self.info.sample_type
             )));
         }
-        // Decode straight to the channel count the IFD declares. A YCbCr /
-        // baseline JPEG converts to RGB; a single-component JPEG stays luma.
-        let channels = if spec.spp >= 3 {
-            petunia_codec::jpeg::Channels::Rgb
-        } else {
-            petunia_codec::jpeg::Channels::Luma
-        };
-        let img = petunia_codec::jpeg::Jpeg::new(bytes, channels, tw.max(th) as usize)
-            .tables(&self.jpeg_prefix)
-            .decode()?;
-        if tw != img.width() || th != img.height() {
-            return Err(Error::InvalidFormat(format!(
-                "jpeg tile {}x{} doesn't match declared {tw}x{th}",
-                img.width(),
-                img.height()
-            )));
+        let img = self.jpeg(spec.spp, bytes, tw, th).decode()?;
+        let size = (img.width(), img.height());
+        self.check_jpeg_size(size, (tw, th))?;
+        if size == (tw, th) {
+            return Ok(img);
         }
-        Ok(img)
+        let mut cell = vec![0; unit_bytes(tw, th, spec.spp as usize, 1)?];
+        let bytes = |w: u32| w as usize * spec.spp as usize;
+        for (to, from) in cell.chunks_exact_mut(bytes(tw)).zip(img.as_slice().chunks_exact(bytes(size.0))) {
+            let n = to.len().min(from.len());
+            to[..n].copy_from_slice(&from[..n]);
+        }
+        Array::from_raw(cell, [1, 1, th, tw, spec.spp as u32], ChannelStorage::Interleaved, SampleType::U8)
     }
 
     /// A JPEG 2000 tile, as the components its codestream holds, with no
-    /// inverse colour transform applied on top of the decoder's. Samples
-    /// wider than 8 bits decode to 16.
+    /// inverse colour transform applied on top of the decoder's unless the
+    /// level asks for one ([`InnerLevel::set_jpeg2000_ycc`]). Samples wider
+    /// than 8 bits decode to 16.
     fn finish_jpeg2000(&self, spec: UnitSpec, bytes: &[u8], tw: u32, th: u32) -> Result<Array> {
-        let tile = petunia_codec::jpeg2000::decode_tile(bytes, self.bits_per_sample > 8, tw, th)?;
+        let wide = self.bits_per_sample > 8;
+        let tile = if self.jpeg2000_ycc && !wide {
+            petunia_codec::jpeg2000::decode_tile_ycc(bytes, tw, th)?
+        } else {
+            petunia_codec::jpeg2000::decode_tile(bytes, wide, tw, th)?
+        };
         Array::from_raw(tile.data, [1, 1, th, tw, spec.spp as u32], ChannelStorage::Interleaved, self.info.sample_type)
     }
 }
@@ -1231,6 +1364,12 @@ impl<'a> TilePlane<'a> {
             None => self.level.samples_per_pixel == 1,
         }
     }
+
+    /// Whether the plane's tiles are JPEG frames that [`stitch`] decodes no
+    /// more of than a read takes.
+    fn decodes_parts(&self) -> bool {
+        self.sample.is_none() && self.level.jpeg_into(1)
+    }
 }
 
 /// The jobs that read `rect` of `planes`, one channel each, into an
@@ -1305,6 +1444,11 @@ fn unit_bytes(tw: u32, th: u32, n: usize, bytes: usize) -> Result<usize> {
         })
 }
 
+/// The error of a unit of `len` bytes that takes `expected`.
+fn short_unit(len: usize, expected: usize) -> Error {
+    Error::InvalidFormat(format!("decoded tile has {len} bytes, expected at least {expected}"))
+}
+
 /// `n` single-channel planes of one `tw x th` tile as one planar tile. The
 /// planes decode concurrently on the calling thread's budget, each straight
 /// into its slot, and `fill(k, slot)` decodes plane `k`.
@@ -1346,6 +1490,7 @@ pub fn stitch(canvas: Canvas, jobs: &[Job<Unit<'_>>], bpp: usize) -> Result<()> 
         let Unit { col, row, what } = job.unit;
         match what {
             What::Tile(level) if level.jpeg_into(bpp) => return level.fill_jpeg_tile(col, row, job.src, dst),
+            What::Tile(level) if level.holds_pixels(bpp) => return level.copy_unit(col, row, job.src, dst),
             What::Tile(level) if level.decodes_in_place() && !level.planar_separate() && level.raw_tile_len(1, 1) == bpp => {
                 let (_, _, tw, th) = level.unit_size(col, row)?;
                 if let Some(pasted) = paste_scratch(tw, th, bpp, job.src, dst, |out| level.decode_tile_into(col, row, out)) {
@@ -1375,6 +1520,26 @@ pub fn stitch(canvas: Canvas, jobs: &[Job<Unit<'_>>], bpp: usize) -> Result<()> 
                 if let Some(pasted) =
                     paste_scratch(tw, th, bpp, job.src, dst, |out| level.decode_tile_plane_into(col, row, sample, out))
                 {
+                    return pasted;
+                }
+            }
+            What::Stack(planes) if planes.len() == bpp && planes.iter().all(TilePlane::decodes_parts) => {
+                let (_, _, tw, th) = planes[0].level.unit_size(col, row)?;
+                let part = LevelRect::new(job.src.x0, job.src.y0, job.src.x1.min(tw), job.src.y1.min(th));
+                let (w, h) = (part.width(), part.height());
+                let jobs: Vec<Job<&TilePlane>> = (0u32..)
+                    .zip(planes)
+                    .map(|(k, plane)| Job { unit: plane, src: part, dst: LevelRect::new(0, k * h, w, (k + 1) * h) })
+                    .collect();
+                let size = (w as usize, h as usize, planes.len());
+                let stacked = unit_scratch(size.0 * size.1 * size.2, |stack| {
+                    schedule::run_into(Canvas::new(stack, w, jobs.len() as u32 * h, 1)?, &jobs, |job, dst| {
+                        job.unit.level.fill_jpeg_tile(col, row, job.src, dst)
+                    })?;
+                    interleave_planes(stack, size, 1, LevelRect::new(0, 0, w, h), dst);
+                    Ok(())
+                });
+                if let Some(pasted) = stacked {
                     return pasted;
                 }
             }
@@ -1424,7 +1589,17 @@ fn paste_scratch(
     dst: &mut DstRows,
     fill: impl FnOnce(&mut [u8]) -> Result<()>,
 ) -> Option<Result<()>> {
-    let len = unit_bytes(tw, th, 1, bpp).ok()?;
+    unit_scratch(unit_bytes(tw, th, 1, bpp).ok()?, |unit| {
+        fill(unit)?;
+        let src = LevelRect::new(src.x0, src.y0, src.x1.min(tw), src.y1.min(th));
+        copy_rect(unit, tw as usize * bpp, src, bpp, dst);
+        Ok(())
+    })
+}
+
+/// Call `f` with `len` bytes of the thread's scratch buffer, which hold what
+/// its last use left, or give `None` when they are more than it keeps.
+fn unit_scratch(len: usize, f: impl FnOnce(&mut [u8]) -> Result<()>) -> Option<Result<()>> {
     if len > SCRATCH_MAX {
         return None;
     }
@@ -1433,11 +1608,7 @@ fn paste_scratch(
         if buf.len() < len {
             buf.resize(len, 0);
         }
-        let unit = &mut buf[..len];
-        fill(unit)?;
-        let src = LevelRect::new(src.x0, src.y0, src.x1.min(tw), src.y1.min(th));
-        copy_rect(unit, tw as usize * bpp, src, bpp, dst);
-        Ok(())
+        f(&mut buf[..len])
     }))
 }
 
@@ -1504,7 +1675,11 @@ fn merge_row<const B: usize, const N: usize>(pixels: &mut [[u8; B]], rows: [&[[u
     let w = pixels.len().min(rows[0].len());
     let rows = rows.map(|r| &r[..w]);
     for (i, px) in pixels[..w].iter_mut().enumerate() {
-        *px = std::array::from_fn(|k| rows[k][i]);
+        // One store a sample: an array built first and moved whole does not
+        // vectorize.
+        for k in 0..N {
+            px[k] = rows[k][i];
+        }
     }
 }
 
@@ -1578,6 +1753,77 @@ mod tests {
         InnerLevel::from_ifd(source, &reader, &ifds[0]).unwrap()
     }
 
+    /// A count of samples past 255 is refused, where it was read as what is
+    /// left of it in a byte.
+    #[test]
+    fn more_samples_than_a_level_counts_are_refused() {
+        for (samples, read) in [(1u32, true), (255, true), (256, false), (300, false), (65_535, false)] {
+            let entries = [
+                (tags::IMAGE_WIDTH, 2),
+                (tags::IMAGE_LENGTH, 1),
+                (tags::STRIP_OFFSETS, 0),
+                (tags::SAMPLES_PER_PIXEL, samples),
+                (tags::STRIP_BYTE_COUNTS, 2 * samples),
+            ];
+            let mut file = b"II*\0\x08\0\0\0".to_vec();
+            file.extend((entries.len() as u16).to_le_bytes());
+            for (tag, value) in entries {
+                file.extend([tag, 4, 1, 0].map(u16::to_le_bytes).concat());
+                file.extend(value.to_le_bytes());
+            }
+            file.resize(200_000, 0);
+            let source: Arc<dyn Source> = Arc::new(MemSource::new(file));
+            let (reader, ifds) = TiffReader::from_source(Arc::clone(&source)).unwrap();
+            match InnerLevel::from_ifd(source, &reader, &ifds[0]) {
+                Ok(level) => assert!(read && level.info.axes.c.size == samples, "{samples} samples read as {}", level.info.axes.c.size),
+                Err(e) => assert!(!read && e.to_string().contains(&format!("SamplesPerPixel = {samples}")), "{samples}: {e}"),
+            }
+        }
+    }
+
+    /// The level of an RGB image of one 16 by 16 tile, stored as `tile` in WebP.
+    fn webp(tile: &[u8]) -> InnerLevel {
+        let entries: [(u16, u32); 9] = [
+            (tags::IMAGE_WIDTH, 16),
+            (tags::IMAGE_LENGTH, 16),
+            (tags::COMPRESSION, tags::COMP_WEBP.into()),
+            (tags::PHOTOMETRIC, tags::PHOTO_RGB.into()),
+            (tags::SAMPLES_PER_PIXEL, 3),
+            (tags::TILE_WIDTH, 16),
+            (tags::TILE_LENGTH, 16),
+            (tags::TILE_OFFSETS, 200),
+            (tags::TILE_BYTE_COUNTS, tile.len() as u32),
+        ];
+        let mut file = b"II*\0\x08\0\0\0".to_vec();
+        file.extend((entries.len() as u16).to_le_bytes());
+        for (tag, value) in entries {
+            file.extend([&tag.to_le_bytes()[..], &[4, 0, 1, 0, 0, 0], &value.to_le_bytes()].concat());
+        }
+        file.resize(200, 0);
+        file.extend(tile);
+        let source: Arc<dyn Source> = Arc::new(MemSource::new(file));
+        let (reader, ifds) = TiffReader::from_source(Arc::clone(&source)).unwrap();
+        InnerLevel::from_ifd(source, &reader, &ifds[0]).unwrap()
+    }
+
+    /// A WebP tile of another size than the IFD's is refused by its headers,
+    /// before its pixels are decoded.
+    #[test]
+    fn a_webp_tile_of_another_size_is_refused_before_it_is_decoded() {
+        // A lossless header of `side` by `side` pixels, and nothing to decode.
+        let lossless = |side: u32| {
+            let size = (side - 1) | (side - 1) << 14;
+            let image = [&[0x2F][..], &size.to_le_bytes()].concat();
+            let chunk = [&b"WEBPVP8L"[..], &(image.len() as u32).to_le_bytes(), &image, &[0]].concat();
+            [&b"RIFF"[..], &(chunk.len() as u32).to_le_bytes(), &chunk].concat()
+        };
+        let refused = |side| webp(&lossless(side)).decode_tile(0, 0).unwrap_err().to_string();
+        let e = refused(64);
+        assert!(e.contains("webp tile 64x64 doesn't match declared 16x16"), "{e}");
+        let e = refused(16);
+        assert!(!e.contains("declared"), "a tile of the right size is decoded: {e}");
+    }
+
     /// A tile left out of one plane of a planar image is blank in that sample
     /// and in no other, however it is read, and an error without a background.
     #[test]
@@ -1601,6 +1847,74 @@ mod tests {
         }
         let one = level.read_region(all, (1, 2), ChannelStorage::Planar).unwrap();
         assert_eq!((one.as_slice()[0], one.as_slice()[19]), (255, 40));
+    }
+
+    /// The page of a 40 by 24 image of one sample in 16 by 16 JPEG tiles, which
+    /// `seed` tells from another. Its second tile stores nothing.
+    fn jpeg_page(seed: u32) -> InnerLevel {
+        let mut file = vec![0u8; 400];
+        let (mut offsets, mut counts) = (Vec::new(), Vec::new());
+        for tile in 0..6 {
+            let pixels = (0..256).map(|i| (seed * 60 + tile * 7 + i % 16 * 5 + i / 16 * 3) as u8).collect();
+            let img = Array::from_raw(pixels, [1, 1, 16, 16, 1], ChannelStorage::Interleaved, SampleType::U8).unwrap();
+            let bytes = petunia_codec::jpeg::encode(&img, 90, None).unwrap();
+            offsets.push(file.len() as u32);
+            counts.push(if tile == 1 { 0 } else { bytes.len() as u32 });
+            file.extend(bytes);
+        }
+        let entries = [
+            (tags::IMAGE_WIDTH, 1, 40),
+            (tags::IMAGE_LENGTH, 1, 24),
+            (tags::COMPRESSION, 1, tags::COMP_JPEG.into()),
+            (tags::PHOTOMETRIC, 1, tags::PHOTO_MINISBLACK.into()),
+            (tags::TILE_WIDTH, 1, 16),
+            (tags::TILE_LENGTH, 1, 16),
+            (tags::TILE_OFFSETS, 6, 200),
+            (tags::TILE_BYTE_COUNTS, 6, 224),
+        ];
+        let mut head = b"II*\0\x08\0\0\0".to_vec();
+        head.extend((entries.len() as u16).to_le_bytes());
+        for (tag, count, value) in entries {
+            head.extend([&tag.to_le_bytes()[..], &[4, 0], &u32::to_le_bytes(count), &u32::to_le_bytes(value)].concat());
+        }
+        head.resize(200, 0);
+        head.extend(offsets.iter().chain(&counts).flat_map(|v| v.to_le_bytes()));
+        file[..head.len()].copy_from_slice(&head);
+        let source: Arc<dyn Source> = Arc::new(MemSource::new(file));
+        let (reader, ifds) = TiffReader::from_source(Arc::clone(&source)).unwrap();
+        let mut level = InnerLevel::from_ifd(source, &reader, &ifds[0]).unwrap();
+        level.set_background(Some(9));
+        level
+    }
+
+    /// JPEG channels stored a page apart gather into the same pixels whichever
+    /// part of their tiles a read takes, on any number of threads.
+    #[test]
+    fn jpeg_pages_gather_into_the_pixels_of_each() {
+        for n in [2, 3, 4, 5] {
+            let pages: Vec<InnerLevel> = (0..n).map(jpeg_page).collect();
+            let tiles: Vec<Vec<Array>> =
+                pages.iter().map(|page| (0..6).map(|i| page.decode_tile(i % 3, i / 3).unwrap()).collect()).collect();
+            let pages: Vec<&InnerLevel> = pages.iter().collect();
+            for rect in [(0, 0, 40, 24), (3, 5, 14, 9), (10, 10, 33, 24), (17, 2, 30, 13), (39, 23, 40, 24)] {
+                let rect = LevelRect::new(rect.0, rect.1, rect.2, rect.3);
+                for threads in [1, 8] {
+                    let read = |layout| crate::read_pages(&pages, 1, (0, n), rect, layout).unwrap();
+                    let (planes, pixels) = petunia_core::concurrency::pin(threads, || {
+                        (read(ChannelStorage::Planar), read(ChannelStorage::Interleaved))
+                    });
+                    let area = (rect.width() * rect.height()) as usize;
+                    for i in 0..area {
+                        let (x, y) = (rect.x0 + i as u32 % rect.width(), rect.y0 + i as u32 / rect.width());
+                        for (c, tiles) in tiles.iter().enumerate() {
+                            let want = tiles[(y / 16 * 3 + x / 16) as usize].as_slice()[(y % 16 * 16 + x % 16) as usize];
+                            assert_eq!(planes.as_slice()[c * area + i], want, "{n} pages, channel {c} at {x}, {y}");
+                            assert_eq!(pixels.as_slice()[i * n as usize + c], want, "{n} pages, channel {c} at {x}, {y}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// The bytes of a page the header claims more of than 64 bits count are no

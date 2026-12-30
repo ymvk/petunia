@@ -27,7 +27,7 @@ use crate::error::{Error, Result};
 use crate::level::ScnLevel;
 use crate::series::{Catalog, Macro, Series};
 use crate::tiff::{tags, Ifd, TiffReader};
-use crate::tile::TileReader;
+use crate::tile::{decoder, pixel_samples};
 
 
 /// Opened SCN slide.
@@ -74,16 +74,22 @@ impl MacroLevel {
         ifds: Arc<Vec<Ifd>>,
         macro_meta: Macro,
     ) -> Self {
+        // An IFD that says nothing usable is an error when it is read, not
+        // when the slide opens.
+        let (channels, sample_type) = ifds
+            .get(macro_meta.highest_resolution_ifd as usize)
+            .and_then(|ifd| pixel_samples(&reader, ifd).ok())
+            .map_or((3, SampleType::U8), |(n, sample_type)| (u32::from(n), sample_type));
         let info = LevelInfo {
             width: macro_meta.width,
             height: macro_meta.height,
             tile_width: macro_meta.width,
             tile_height: macro_meta.height,
             downsample: 1.0,
-            sample_type: SampleType::U8,
+            sample_type,
             channel_storage: ChannelStorage::Interleaved,
-            photometric: Photometric::Rgb,
-            axes: Axes { c: AxisExtent::full(3), ..Axes::default() },
+            photometric: Photometric::from_samples(channels),
+            axes: Axes { c: AxisExtent::of(channels), ..Axes::default() },
         };
         Self { info, reader, ifds, macro_meta, cached: Releasable::new() }
     }
@@ -101,8 +107,7 @@ impl MacroLevel {
                 self.ifds.len()
             ))
         })?;
-        let tile_reader = TileReader::from_ifd(&self.reader, target)?;
-        decode_full_image_to_rgb(&tile_reader)
+        decoder(&self.reader, target)?.decode_whole()
     }
 }
 
@@ -187,10 +192,10 @@ impl Scan {
                 name: m.name.clone(),
                 base_dimensions: (m.width, m.height),
                 level_count: 1,
-                sample_type: SampleType::U8,
-                channel_storage: ChannelStorage::Interleaved,
-                photometric: Photometric::Rgb,
-                axes: Axes { c: AxisExtent::full(3), ..Axes::default() },
+                sample_type: level.info.sample_type,
+                channel_storage: level.info.channel_storage,
+                photometric: level.info.photometric,
+                axes: level.info.axes,
             };
             image_descs.push(desc.clone());
             macro_pyramids.push(MacroPyramid { desc, level: Arc::new(level) });
@@ -355,41 +360,6 @@ fn extract_icc(
     Ok(None)
 }
 
-/// Decode every tile of an IFD into one full-image `Array`.
-///
-/// Used for the macro associated image, which decodes to at most about 5 MB.
-pub(crate) fn decode_full_image_to_rgb(tr: &TileReader) -> Result<Array> {
-    let w = tr.image_width;
-    let h = tr.image_height;
-    let nch = u32::from(tr.samples_per_pixel);
-    if nch != 1 && nch != 3 {
-        return Err(Error::UnsupportedFormat(format!("SCN macro: SamplesPerPixel = {nch} (only 1 or 3 are supported)")));
-    }
-    let bpp = nch as usize * tr.sample_type.bytes();
-    let mut out = vec![0u8; crate::tile::image_bytes(w, h, nch, tr.sample_type)?];
-    let out_stride = w as usize * bpp;
-    let tw = tr.tile_width;
-    let th = tr.tile_height;
-    for ty in 0..tr.tile_rows {
-        for tx in 0..tr.tile_cols {
-            let tile = tr.decode_tile(tx, ty)?;
-            let tile_x0 = tx * tw;
-            let tile_y0 = ty * th;
-            let copy_w = (w - tile_x0).min(tw) as usize;
-            let copy_h = (h - tile_y0).min(th) as usize;
-            let src_stride = tile.width as usize * bpp;
-            for r in 0..copy_h {
-                let src_off = r * src_stride;
-                let dst_y = tile_y0 as usize + r;
-                let dst_off = dst_y * out_stride + tile_x0 as usize * bpp;
-                out[dst_off..dst_off + copy_w * bpp]
-                    .copy_from_slice(&tile.data[src_off..src_off + copy_w * bpp]);
-            }
-        }
-    }
-    Array::from_raw(out, [1, 1, h, w, nch], ChannelStorage::Interleaved, tr.sample_type)
-}
-
 fn build_root_properties(
     descriptor: &ScnDescriptor,
     catalog: &Catalog,
@@ -493,6 +463,7 @@ fn read_descriptor(reader: &TiffReader, ifds: &[Ifd]) -> Result<ScnDescriptor> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use petunia_core::LevelRect;
 
     #[test]
     fn a_colour_that_is_not_six_hex_digits_is_no_colour() {
@@ -502,5 +473,185 @@ mod tests {
         for bad in ["", "00FF", "00FF000", "00GG00", "000\u{435}F", "\u{FFFD}\u{FFFD}"] {
             assert_eq!(parse_rgb_hex(bad), None, "{bad:?}");
         }
+    }
+
+    /// How a test stores its samples, `bits` and `channels` a pixel.
+    #[derive(Debug, Clone, Copy)]
+    struct Store {
+        big: bool,
+        compression: u16,
+        photometric: u32,
+        predictor: u32,
+        channels: u32,
+        bits: u32,
+    }
+
+    const RGB8: Store = Store { big: false, compression: tags::COMP_LZW, photometric: 2, predictor: 1, channels: 3, bits: 8 };
+    const WIDTH: u32 = 11;
+    const HEIGHT: u32 = 7;
+
+    impl Store {
+        /// The samples `px`, 4 pixels a row, as the file holds them.
+        fn put(&self, px: &[u16]) -> Vec<u8> {
+            let max = if self.bits == 8 { 0xFF } else { 0xFFFF };
+            let mut px: Vec<u16> = px.iter().map(|&v| if self.photometric == 0 { max - v } else { v }).collect();
+            let n = self.channels as usize;
+            if self.predictor == 2 {
+                for row in px.chunks_mut(4 * n) {
+                    for i in (n..row.len()).rev() {
+                        row[i] = row[i].wrapping_sub(row[i - n]) & max;
+                    }
+                }
+            }
+            let bytes: Vec<u8> = match (self.bits, self.big) {
+                (8, _) => px.iter().map(|&v| v as u8).collect(),
+                (_, true) => px.iter().flat_map(|v| v.to_be_bytes()).collect(),
+                (_, false) => px.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            };
+            match self.compression {
+                tags::COMP_LZW => petunia_codec::lzw::encode_tiff(&bytes).unwrap(),
+                tags::COMP_DEFLATE | tags::COMP_DEFLATE_OLD => petunia_codec::deflate::compress_zlib(&bytes, 6),
+                _ => bytes,
+            }
+        }
+
+        /// A picture whose samples rise along a row, with both bytes in use.
+        fn sample(&self, x: u32, y: u32, c: u32) -> u16 {
+            let v = 1000 + 700 * x + 90 * y + 13 * c;
+            if self.bits == 8 { (v / 64) as u8 as u16 } else { v as u16 }
+        }
+
+        /// The pixels of a region, in this machine's byte order.
+        fn want(&self, r: LevelRect) -> Vec<u8> {
+            let mut out = Vec::new();
+            for (y, x, c) in (r.y0..r.y1).flat_map(|y| (r.x0..r.x1).flat_map(move |x| (0..self.channels).map(move |c| (y, x, c)))) {
+                let v = self.sample(x, y, c);
+                if self.bits == 8 { out.push(v as u8) } else { out.extend_from_slice(&v.to_ne_bytes()) }
+            }
+            out
+        }
+
+        /// A page of the picture in tiles of 4 x 4 appended to `out`, with
+        /// `more` tags. The offset of its directory is written at `link`, and
+        /// that of the next one's place is returned.
+        fn page(&self, out: &mut Vec<u8>, link: usize, text: &str, more: &[(u16, u32)]) -> usize {
+            let two = |v: u16| if self.big { v.to_be_bytes() } else { v.to_le_bytes() };
+            let four = |v: u32| if self.big { v.to_be_bytes() } else { v.to_le_bytes() };
+            let (mut offsets, mut counts) = (Vec::new(), Vec::new());
+            for (x, y) in (0..HEIGHT.div_ceil(4)).flat_map(|r| (0..WIDTH.div_ceil(4)).map(move |c| (c * 4, r * 4))) {
+                let px: Vec<u16> = (y..y + 4).flat_map(|y| (x..x + 4).flat_map(move |x| (0..self.channels).map(move |c| self.sample(x, y, c)))).collect();
+                let tile = self.put(&px);
+                offsets.extend_from_slice(&four(out.len() as u32));
+                counts.extend_from_slice(&four(tile.len() as u32));
+                out.extend_from_slice(&tile);
+            }
+            let mut entries: Vec<(u16, u16, u32, u32)> = [
+                (tags::IMAGE_WIDTH, WIDTH),
+                (tags::IMAGE_LENGTH, HEIGHT),
+                (tags::BITS_PER_SAMPLE, self.bits),
+                (tags::COMPRESSION, self.compression.into()),
+                (tags::PHOTOMETRIC, self.photometric),
+                (tags::SAMPLES_PER_PIXEL, self.channels),
+                (tags::PREDICTOR, self.predictor),
+                (tags::TILE_WIDTH, 4),
+                (tags::TILE_LENGTH, 4),
+            ]
+            .iter()
+            .chain(more)
+            .map(|&(tag, v)| (tag, 4, 1, v))
+            .collect();
+            let arrays = [(tags::TILE_OFFSETS, 4, &offsets[..]), (tags::TILE_BYTE_COUNTS, 4, &counts), (tags::IMAGE_DESCRIPTION, 2, text.as_bytes())];
+            for (tag, kind, bytes) in arrays {
+                entries.push((tag, kind, (bytes.len() / if kind == 4 { 4 } else { 1 }) as u32, out.len() as u32));
+                out.extend_from_slice(bytes);
+            }
+            entries.sort_unstable();
+            let at = four(out.len() as u32);
+            out[link..link + 4].copy_from_slice(&at);
+            out.extend_from_slice(&two(entries.len() as u16));
+            for (tag, kind, count, value) in entries {
+                out.extend_from_slice(&[&two(tag)[..], &two(kind), &four(count), &four(value)].concat());
+            }
+            out.extend_from_slice(&four(0));
+            out.len() - 4
+        }
+
+        /// A slide whose image is one page of the picture and whose macro
+        /// image is another, each with `more` tags of its own.
+        fn slide(&self, more: [&[(u16, u32)]; 2]) -> Result<petunia_core::Scan> {
+            let image = |ifd, nm| {
+                format!(
+                    r#"<image><pixels sizeX="{WIDTH}" sizeY="{HEIGHT}"><dimension sizeX="{WIDTH}" sizeY="{HEIGHT}" r="0" ifd="{ifd}"/></pixels><view sizeX="{nm}" sizeY="{nm}" offsetX="0" offsetY="0" spacingZ="0"/></image>"#
+                )
+            };
+            let xml = format!(
+                r#"<?xml version="1.0"?><scn xmlns="http://www.leica-microsystems.com/scn/2010/10/01"><collection sizeX="1000" sizeY="1000">{}{}</collection></scn>"#,
+                image(0, 500),
+                image(1, 1000)
+            );
+            let mut out = if self.big { b"MM\0*\0\0\0\0".to_vec() } else { b"II*\0\0\0\0\0".to_vec() };
+            let link = self.page(&mut out, 4, &format!("{xml}\0"), more[0]);
+            self.page(&mut out, link, "macro\0", more[1]);
+            Ok(Scan::from_source(Arc::new(petunia_core::MemSource::new(out)), Path::new("crafted"))?.to_scan())
+        }
+    }
+
+    fn read(image: &petunia_core::Image, r: LevelRect) -> Result<Array> {
+        image.read(petunia_core::Region::at(r.x0, r.y0).size(r.width(), r.height()).interleaved())
+    }
+
+    /// Samples stored as differences, in either byte order or with zero as
+    /// white come back as the pixels they stand for, from the image and from
+    /// the macro image, which says of itself what its page holds.
+    #[test]
+    fn stored_samples_come_back_as_pixels() {
+        let rects = [LevelRect::new(0, 0, WIDTH, HEIGHT), LevelRect::new(3, 1, 10, 6), LevelRect::new(8, 4, 11, 7)];
+        let mut seen = 0;
+        for (channels, bits, photometric) in [(3, 8, 2), (3, 16, 2), (1, 8, 1), (1, 8, 0), (1, 16, 1), (1, 16, 0)] {
+            for (big, predictor) in [(false, 1), (false, 2), (true, 1), (true, 2)] {
+                for compression in [tags::COMP_NONE, tags::COMP_LZW, tags::COMP_DEFLATE, tags::COMP_DEFLATE_OLD] {
+                    let store = Store { big, compression, photometric, predictor, channels, bits };
+                    let scan = store.slide([&[]; 2]).unwrap();
+                    assert_eq!(scan.images().iter().map(|i| i.role()).collect::<Vec<_>>(), [ImageRole::Pyramid, ImageRole::Macro]);
+                    for image in scan.images() {
+                        assert_eq!((image.axes().c.size, image.sample_type().bytes() as u32 * 8), (channels, bits), "{store:?}");
+                        assert_eq!(image.level_info(0).unwrap().photometric, Photometric::from_samples(channels));
+                        for r in rects {
+                            let got = read(image, r).unwrap();
+                            assert_eq!((got.channels(), got.sample_type()), (channels, image.sample_type()));
+                            assert!(got.as_slice() == store.want(r), "{:?}, {r:?} of {store:?}", image.role());
+                        }
+                    }
+                    seen += 1;
+                }
+            }
+        }
+        assert_eq!(seen, 96);
+    }
+
+    /// A palette page is one channel, whose samples come back as stored.
+    #[test]
+    fn a_palette_page_reads_as_its_samples() {
+        let whole = LevelRect::new(0, 0, WIDTH, HEIGHT);
+        let store = Store { channels: 1, photometric: 3, ..RGB8 };
+        let scan = store.slide([&[]; 2]).unwrap();
+        for image in scan.images() {
+            assert!(read(image, whole).unwrap().as_slice() == store.want(whole));
+        }
+    }
+
+    /// A slide opens when only its macro image does not read, and says why when
+    /// that is read.
+    #[test]
+    fn a_macro_that_does_not_read_leaves_the_slide() {
+        let whole = LevelRect::new(0, 0, WIDTH, HEIGHT);
+        let scan = RGB8.slide([&[], &[(tags::SAMPLE_FORMAT, 9)]]).unwrap();
+        assert!(read(&scan.images()[0], whole).unwrap().as_slice() == RGB8.want(whole));
+        let err = read(&scan.images()[1], whole).unwrap_err();
+        assert!(err.to_string().contains("SampleFormat=9"), "{err}");
+        // One channel is stored the same either way.
+        let grey = Store { channels: 1, photometric: 1, ..RGB8 };
+        let scan = grey.slide([&[(tags::PLANAR_CONFIG, 2)]; 2]).unwrap();
+        assert!(read(&scan.images()[1], whole).unwrap().as_slice() == grey.want(whole));
     }
 }

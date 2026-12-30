@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use petunia_core::Array;
 use petunia_core::source::open_file;
-use petunia_core::{ChannelDesc, ChannelStorage, ImageDesc, ImageRole, LevelBackend, LevelInfo, Plane, Metadata, Result as CoreResult, SampleType, Source, TileCache, TileKey};
+use petunia_core::{ChannelDesc, ChannelStorage, ImageDesc, ImageRole, LevelBackend, LevelInfo, Plane, Metadata, Note, Result as CoreResult, SampleType, Source, TileCache, TileKey};
 
 use petunia_core::ImageParts;
 use petunia_core::LevelRect;
@@ -74,6 +74,8 @@ pub struct Scan {
     frame_cache: Arc<SlideCache>,
     /// What annotations of the slide refer to.
     slide: Arc<annotations::Slide>,
+    /// The files in its folder that were left out.
+    notes: Vec<Note>,
 }
 
 /// The decoded-frame cache of a slide, which its levels and associated images
@@ -161,9 +163,10 @@ impl Scan {
 
     /// Open a folder of `*.dcm` SOPs, or one `.dcm` file.
     ///
-    /// Skips `DICOMDIR`; rejects folders without any `VL Whole Slide
-    /// Microscopy` SOPs. A file opens the slide it belongs to, meaning every
-    /// instance in its folder that shares its `SeriesInstanceUID`.
+    /// Skips `DICOMDIR`, and a file that is not DICOM; rejects folders without
+    /// any `VL Whole Slide Microscopy` SOPs. A file opens the slide it belongs
+    /// to, meaning every instance in its folder that shares its
+    /// `SeriesInstanceUID`.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         if path.is_file() {
@@ -175,34 +178,23 @@ impl Scan {
     /// Open folder `dir`, whose `*.dcm` files a caller has already listed
     /// ([`series::dcm_files`]), so the folder is not listed again.
     pub fn open_listed(dir: &Path, files: Vec<PathBuf>) -> Result<Self> {
-        let probes = series::probe_files(dir, files)?;
+        let (probes, notes) = series::probe_listing(dir, files)?;
         let pyramid = Pyramid::from_probes(probes)?;
-        Scan::from_pyramid(dir, pyramid)
+        Scan::from_pyramid(dir, pyramid, notes)
     }
 
     /// One instance's series, gathered from the folder it sits in.
     fn open_file(file: &Path) -> Result<Self> {
-        let own = series::probe_file(file)?;
         let dir = match file.parent() {
             Some(d) if !d.as_os_str().is_empty() => d,
             _ => Path::new("."),
         };
-        let mut probes: Vec<_> = series::probe_dir(dir)?
-            .into_iter()
-            .filter(|p| {
-                own.series_instance_uid.is_empty()
-                    || p.series_instance_uid == own.series_instance_uid
-            })
-            .collect();
-        // A file whose name the folder walk skips still opens.
-        if !probes.iter().any(|p| p.sop_instance_uid == own.sop_instance_uid) {
-            probes.push(own);
-        }
+        let (probes, notes) = series::probe_beside(dir, file)?;
         let pyramid = Pyramid::from_probes(probes)?;
-        Scan::from_pyramid(dir, pyramid)
+        Scan::from_pyramid(dir, pyramid, notes)
     }
 
-    fn from_pyramid(path: &Path, pyramid: Pyramid) -> Result<Self> {
+    fn from_pyramid(path: &Path, pyramid: Pyramid, notes: Vec<Note>) -> Result<Self> {
         // Taken before the levels are consumed. The base level's optical
         // paths, across however many instances hold them, are the slide's
         // channels.
@@ -341,6 +333,7 @@ impl Scan {
             properties,
             frame_cache,
             slide: Arc::new(slide),
+            notes,
         })
     }
 
@@ -376,7 +369,9 @@ impl Scan {
             });
         }
         let slide = Arc::clone(&self.slide);
-        petunia_core::Scan::from_parts(images, self.properties.clone(), 0).with_annotations(move || annotations::read(&slide))
+        petunia_core::Scan::from_parts(images, self.properties.clone(), 0)
+            .with_notes(self.notes.clone())
+            .with_annotations(move || annotations::read(&slide))
     }
 }
 
@@ -696,12 +691,7 @@ impl DicomLevel {
             let head = match part.head.take() {
                 Some(Head(head)) => head,
                 None => {
-                    let source = open_file(&part.path).map_err(|e| {
-                        Error::InvalidFormat(format!(
-                            "DICOM: cannot open SOP {}: {e}",
-                            part.path.display()
-                        ))
-                    })?;
+                    let source = open_file(&part.path)?;
                     let file = parser::parse_source_keeping(source.as_ref(), HEAD_SEQUENCES)?;
                     Arc::new((source, file))
                 }

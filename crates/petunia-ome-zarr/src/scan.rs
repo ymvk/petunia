@@ -18,40 +18,20 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use petunia_core::{Axes, AxisExtent, ChannelStorage, DimensionOrder, Error, ImageDesc, ImageRole, LevelBackend, LevelInfo, LevelRect, Photometric, Plane, Metadata, Result, SampleType, Selection};
-// `Array` in this file is `petunia_zarr::Array`; petunia's pixel buffer is
-// aliased rather than shadowing it.
-use petunia_core::Array as Pixels;
-use petunia_zarr::{Array, CacheMode, ChunkCache, DataType, DirStore};
-
+use petunia_core::{ChannelStorage, Error, ImageDesc, ImageRole, Metadata, Note, Photometric, Plane, Result};
 use petunia_core::ImageParts;
+use petunia_zarr::DirStore;
+
 use crate::metadata::{load_from_store, ImageLabel, Multiscale, StoreContents};
+
+mod level;
+
+pub use level::Level;
+use level::{build_axes, open_all_levels};
 
 /// Where a store's values are, in a directory, an `.ozx` archive or a
 /// remote store.
 type Storage = Arc<dyn petunia_zarr::Store>;
-
-/// Axis layout of one Zarr array, the positions of the canonical NGFF axes
-/// `{t, c, z, y, x}` within the array's storage axis list.
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-struct AxisLayout {
-    t_pos: Option<usize>,
-    c_pos: Option<usize>,
-    z_pos: Option<usize>,
-    y_pos: usize,
-    x_pos: usize,
-    /// Total channel axis size (>= 1).
-    ///
-    /// When the array has no C axis this is 1.
-    size_c: u32,
-    /// Z size (>= 1).
-    size_z: u32,
-    /// T size (>= 1).
-    size_t: u32,
-    shape: Vec<u64>,
-    axis_names: Vec<String>,
-}
 
 /// Whether a URL names a `.ozx` archive rather than a directory-backed store.
 ///
@@ -76,6 +56,8 @@ pub struct Scan {
     pyramids: Vec<SeriesPyramid>,
     labels: Vec<LabelSeries>,
     metadata: Metadata,
+    /// The labels left out because they would not open.
+    notes: Vec<Note>,
 }
 
 /// One label image from the store's `labels/` group, a readable pyramid plus
@@ -200,54 +182,43 @@ impl Scan {
     /// reason, since the concurrency bound exists so one flat job list can
     /// hold everything.
     ///
-    /// A broken label must not make the slide unopenable. `open_all_levels`
-    /// is all-or-nothing, so if the combined open fails it is retried with the
-    /// images alone and the labels are dropped. The retry costs nothing in the
-    /// common case because it only happens when something is already wrong, and
-    /// it cannot hide a real failure. An image that will not open fails the
-    /// second attempt too, and that is the error returned.
+    /// An image that will not open fails the open. A label that will not is
+    /// left out, and a note says which and why, so that it costs neither the
+    /// slide nor the labels beside it.
     fn from_store(
         root: PathBuf,
         store: Storage,
         contents: StoreContents,
         local: bool,
     ) -> Result<Self> {
-        let StoreContents { images, mut labels } = contents;
+        let StoreContents { images, labels, labels_left_out } = contents;
         let n_images = images.len();
         let all: Vec<Multiscale> = images
             .iter()
             .cloned()
             .chain(labels.iter().map(|l| l.multiscale.clone()))
             .collect();
-        let mut opened = match open_all_levels(&store, &all, local) {
-            Ok(levels) => levels,
-            Err(_) if !labels.is_empty() => {
-                labels.clear();
-                open_all_levels(&store, &images, local)?
-            }
-            Err(e) => return Err(e),
-        };
+        let mut opened = open_all_levels(&store, &all, local);
         let label_levels = opened.split_off(n_images);
 
         let mut image_descs: Vec<ImageDesc> = Vec::with_capacity(n_images);
         let mut pyramids: Vec<SeriesPyramid> = Vec::with_capacity(n_images);
         for ((idx, ms), levels) in images.iter().enumerate().zip(opened) {
-            let pyramid = SeriesPyramid::build(ms, idx, levels)?;
+            let pyramid = SeriesPyramid::build(ms, idx, levels?)?;
             image_descs.push(pyramid.desc.clone());
             pyramids.push(pyramid);
         }
-        let label_series: Vec<LabelSeries> = labels
-            .into_iter()
-            .zip(label_levels)
-            .enumerate()
-            .map(|(idx, (l, levels))| {
-                Ok(LabelSeries {
-                    pyramid: SeriesPyramid::build(&l.multiscale, n_images + idx, levels)?,
-                    path: l.path,
-                    label: l.label,
-                })
-            })
-            .collect::<Result<_>>()?;
+        let mut notes: Vec<Note> = labels_left_out
+            .iter()
+            .map(|path| Note::material(format!("Label `{path}` was left out: it has no metadata that can be read")))
+            .collect();
+        let mut label_series: Vec<LabelSeries> = Vec::with_capacity(labels.len());
+        for (idx, (l, levels)) in labels.into_iter().zip(label_levels).enumerate() {
+            match levels.and_then(|levels| SeriesPyramid::build(&l.multiscale, n_images + idx, levels)) {
+                Ok(pyramid) => label_series.push(LabelSeries { pyramid, path: l.path, label: l.label }),
+                Err(e) => notes.push(Note::material(format!("Label `{}` was left out: {e}", l.path))),
+            }
+        }
 
         let mut metadata = build_root_metadata(&root, images.first());
         // The declared sample type is not the stored one for a 64-bit integer
@@ -266,6 +237,7 @@ impl Scan {
             pyramids,
             labels: label_series,
             metadata,
+            notes,
         })
     }
 
@@ -368,7 +340,7 @@ impl Scan {
     /// usable.
     pub fn to_scan(&self) -> petunia_core::Scan {
         let images = self.pyramids.iter().map(SeriesPyramid::image_parts).collect();
-        petunia_core::Scan::from_parts(images, self.metadata.clone(), 0)
+        petunia_core::Scan::from_parts(images, self.metadata.clone(), 0).with_notes(self.notes.clone())
     }
 }
 
@@ -717,156 +689,6 @@ impl ChunkCacheOptions {
     }
 }
 
-/// One resolution of one [`SeriesPyramid`].
-///
-/// Each read is one region read of the level's zarr array. The
-/// underlying Zarr array carries the full (T, C, Z, Y, X) hypercube; this
-/// [`Level`] threads the caller's `(t, c, z)` selection into the subset's
-/// start/size vectors based on the array's declared axis order.
-/// `Clone` is cheap. Every field is an `Arc`, a `LevelInfo` or a scalar, so no
-/// pixel data is copied. It exists so `with_chunk_cache` can use
-/// `Arc::make_mut` (copy-on-write), since levels are shared as
-/// `Arc<dyn LevelBackend>`. `Arc::get_mut` would cover the documented
-/// `Scan::open(..)?.with_chunk_cache(..)` flow and would silently do nothing
-/// if a caller had already taken a level backend out first.
-#[derive(Clone)]
-pub struct Level {
-    /// The array, with its chunk cache when the caller opted into one. See
-    /// [`ChunkCacheOptions`].
-    array: Array,
-    info: LevelInfo,
-    layout: AxisLayout,
-    bytes_per_sample: usize,
-    /// Set when the stored dtype is 64-bit and the level declares 32.
-    ///
-    /// See [`Narrowing`].
-    narrow: Option<Narrowing>,
-}
-
-/// A 64-bit integer dtype served as the 32-bit [`SampleType`] beside it.
-///
-/// [`SampleType`] has no 64-bit integer variant, and adding one reaches 530
-/// call sites across the workspace for a value range no label image uses,
-/// since a mask that overflows 32 bits names more than four billion objects.
-/// numpy's
-/// default integer is 64-bit, though, so a mask from `np.zeros(..., dtype=int)`
-/// or a labelling function arrives as `int64` and refusing it would refuse
-/// the commonest mask a Python user has.
-///
-/// So the level declares `I32` / `U32` at open and each retrieved buffer is
-/// narrowed on the way out, with a read-time error on the first value that
-/// does not fit. Late, and an error rather than a wrapped pixel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Narrowing {
-    I64ToI32,
-    U64ToU32,
-}
-
-impl Narrowing {
-    /// The dtype as the store spells it, for the metadata bag and for errors.
-    fn stored_name(self) -> &'static str {
-        match self {
-            Narrowing::I64ToI32 => "int64",
-            Narrowing::U64ToU32 => "uint64",
-        }
-    }
-
-    /// The type the level declares, for the error that names both.
-    fn served_name(self) -> &'static str {
-        match self {
-            Narrowing::I64ToI32 => "int32",
-            Narrowing::U64ToU32 => "uint32",
-        }
-    }
-}
-
-/// Narrow `buf` from 64-bit samples to 32-bit ones, in place.
-///
-/// One pass with an early exit on the first value that does not fit. This runs
-/// per retrieved buffer on the read path, so it stays a single pass over the
-/// bytes and reuses the caller's allocation rather than building a second one.
-///
-/// # Errors
-///
-/// [`Error::Decode`] naming `array`, the subset asked for and the offending
-/// value.
-fn narrow_samples(
-    buf: &mut Vec<u8>,
-    how: Narrowing,
-    array: &str,
-    start: &[u64],
-    size: &[u64],
-) -> Result<()> {
-    if !buf.len().is_multiple_of(8) {
-        return Err(Error::Decode(
-            format!(
-                "zarr retrieve {array}: {} bytes is not a whole number of \
-                 {} samples",
-                buf.len(),
-                how.stored_name()
-            )
-            .into(),
-        ));
-    }
-    let n = buf.len() / 8;
-    for i in 0..n {
-        let wide: [u8; 8] = buf[i * 8..i * 8 + 8]
-            .try_into()
-            .expect("an 8-byte window of an 8-aligned buffer");
-        let narrow: [u8; 4] = match how {
-            Narrowing::I64ToI32 => i32::try_from(i64::from_le_bytes(wide))
-                .map_err(|_| out_of_range(array, start, size, how, i64::from_le_bytes(wide)))?
-                .to_le_bytes(),
-            Narrowing::U64ToU32 => u32::try_from(u64::from_le_bytes(wide))
-                .map_err(|_| out_of_range(array, start, size, how, u64::from_le_bytes(wide) as i128))?
-                .to_le_bytes(),
-        };
-        buf[i * 4..i * 4 + 4].copy_from_slice(&narrow);
-    }
-    buf.truncate(n * 4);
-    Ok(())
-}
-
-/// The error a value too wide for the declared type produces.
-fn out_of_range(
-    array: &str,
-    start: &[u64],
-    size: &[u64],
-    how: Narrowing,
-    value: impl Into<i128>,
-) -> Error {
-    Error::Decode(
-        format!(
-            "zarr retrieve {array}: {} does not fit in {}; the array is stored as \
-             {} and this reader serves it as {}. Subset start {:?}, shape {:?}",
-            value.into(),
-            how.served_name(),
-            how.stored_name(),
-            how.served_name(),
-            start,
-            size,
-        )
-        .into(),
-    )
-}
-
-/// Upper bound on level opens in flight.
-///
-/// Each is one metadata read, so the useful number is set by round-trip latency
-/// rather than by cores. A multi-series collection multiplies levels by series,
-/// though, and an unbounded fan-out there would be a request storm rather than
-/// a warm-up.
-const MAX_CONCURRENT_LEVEL_OPENS: usize = 12;
-
-/// The local level opens a thread takes on before it is worth starting.
-///
-/// With a thread for every level, the opens of two slides of eight levels
-/// each took 0.52 to 0.76 times as long on eight threads, and the tile walk
-/// that followed it took 1.12 to 1.66 times as long on two server processors,
-/// though the walk made the same reads either way. The cause is not known,
-/// so the opens of a slide of few levels stay on the thread that asked.
-const LOCAL_OPENS_PER_THREAD: usize = 8;
-
 /// Metadata key naming the store's sample dtype when it is not the one
 /// [`petunia_core::SampleType`] reports.
 ///
@@ -874,465 +696,6 @@ const LOCAL_OPENS_PER_THREAD: usize = 8;
 /// reader serves as 32-bit. Absent otherwise, so its presence is the signal
 /// rather than its value.
 pub const STORED_DTYPE: &str = "ome.stored_dtype";
-
-/// Open every level of every series, concurrently, in declaration order.
-///
-/// Opening a level is one small metadata read, which is free off a mapped file
-/// and a full network round trip off an object store. Serially, a 9-level
-/// pyramid would pay nine round trips before the first pixel is requested, and
-/// it is the latency that gets spent nine times over rather than the reads.
-///
-/// Every level of every series goes in one flat job list. The alternative of
-/// each series opening its own levels concurrently nests two fan-outs, and a
-/// multi-series collection multiplies them, so 100 series of 12 levels becomes
-/// 1200 threads and 1200 simultaneous requests. One list under one bound
-/// cannot do that, and it also parallelises *across* series, which the nested
-/// form does not.
-fn open_all_levels(
-    store: &Storage,
-    multiscales: &[Multiscale],
-    local: bool,
-) -> Result<Vec<Vec<Level>>> {
-    let jobs: Vec<(usize, usize)> = multiscales
-        .iter()
-        .enumerate()
-        .flat_map(|(series, ms)| (0..ms.datasets.len()).map(move |ds| (series, ds)))
-        .collect();
-    let mut out: Vec<Vec<Level>> = multiscales.iter().map(|_| Vec::new()).collect();
-    if jobs.is_empty() {
-        return Ok(out);
-    }
-
-    // Remotely each open waits on a round trip, which the fan-out overlaps.
-    // A local level opens from the page cache, in about what starting a
-    // thread costs, so a thread pays only for several levels, within the
-    // caller's thread budget.
-    let threads = if local {
-        (jobs.len() / LOCAL_OPENS_PER_THREAD).min(petunia_core::concurrency::inner_parallelism())
-    } else {
-        jobs.len()
-    }
-    .min(MAX_CONCURRENT_LEVEL_OPENS);
-    let open = |&(series, ds): &(usize, usize)| {
-        let ms = &multiscales[series];
-        (series, Level::open(Arc::clone(store), ms, &ms.datasets[ds]))
-    };
-    if threads <= 1 {
-        for (series, level) in jobs.iter().map(open) {
-            out[series].push(level?);
-        }
-        return Ok(out);
-    }
-    // The levels come back in the jobs' order. A panic in an open is raised
-    // again here once the others have finished.
-    let opened = petunia_kernels::pool::map_units(jobs.len(), threads, |i| open(&jobs[i]).1);
-    for (&(series, _), level) in jobs.iter().zip(opened) {
-        out[series].push(level?);
-    }
-    Ok(out)
-}
-
-/// Accept a byte order on the one-byte v2 data types.
-///
-/// A one-byte type has no byte order, so `>u1` and `<u1` mean `|u1`. Some
-/// writers put their platform's order on every type, one-byte ones included,
-/// and real stores carry those spellings. The zarr layer knows a one-byte type
-/// only as `|u1` or `|i1`, so the other spellings join its names, once per
-/// process.
-#[cfg(test)]
-pub(crate) fn accept_one_byte_orders() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        use zarrs::array::data_type::{Int8DataType, UInt8DataType};
-        use zarrs::plugin::ExtensionAliasesV2;
-        UInt8DataType::aliases_v2_mut().aliases_str.extend([">u1".into(), "<u1".into()]);
-        Int8DataType::aliases_v2_mut().aliases_str.extend([">i1".into(), "<i1".into()]);
-    });
-}
-
-impl Level {
-    fn open(store: Storage, ms: &Multiscale, ds: &crate::metadata::Dataset) -> Result<Self> {
-        let path = ds.path.trim_matches('/');
-        let array = Array::open(store, path).map_err(|e| match e {
-            Error::InvalidFormat(why) => Error::InvalidFormat(format!("open zarr array /{path}: {why}")),
-            other => other,
-        })?;
-
-        let (sample_type, narrow) = sample_type_from_zarr(array.meta().data_type)?;
-        let bits = sample_type.bytes();
-
-        let shape: Vec<u64> = array.meta().shape.clone();
-        let axis_names: Vec<String> = if ms.axes.is_empty() {
-            implicit_axis_names(shape.len())
-        } else {
-            ms.axes.iter().map(|a| a.name.clone()).collect()
-        };
-        if shape.len() != axis_names.len() {
-            return Err(Error::InvalidFormat(format!(
-                "OME-Zarr: array rank {} != axes declared {}",
-                shape.len(),
-                axis_names.len()
-            )));
-        }
-
-        let mut t_pos = None;
-        let mut z_pos = None;
-        let mut c_pos = None;
-        let mut y_pos = None;
-        let mut x_pos = None;
-        for (i, name) in axis_names.iter().enumerate() {
-            match name.as_str() {
-                "t" | "T" => t_pos = Some(i),
-                "z" | "Z" => z_pos = Some(i),
-                "c" | "C" => c_pos = Some(i),
-                "y" | "Y" => y_pos = Some(i),
-                "x" | "X" => x_pos = Some(i),
-                _ => {}
-            }
-        }
-        let y_pos = y_pos.ok_or_else(|| Error::InvalidFormat("OME-Zarr: no Y axis declared".into()))?;
-        let x_pos = x_pos.ok_or_else(|| Error::InvalidFormat("OME-Zarr: no X axis declared".into()))?;
-
-        // A store may declare an axis this reader has no slot for - a custom
-        // one, or a sixth beyond TCZYX. Reads pin every unnamed axis to index
-        // 0, which is exact when the axis is degenerate and silently the wrong
-        // plane when it is not. That is the failure this library least wants: a
-        // plausible image rather than an error.
-        //
-        // So a non-degenerate unknown axis is refused by name. A size-1 one is
-        // still ignored, because pinning it to its only index loses nothing.
-        if let Some((i, name)) = axis_names
-            .iter()
-            .enumerate()
-            .find(|(i, name)| !is_indexable_axis(name) && shape[*i] > 1)
-        {
-            return Err(Error::UnsupportedFormat(format!(
-                "OME-Zarr: axis {name:?} has extent {} and is none of t/c/z/y/x, \
-                 so this reader cannot address it; only a size-1 axis of another \
-                 name can be ignored",
-                shape[i]
-            )));
-        }
-
-        let size_t = t_pos.map(|p| shape[p] as u32).unwrap_or(1);
-        let size_z = z_pos.map(|p| shape[p] as u32).unwrap_or(1);
-        let size_c = c_pos.map(|p| shape[p] as u32).unwrap_or(1);
-
-        // tile_size = the unit one chunk decode yields, on Y / X, so iteration
-        // aligns with it. For a sharded array that is the inner chunk, which
-        // decodes on its own, not the shard: a shard-sized tile hands a
-        // parallel walk one job per shard and copies whole shards to cut them.
-        let chunk_shape = array.meta().read_chunk_shape();
-        let tile_h = chunk_shape.get(y_pos).copied().unwrap_or(shape[y_pos]) as u32;
-        let tile_w = chunk_shape.get(x_pos).copied().unwrap_or(shape[x_pos]) as u32;
-
-        let layout = AxisLayout {
-            t_pos,
-            c_pos,
-            z_pos,
-            y_pos,
-            x_pos,
-            size_c,
-            size_z,
-            size_t,
-            shape: shape.clone(),
-            axis_names,
-        };
-
-        Ok(Level {
-            array,
-            info: LevelInfo {
-                width: shape[x_pos] as u32,
-                height: shape[y_pos] as u32,
-                tile_width: tile_w,
-                tile_height: tile_h,
-                downsample: 1.0,
-                sample_type,
-                // channel_storage / photometric / axes overwritten in
-                // SeriesPyramid::build once the channel count is known.
-                channel_storage: ChannelStorage::Planar,
-                photometric: Photometric::Grayscale,
-                axes: Axes::default(),
-            },
-            layout,
-            bytes_per_sample: bits,
-            narrow,
-        })
-    }
-
-    /// Retrieve `n_c` consecutive channels of one (t, z) plane, `(y, x)` bytes
-    /// each, from the zarr array.
-    ///
-    /// The returned buffer is in C-order following the array's declared axis
-    /// order. Every axis but C, Y and X has size 1 in the subset, so it
-    /// collapses to `n_c` back-to-back planes, each YxX bytes when y is before
-    /// x and XxY when reversed, which `decode` transposes.
-    ///
-    /// `n_c` above 1 is only meaningful when the C axis precedes both spatial
-    /// ones, which is what [`Level::channels_are_planar_contiguous`] decides;
-    /// otherwise the channels would not be the outermost varying index and the
-    /// planes would interleave. `decode` checks before asking.
-    #[allow(clippy::too_many_arguments)]
-    fn subset_bounds(
-        &self,
-        t: u32, c: u32, n_c: u32, z: u32,
-        y0: u32, y1: u32, x0: u32, x1: u32,
-    ) -> (Vec<u64>, Vec<u64>) {
-        let z = self.level_z(z);
-        let mut starts: Vec<u64> = Vec::with_capacity(self.layout.shape.len());
-        let mut sizes: Vec<u64> = Vec::with_capacity(self.layout.shape.len());
-        for name in self.layout.axis_names.iter() {
-            match name.as_str() {
-                "y" | "Y" => { starts.push(y0 as u64); sizes.push((y1 - y0) as u64); }
-                "x" | "X" => { starts.push(x0 as u64); sizes.push((x1 - x0) as u64); }
-                "c" | "C" => { starts.push(c as u64); sizes.push(n_c as u64); }
-                "z" | "Z" => { starts.push(z as u64); sizes.push(1); }
-                "t" | "T" => { starts.push(t as u64); sizes.push(1); }
-                _ => { starts.push(0); sizes.push(1); }
-            }
-        }
-        (starts, sizes)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn retrieve_channel_block(
-        &self,
-        t: u32, c: u32, n_c: u32, z: u32,
-        y0: u32, y1: u32, x0: u32, x1: u32,
-    ) -> Result<Vec<u8>> {
-        let (starts, sizes) = self.subset_bounds(t, c, n_c, z, y0, y1, x0, x1);
-        self.retrieve_subset(starts, sizes)
-    }
-
-    /// The plane of this level that holds plane `z` of the image.
-    ///
-    /// A plane is named by its index at level 0, as a pixel is by its place on
-    /// the slide. A pyramid may halve its depth along with its width and
-    /// height, and a level with fewer planes then holds plane `z` in the one
-    /// that covers the same depth, which is `z` scaled by the two depths and
-    /// rounded down. A level as deep as the image reads plane `z` itself.
-    fn level_z(&self, z: u32) -> u32 {
-        plane_at_depth(z, self.layout.size_z, self.info.axes.z.size)
-    }
-
-    /// Whether one subset spanning several channels comes back already in
-    /// planar order.
-    ///
-    /// True when the C axis precedes both spatial axes. Everything between them
-    /// (T, Z, and any axis this reader does not name) has size 1 in the subset,
-    /// so C is the outermost varying index and the region's C-order buffer is exactly
-    /// `n_c` whole planes back to back. That is the layout
-    /// [`ChannelStorage::Planar`] wants, so the read buffer can be handed
-    /// onward without assembling it plane by plane.
-    ///
-    /// False for a C axis sitting between or after Y and X, where the samples
-    /// of one plane would be strided rather than contiguous.
-    fn channels_are_planar_contiguous(&self) -> bool {
-        match self.layout.c_pos {
-            Some(cp) => cp < self.layout.y_pos && cp < self.layout.x_pos,
-            None => false,
-        }
-    }
-
-    fn retrieve_subset(&self, starts: Vec<u64>, sizes: Vec<u64>) -> Result<Vec<u8>> {
-        // The read's chunks decode on the caller's thread budget.
-        let budget = petunia_core::concurrency::inner_parallelism();
-        let mut raw = self.array.read(&starts, &sizes, budget)?;
-        // The one place bytes leave the zarr layer, so the one place a 64-bit
-        // store has to become the 32-bit samples the level declared.
-        if let Some(how) = self.narrow {
-            narrow_samples(&mut raw, how, &format!("/{}", self.array.path()), &starts, &sizes)?;
-        }
-        Ok(raw)
-    }
-
-    /// Attach a chunk cache to this level, replacing any existing one.
-    ///
-    /// `None` mode removes it.
-    fn set_chunk_cache(&mut self, opts: ChunkCacheOptions) {
-        let cap = opts.capacity_bytes_per_level;
-        let cache = match opts.mode {
-            ChunkCacheMode::Off => None,
-            ChunkCacheMode::Encoded => Some(Arc::new(ChunkCache::new(CacheMode::Encoded, cap))),
-            ChunkCacheMode::Decoded => Some(Arc::new(ChunkCache::new(CacheMode::Decoded, cap))),
-        };
-        self.array = self.array.clone().with_cache(cache);
-    }
-
-    pub fn info(&self) -> &LevelInfo {
-        &self.info
-    }
-}
-
-impl LevelBackend for Level {
-    fn info(&self) -> &LevelInfo {
-        &self.info
-    }
-
-    fn decode(
-        &self,
-        rect: LevelRect,
-        sel: Selection,
-        layout: ChannelStorage,
-    ) -> Result<Pixels> {
-        let (y0, y1, x0, x1) = (rect.y0, rect.y1, rect.x0, rect.x1);
-        let (out_h, out_w) = (rect.height(), rect.width());
-        let n_c = sel.channel_count();
-        let bps = self.bytes_per_sample;
-        let plane_bytes = out_h as usize * out_w as usize * bps;
-        let want = n_c as usize * plane_bytes;
-
-        // One read for every channel at once, when the array's axis order puts
-        // C outside both spatial axes - which is every TCZYX and CYX store, so
-        // in practice all of them. The subset comes back already planar, so an
-        // N-channel region costs one region read and no assembly rather than N
-        // calls and N plane copies. A single-channel array with no C axis takes
-        // the same path for the same reason: the read *is* the answer.
-        //
-        // The two paths return the same bytes by construction. The block read
-        // differs from the per-channel one only in the C extent, and every
-        // other axis is pinned to size 1 in both, so the block is the
-        // concatenation of the planes the loop would have fetched.
-        let data = if self.channels_are_planar_contiguous()
-            || (self.layout.c_pos.is_none() && n_c == 1)
-        {
-            let mut block = self.retrieve_channel_block(
-                sel.plane.t, sel.c.0, n_c, sel.plane.z, y0, y1, x0, x1,
-            )?;
-            if block.len() < want {
-                return Err(Error::InvalidFormat(format!(
-                    "OME-Zarr channel block is {} bytes, expected {want}",
-                    block.len()
-                )));
-            }
-            block.truncate(want);
-            block
-        } else {
-            let mut data = petunia_core::array::zeroed(want);
-            for ci in 0..n_c {
-                let plane = self.retrieve_channel_block(
-                    sel.plane.t, sel.c.0 + ci, 1, sel.plane.z, y0, y1, x0, x1,
-                )?;
-                if plane.len() < plane_bytes {
-                    return Err(Error::InvalidFormat(format!(
-                        "OME-Zarr plane is {} bytes, expected {plane_bytes}",
-                        plane.len()
-                    )));
-                }
-                let off = ci as usize * plane_bytes;
-                data[off..off + plane_bytes].copy_from_slice(&plane[..plane_bytes]);
-            }
-            data
-        };
-        // The store's order is the array's: with x declared before y each
-        // plane arrives as columns, so it is turned to rows here.
-        let data = if self.layout.x_pos < self.layout.y_pos {
-            transpose_planes(&data, n_c as usize, out_h as usize, out_w as usize, bps)
-        } else {
-            data
-        };
-
-        let arr = Pixels::from_raw(
-            data,
-            [1, 1, out_h, out_w, n_c],
-            ChannelStorage::Planar,
-            self.info.sample_type,
-        )?;
-        Ok(arr.to_layout(layout))
-    }
-
-    fn decode_into(
-        &self,
-        rect: LevelRect,
-        sel: Selection,
-        layout: ChannelStorage,
-        out: &mut [u8],
-    ) -> Result<()> {
-        let (y0, y1, x0, x1) = (rect.y0, rect.y1, rect.x0, rect.x1);
-        let (out_h, out_w) = (rect.height(), rect.width());
-        let n_c = sel.channel_count();
-        let plane_bytes = out_h as usize * out_w as usize * self.bytes_per_sample;
-        let want = n_c as usize * plane_bytes;
-        if out.len() != want {
-            return Err(Error::InvalidOperation {
-                operation: "read_into",
-                reason: format!("the buffer is {} bytes but the region is {want}", out.len()),
-            });
-        }
-        if want == 0 {
-            return Ok(());
-        }
-        // Direct decode into `out` whenever the array's C-order bytes already
-        // match the caller's layout and sample width.
-        if (layout == ChannelStorage::Planar || n_c == 1)
-            && self.layout.x_pos > self.layout.y_pos
-            && self.narrow.is_none()
-        {
-            let budget = petunia_core::concurrency::inner_parallelism();
-            if self.channels_are_planar_contiguous() || (self.layout.c_pos.is_none() && n_c == 1) {
-                let (starts, sizes) = self.subset_bounds(
-                    sel.plane.t, sel.c.0, n_c, sel.plane.z, y0, y1, x0, x1,
-                );
-                return self.array.read_into(&starts, &sizes, budget, out);
-            }
-            for ci in 0..n_c {
-                let (starts, sizes) = self.subset_bounds(
-                    sel.plane.t, sel.c.0 + ci, 1, sel.plane.z, y0, y1, x0, x1,
-                );
-                let off = ci as usize * plane_bytes;
-                self.array.read_into(&starts, &sizes, budget, &mut out[off..off + plane_bytes])?;
-            }
-            return Ok(());
-        }
-        let decoded = self.decode(rect, sel, layout)?;
-        petunia_core::backend::fill_from(out, decoded.as_slice())
-    }
-
-    /// Empties the level's chunk cache, when the caller opted into one, and
-    /// drops the shard indexes its reads have kept.
-    fn release(&self) {
-        self.array.release();
-    }
-}
-
-fn build_axes(layout: &AxisLayout) -> Axes {
-    Axes {
-        z: AxisExtent::of(layout.size_z),
-        c: AxisExtent::of(layout.size_c),
-        t: AxisExtent::of(layout.size_t),
-        dimension_order: dimension_order(layout),
-    }
-}
-
-/// The order the non-spatial axes vary in, as [`DimensionOrder`] spells it.
-///
-/// The enum lists dimensions fastest-varying first, and a zarr array is
-/// C-ordered, so the store's axis list has to be read back to front. A store
-/// declaring `[t, c, z, y, x]` varies x fastest and t slowest, which is
-/// `XYZCT`. Reading the list front to back names the reverse, and reporting one
-/// fixed value names it for stores that do not have it. This reader did both,
-/// calling every store `XYCZT` whatever its axes said.
-///
-/// An axis the store never declares has no position to sort by. Its extent is 1
-/// so it cannot affect a read either way, and it is appended after the declared
-/// ones in Z, C, T order.
-fn dimension_order(layout: &AxisLayout) -> DimensionOrder {
-    let mut ranked = [('z', layout.z_pos), ('c', layout.c_pos), ('t', layout.t_pos)];
-    // Declared axes first, innermost (so fastest-varying) first. `sort_by_key`
-    // is stable, so the undeclared ones keep their listed order at the slow end.
-    ranked.sort_by_key(|(_, pos)| match pos {
-        Some(p) => (0isize, -(*p as isize)),
-        None => (1isize, 0isize),
-    });
-    match (ranked[0].0, ranked[1].0, ranked[2].0) {
-        ('z', 'c', 't') => DimensionOrder::XYZCT,
-        ('z', 't', 'c') => DimensionOrder::XYZTC,
-        ('c', 'z', 't') => DimensionOrder::XYCZT,
-        ('c', 't', 'z') => DimensionOrder::XYCTZ,
-        ('t', 'z', 'c') => DimensionOrder::XYTZC,
-        _ => DimensionOrder::XYTCZ,
-    }
-}
 
 /// Build the container property bag from two sources, in a fixed order.
 ///
@@ -1408,35 +771,6 @@ fn build_root_metadata(root: &Path, base_ms: Option<&Multiscale>) -> Metadata {
     }
 
     p
-}
-
-/// Transpose raw bytes from the array's declared axis order into `(H, W, C)`
-/// byte layout expected by `Image`. A region read returns bytes in
-/// C-contiguous order following the declared axis order.
-// Planar->interleaved transpose: the pixel/channel indices walk parallel
-// `planes[ch][p]` slices against a running `dst` cursor, so explicit indexing
-// is the natural form.
-fn sample_type_from_zarr(dtype: DataType) -> Result<(SampleType, Option<Narrowing>)> {
-    Ok(match dtype {
-        DataType::UInt8 => (SampleType::U8, None),
-        DataType::UInt16 => (SampleType::U16, None),
-        DataType::UInt32 => (SampleType::U32, None),
-        DataType::Int8 => (SampleType::I8, None),
-        DataType::Int16 => (SampleType::I16, None),
-        DataType::Int32 => (SampleType::I32, None),
-        DataType::Float32 => (SampleType::F32, None),
-        DataType::Float64 => (SampleType::F64, None),
-        DataType::Int64 => (SampleType::I32, Some(Narrowing::I64ToI32)),
-        DataType::UInt64 => (SampleType::U32, Some(Narrowing::U64ToU32)),
-        _ => {
-            return Err(Error::UnsupportedFormat(format!(
-                "OME-Zarr dtype {} is not one this reader serves; it reads the \
-                 8-, 16-, 32- and 64-bit signed and unsigned integers and the 32- and \
-                 64-bit floats",
-                dtype.v3_name()
-            )));
-        }
-    })
 }
 
 /// Reduce the base level's transform chain to one scale + translation per axis.
@@ -1542,353 +876,5 @@ fn load_from_store_via_get(store: &dyn petunia_zarr::Store) -> Result<StoreConte
     })
 }
 
-/// Plane `z` of an image `image` planes deep, as an index into a level `own`
-/// planes deep, which is the plane of the level that covers the same depth.
-fn plane_at_depth(z: u32, own: u32, image: u32) -> u32 {
-    if own >= image {
-        return z;
-    }
-    (u64::from(z) * u64::from(own) / u64::from(image)) as u32
-}
-
 #[cfg(test)]
-mod axis_tests {
-    use super::{dimension_order, is_indexable_axis, plane_at_depth, AxisLayout, DimensionOrder};
-
-    /// A level half as deep holds two of the image's planes in each of its
-    /// own, and a level as deep as the image is read at the index asked for.
-    #[test]
-    fn a_plane_maps_to_the_level_plane_at_its_depth() {
-        assert_eq!(plane_at_depth(157, 314, 314), 157);
-        assert_eq!([0, 1, 156, 157, 313].map(|z| plane_at_depth(z, 157, 314)), [0, 0, 78, 78, 156]);
-        // A depth that does not divide evenly still lands inside the level.
-        assert_eq!(plane_at_depth(9, 3, 10), 2);
-        assert_eq!(plane_at_depth(u32::MAX - 1, u32::MAX / 2, u32::MAX), u32::MAX / 2 - 1);
-    }
-
-    /// Build a layout from an axis name list, the way [`Level::open`] does.
-    fn layout(names: &[&str]) -> AxisLayout {
-        let mut l = AxisLayout {
-            t_pos: None,
-            c_pos: None,
-            z_pos: None,
-            y_pos: 0,
-            x_pos: 0,
-            size_c: 1,
-            size_z: 1,
-            size_t: 1,
-            shape: vec![1; names.len()],
-            axis_names: names.iter().map(|s| s.to_string()).collect(),
-        };
-        for (i, n) in names.iter().enumerate() {
-            match *n {
-                "t" => l.t_pos = Some(i),
-                "c" => l.c_pos = Some(i),
-                "z" => l.z_pos = Some(i),
-                "y" => l.y_pos = i,
-                "x" => l.x_pos = i,
-                _ => {}
-            }
-        }
-        l
-    }
-
-    /// The canonical NGFF store is `t, c, z, y, x`, which is C-ordered, so x
-    /// varies fastest and t slowest.
-    ///
-    /// [`DimensionOrder`] lists fastest first, making that `XYZCT`. This reader
-    /// reported `XYCZT` for it, and for every other axis list too.
-    #[test]
-    fn tczyx_is_xyzct_because_the_list_reads_back_to_front() {
-        assert_eq!(dimension_order(&layout(&["t", "c", "z", "y", "x"])), DimensionOrder::XYZCT);
-    }
-
-    /// Swapping c and z in the store swaps them in the reported order.
-    #[test]
-    fn tzcyx_is_xycz_t() {
-        assert_eq!(dimension_order(&layout(&["t", "z", "c", "y", "x"])), DimensionOrder::XYCZT);
-    }
-
-    /// An undeclared axis has extent 1 and cannot affect a read, so it sorts
-    /// after every declared one rather than being given a made-up position.
-    #[test]
-    fn undeclared_axes_sort_after_the_declared_ones() {
-        // Only c is declared, so it is fastest; z then t fill in behind it.
-        assert_eq!(dimension_order(&layout(&["c", "y", "x"])), DimensionOrder::XYCZT);
-        // Nothing declared at all: the fallback order, not a coin flip.
-        assert_eq!(dimension_order(&layout(&["y", "x"])), DimensionOrder::XYZCT);
-    }
-
-    #[test]
-    fn the_five_ngff_axis_names_are_indexable_in_either_case() {
-        for n in ["t", "T", "c", "C", "z", "Z", "y", "Y", "x", "X"] {
-            assert!(is_indexable_axis(n), "{n} should be indexable");
-        }
-        for n in ["b", "channel", "angle", "rotation", ""] {
-            assert!(!is_indexable_axis(n), "{n} should not be indexable");
-        }
-    }
-}
-
-#[cfg(test)]
-mod resolution_tests {
-    use super::PhysicalAxis;
-
-    fn axis(unit: Option<&str>, scale: f64) -> PhysicalAxis {
-        PhysicalAxis {
-            name: "x".into(),
-            axis_type: Some("space".into()),
-            unit: unit.map(|s| s.to_string()),
-            scale: Some(scale),
-            translation: Some(0.0),
-        }
-    }
-
-    /// The other half of "absent stays absent", where a unit alone is not
-    /// enough.
-    ///
-    /// A chain this reader cannot reduce, here an `affine` standing in for a
-    /// rotation or a 0.6 `byDimension`, leaves `scale` `None`, and a declared
-    /// `micrometer` must not conjure a size out of it.
-    #[test]
-    fn an_irreducible_chain_has_no_physical_size_even_with_a_unit() {
-        let a = PhysicalAxis {
-            name: "x".into(),
-            axis_type: Some("space".into()),
-            unit: Some("micrometer".into()),
-            scale: None,
-            translation: None,
-        };
-        assert_eq!(a.scale_um(), None);
-        assert_eq!(a.translation_um(), None);
-    }
-
-    /// A space axis with no unit has a dimensionless scale, conventionally
-    /// the relative downsample ratio, so level 0 is 1.0. It must yield no
-    /// physical size at all.
-    ///
-    /// Reading it as micrometers reports exactly 1.0 um/px for a slide that
-    /// says nothing whatever about its physical size, and unlike an absent
-    /// pixel size a fabricated one lets an mpp target succeed and hand back
-    /// tiles at a meaningless resolution.
-    #[test]
-    fn unitless_space_axis_has_no_physical_size() {
-        assert_eq!(axis(None, 1.0).scale_um(), None);
-        assert_eq!(axis(None, 4.0).scale_um(), None);
-        // Some writers emit the literal placeholder "unit", meaning arbitrary.
-        assert_eq!(axis(Some("unit"), 1.0).scale_um(), None);
-    }
-
-    /// A declared unit is honoured, and 1.0 um/px is a legitimate value when
-    /// the file says so. The test above turns on the *absent* unit rather than
-    /// on the number 1.0.
-    #[test]
-    fn declared_units_convert_to_micrometers() {
-        assert_eq!(axis(Some("micrometer"), 1.0).scale_um(), Some(1.0));
-        assert_eq!(axis(Some("micrometer"), 0.25).scale_um(), Some(0.25));
-        assert_eq!(axis(Some("nanometer"), 250.0).scale_um(), Some(0.25));
-        assert_eq!(axis(Some("millimeter"), 0.00025).scale_um(), Some(0.25));
-    }
-}
-
-#[cfg(test)]
-mod byte_order_tests {
-    use super::Scan;
-    use petunia_core::Region;
-
-    /// A one-byte type written with a byte order (`>u1`, as some writers put
-    /// on every type) is `|u1`, so the store opens and reads its bytes.
-    #[test]
-    fn a_one_byte_type_with_a_byte_order_reads() {
-        let root = std::env::temp_dir().join(format!("petunia-u1-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("0")).unwrap();
-        let write = |name: &str, bytes: &[u8]| std::fs::write(root.join(name), bytes).unwrap();
-        write(".zgroup", br#"{"zarr_format":2}"#);
-        write(
-            ".zattrs",
-            br#"{"multiscales":[{"version":"0.4","axes":[{"name":"y","type":"space"},{"name":"x","type":"space"}],
-                "datasets":[{"path":"0","coordinateTransformations":[{"type":"scale","scale":[1,1]}]}]}]}"#,
-        );
-        write(
-            "0/.zarray",
-            br#"{"zarr_format":2,"shape":[2,3],"chunks":[2,3],"dtype":">u1","compressor":null,
-                "fill_value":0,"order":"C","filters":null}"#,
-        );
-        write("0/0.0", &[1, 2, 3, 4, 5, 6]);
-        let scan = Scan::open(&root).expect("a >u1 store opens").to_scan();
-        let img = scan.default_image().expect("one image");
-        let px = img.read(Region::all()).expect("reads");
-        assert_eq!(px.as_slice(), &[1, 2, 3, 4, 5, 6]);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-}
-
-/// `planes` planes of `w` columns of `h` samples each (x-major, as a store
-/// that declares x before y holds them) as planes of `h` rows of `w` samples.
-fn transpose_planes(data: &[u8], planes: usize, h: usize, w: usize, bps: usize) -> Vec<u8> {
-    let plane = h * w * bps;
-    let mut out = petunia_core::array::zeroed(planes * plane);
-    for (src, dst) in data.chunks_exact(plane).zip(out.chunks_exact_mut(plane)) {
-        for (y, row) in dst.chunks_exact_mut(w * bps).enumerate() {
-            for (x, px) in row.chunks_exact_mut(bps).enumerate() {
-                let at = (x * h + y) * bps;
-                px.copy_from_slice(&src[at..at + bps]);
-            }
-        }
-    }
-    out
-}
-
-/// Needs the writer to make its stores, so it runs with `--features write`.
-#[cfg(all(test, feature = "write"))]
-mod lent_read_tests {
-    use super::{ChunkCacheMode, ChunkCacheOptions, Scan};
-    use crate::write::{write_ome_zarr, write_ozx, Codec, EncodeOptions, MultiscaleOptions};
-    use petunia_core::{Array, ChannelStorage, Region, SampleType};
-
-    /// Three 16-bit channels of `h x w` whose samples differ everywhere, with
-    /// one 16 x 16 block of channel 1 at the fill value, so a sharded store
-    /// leaves that inner chunk unstored.
-    fn image(h: u32, w: u32) -> Array {
-        let mut data = Vec::with_capacity(3 * h as usize * w as usize * 2);
-        for c in 0..3u32 {
-            for y in 0..h {
-                for x in 0..w {
-                    let blank = c == 1 && (16..32).contains(&y) && (32..48).contains(&x);
-                    let v = if blank { 0 } else { (c * 7919 + y * 131 + x * 3 + 1) as u16 };
-                    data.extend_from_slice(&v.to_le_bytes());
-                }
-            }
-        }
-        Array::from_raw(data, [1, 1, h, w, 3], ChannelStorage::Planar, SampleType::U16).unwrap()
-    }
-
-    /// Every chunk-aligned tile, the edge tiles cut short, a region inside one
-    /// chunk and one across chunks, read through the lent path, against the
-    /// same reads through a chunk cache, which reads the general way.
-    fn reads_match_the_general_way(path: &std::path::Path, tile: u32, (h, w): (u32, u32)) {
-        let lent = Scan::open(path).unwrap().to_scan();
-        let cached = Scan::open(path)
-            .unwrap()
-            .with_chunk_cache(ChunkCacheOptions { mode: ChunkCacheMode::Decoded, capacity_bytes_per_level: 1 << 24 })
-            .to_scan();
-        let (lent, cached) = (lent.default_image().unwrap(), cached.default_image().unwrap());
-        // Parts of chunks, inside one and across several, which take the lent
-        // way for chunks read in part, then whole tiles.
-        let mut regions = vec![
-            Region::bbox(3, 5, 20, 9),
-            Region::bbox(10, 10, tile + 7, tile + 3),
-            Region::bbox(5, 7, 3 * tile, 2 * tile + 1),
-            Region::bbox(tile + 1, 1, 3, h - 2),
-            Region::bbox(0, 0, w, h - 1),
-        ];
-        for y in (0..h).step_by(tile as usize) {
-            for x in (0..w).step_by(tile as usize) {
-                regions.push(Region::bbox(x, y, tile.min(w - x), tile.min(h - y)));
-            }
-        }
-        // A stack of channel chunks takes the lent way on one thread, as a
-        // walk's tile reads have, and on several when it is small, as these are.
-        for threads in [1, 2, 4] {
-            for region in &regions {
-                let a = petunia_core::concurrency::pin(threads, || lent.read(*region)).unwrap();
-                let b = cached.read(*region).unwrap();
-                assert_eq!(a.as_slice(), b.as_slice(), "{} {region:?} on {threads} threads", path.display());
-            }
-        }
-    }
-
-    /// A store that declares x before y reads as the image it describes: the
-    /// array's first in-plane axis runs across, so the picture is the stored
-    /// one transposed. Made here by swapping the two axes' names in a store
-    /// the writer made.
-    #[test]
-    fn a_store_with_x_before_y_is_read_transposed() {
-        let (h, w) = (40u32, 56u32);
-        let img = image(h, w);
-        let dir = std::env::temp_dir().join(format!("petunia-xy-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("xy.ome.zarr");
-        let opts = EncodeOptions { chunk_shape: Some(vec![16, 16]), codec: Codec::Zstd { level: 1 }, ..Default::default() };
-        write_ome_zarr(&path, &img, &opts, &MultiscaleOptions::pyramid(1)).unwrap();
-        let meta = path.join("zarr.json");
-        let text = std::fs::read_to_string(&meta).unwrap();
-        let mut swapped = text.clone();
-        for sep in ["\":\"", "\": \""] {
-            let name = |n: &str| format!("\"name{sep}{n}\"");
-            swapped = swapped.replace(&name("y"), &name("@")).replace(&name("x"), &name("y")).replace(&name("@"), &name("x"));
-        }
-        assert_ne!(swapped, text, "the axes were found and renamed");
-        std::fs::write(&meta, swapped).unwrap();
-
-        let scan = Scan::open(&path).unwrap().to_scan();
-        let got = scan.default_image().unwrap();
-        // The stored array is h x w as (x, y), so the image is h wide and w high.
-        assert_eq!(got.level_dimensions(0), Some((h, w)));
-        let px = |a: &Array, c: u32, y: u32, x: u32, wd: u32, hg: u32| {
-            let i = ((c * hg + y) * wd + x) as usize * 2;
-            u16::from_le_bytes([a.as_slice()[i], a.as_slice()[i + 1]])
-        };
-        for (rx, ry, rw, rh) in [(0u32, 0u32, h, w), (3, 5, 20, 31), (17, 16, 16, 16)] {
-            let part = got.read(Region::bbox(rx, ry, rw, rh).planar()).unwrap();
-            assert_eq!((part.width(), part.height()), (rw, rh));
-            for c in 0..3 {
-                for y in 0..rh {
-                    for x in 0..rw {
-                        // Image (x, y) is the stored array's (row x, column y).
-                        assert_eq!(px(&part, c, y, x, rw, rh), px(&img, c, rx + x, ry + y, w, h), "c {c} y {y} x {x}");
-                    }
-                }
-            }
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn chunk_and_inner_chunk_reads_match_the_general_way() {
-        let (h, w) = (72, 88);
-        let img = image(h, w);
-        let dir = std::env::temp_dir().join(format!("petunia-lent-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let plain = EncodeOptions { chunk_shape: Some(vec![16, 16]), codec: Codec::Zstd { level: 1 }, ..Default::default() };
-        let sharded = EncodeOptions { inner_chunk_shape: Some(vec![16, 16]), chunk_shape: Some(vec![32, 64]), ..plain.clone() };
-        // Shards that hold every channel's inner chunks, so a tile's stack is
-        // in one shard.
-        let channels = EncodeOptions {
-            inner_chunk_shape: Some(vec![1, 16, 16]),
-            chunk_shape: Some(vec![3, 32, 64]),
-            ..plain.clone()
-        };
-        let one = MultiscaleOptions::pyramid(1);
-        write_ome_zarr(&dir.join("plain.ome.zarr"), &img, &plain, &one).unwrap();
-        let blosc = EncodeOptions {
-            codec: Codec::Blosc {
-                cname: crate::write::BloscCompressor::LZ4,
-                clevel: 5u8.try_into().unwrap(),
-                shuffle: crate::write::BloscShuffleMode::Shuffle,
-            },
-            ..plain.clone()
-        };
-        write_ome_zarr(&dir.join("blosc.ome.zarr"), &img, &blosc, &one).unwrap();
-        write_ome_zarr(&dir.join("raw.ome.zarr"), &img, &EncodeOptions { codec: Codec::None, ..plain.clone() }, &one).unwrap();
-        write_ome_zarr(&dir.join("sharded.ome.zarr"), &img, &sharded, &one).unwrap();
-        write_ozx(&dir.join("sharded.ozx"), &img, &sharded, &one).unwrap();
-        write_ome_zarr(&dir.join("channels.ome.zarr"), &img, &channels, &one).unwrap();
-        write_ozx(&dir.join("channels.ozx"), &img, &channels, &one).unwrap();
-        for name in [
-            "plain.ome.zarr",
-            "blosc.ome.zarr",
-            "raw.ome.zarr",
-            "sharded.ome.zarr",
-            "sharded.ozx",
-            "channels.ome.zarr",
-            "channels.ozx",
-        ] {
-            reads_match_the_general_way(&dir.join(name), 16, (h, w));
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
+mod tests;

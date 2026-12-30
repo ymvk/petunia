@@ -17,9 +17,10 @@
 //! when their planes are first read.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use petunia_core::source::sibling;
 use petunia_core::{DimensionOrder, Error, Result, Source};
 use petunia_tiff::pyramid::is_reduced_resolution;
 use petunia_tiff::InnerLevel;
@@ -206,10 +207,16 @@ impl FileSet {
         // not wait for each other.
         let named = &self.files[k as usize];
         let path = named.path.as_deref().ok_or_else(|| Error::InvalidFormat(format!("the OME-TIFF set's file {} is not there", named.name)))?;
-        let mut file = petunia_core::source::open_file(path).and_then(TiffFile::new).map_err(|e| within(&named.name, e))?;
+        let source = petunia_core::source::open_file(path)?;
+        let mut file = TiffFile::new(source).map_err(|e| within(&named.name, e))?;
         file.number(&named.asked);
         let file = Arc::new(file);
         let mut open = open();
+        // Another thread may have opened it since. That one is kept, as the
+        // two would take the places of two files.
+        if let Some((_, first)) = open.iter().find(|(file, _)| *file == k) {
+            return Ok(Arc::clone(first));
+        }
         if open.len() >= OPEN_FILES {
             open.remove(0);
         }
@@ -246,18 +253,6 @@ fn within(name: &str, e: Error) -> Error {
         Error::Io(io) => Error::Io(std::io::Error::new(io.kind(), format!("{name}: {io}"))),
         e => Error::InvalidFormat(format!("{name}: {e}")),
     }
-}
-
-/// The file called `name` in `dir`, when it is there.
-///
-/// Metadata written on another computer can hold a path of that computer, so a
-/// name that is not a plain relative path is looked for by its last part. Only
-/// `dir` and folders within it are looked in.
-pub(crate) fn sibling(dir: &Path, name: &str) -> Option<PathBuf> {
-    let plain = |p: &Path| p.components().next().is_some() && p.components().all(|c| matches!(c, Component::Normal(_)));
-    let last = name.rsplit(['/', '\\']).next().unwrap_or(name);
-    let last = Some(last).filter(|last| *last != name);
-    [Some(name), last].into_iter().flatten().map(Path::new).filter(|p| plain(p)).map(|p| dir.join(p)).find(|p| p.is_file())
 }
 
 /// Where the metadata came from, which is the file its elements mean when they
@@ -633,6 +628,30 @@ fn map_image(image: &OmeImage, entries: &[(&TiffData, u32)], set: &FileSet) -> R
 mod tests {
     use super::*;
 
+    /// Threads that open a file at once leave it in the list of open files one
+    /// time, and all read the one that is there.
+    #[test]
+    fn a_file_several_threads_open_at_once_is_kept_once() {
+        let path = std::env::temp_dir().join(format!("petunia-ome-tiff-once-{}.tif", std::process::id()));
+        // One directory of one entry, an image 1 pixel wide.
+        std::fs::write(&path, b"II*\0\x08\0\0\0\x01\0\0\x01\x04\0\x01\0\0\0\x01\0\0\0\0\0\0\0").unwrap();
+        let named = |path| Named { name: "one.tif".into(), path, bytes: 26, asked: Vec::new() };
+        for _ in 0..50 {
+            let set = FileSet { here: None, files: vec![named(None), named(Some(path.clone()))], open: Mutex::default() };
+            let start = std::sync::Barrier::new(8);
+            std::thread::scope(|s| {
+                for _ in 0..8 {
+                    s.spawn(|| {
+                        start.wait();
+                        set.file(1).unwrap();
+                    });
+                }
+            });
+            assert_eq!(set.open.lock().unwrap().len(), 1);
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
     fn entry(ifd: Option<u32>, first: PlaneAt, plane_count: Option<u32>) -> TiffData {
         TiffData { ifd, first, plane_count, uuid: None, file: None }
     }
@@ -715,26 +734,5 @@ mod tests {
         assert_eq!(map.left_out().unwrap(), "2 of 5 timepoints, 2 of 6 channel planes");
         let whole = PlaneMap::compact(BTreeMap::from([([0; 3], page(0))]), [1; 3], page(0));
         assert_eq!(whole.left_out(), None);
-    }
-
-    #[test]
-    fn a_sibling_is_looked_for_in_its_folder_alone() {
-        let dir = std::env::temp_dir().join(format!("petunia-ome-sibling-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("set/more")).unwrap();
-        for file in ["outside.tif", "set/a b.tif", "set/more/c.tif"] {
-            std::fs::write(dir.join(file), b"x").unwrap();
-        }
-        let set = dir.join("set");
-        let found = |name: &str| sibling(&set, name).map(|p| p.strip_prefix(&dir).unwrap().to_path_buf());
-        assert_eq!(found("a b.tif").as_deref(), Some(Path::new("set/a b.tif")));
-        assert_eq!(found("more/c.tif").as_deref(), Some(Path::new("set/more/c.tif")));
-        for elsewhere in ["C:\\scans\\a b.tif", "/data/scans/a b.tif", "../set/a b.tif"] {
-            assert_eq!(found(elsewhere).as_deref(), Some(Path::new("set/a b.tif")), "{elsewhere}");
-        }
-        for none in ["../outside.tif", "outside.tif", "more", "", ".", "..", "/"] {
-            assert_eq!(found(none), None, "{none:?}");
-        }
-        assert_eq!(sibling(&set, dir.join("outside.tif").to_str().unwrap()), None);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

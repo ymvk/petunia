@@ -138,6 +138,9 @@ shown = petunia.normalize(tile)
 # Open a slide in a bucket; failed requests retry, and credentials come from the environment
 slide = petunia.Scan.open_remote("s3://bucket/slide.svs")
 
+# Also look for credentials in ~/.aws, the profile AWS_PROFILE names and the instance's role
+private = petunia.Scan.open_remote("s3://bucket/private.svs", s3_credential_chain=True)
+
 # Read an S3-compatible store anonymously, keeping up to 64 MiB of fetched OME-Zarr chunks per level
 store = petunia.Scan.open_remote(
     "s3://bucket/slide.ome.zarr", anonymous=True, s3_endpoint="http://localhost:9000", chunk_cache=64 * 2**20

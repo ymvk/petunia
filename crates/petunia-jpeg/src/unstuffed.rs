@@ -102,9 +102,11 @@ pub(crate) struct ReadHead {
 }
 
 impl ReadHead {
-    /// A read head at bit `pos` of `bytes`.
+    /// A read head at bit `pos` of `bytes`, which has to hold the eight bytes
+    /// from there on.
     #[inline(always)]
     pub(crate) fn at(bytes: &[u8], pos: usize) -> ReadHead {
+        assert!((pos >> 3) + 8 <= bytes.len(), "a read head past the copy");
         let mut c = ReadHead { buf: 0, pos };
         c.load(bytes);
         c

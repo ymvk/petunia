@@ -52,12 +52,12 @@ reads an annotation file kept elsewhere.
 | Area | Supported |
 | --- | --- |
 | Container | Classic TIFF and BigTIFF, both byte orders, tiled pyramid, strip associated images, shared `JPEGTables` |
-| Tile codecs | Uncompressed, LZW, JPEG, Aperio JPEG 2000 (33003 YCbCr, 33005 RGB), TIFF JPEG 2000 (34712) |
-| Pixels | 8-bit gray, RGB and RGBA, 16-bit gray, chunky layout |
+| Tile codecs | Uncompressed, LZW, Deflate, JPEG, Aperio JPEG 2000 (33003 YCbCr, 33005 RGB), TIFF JPEG 2000 (34712) |
+| Pixels | 8-bit gray, RGB and RGBA, 16-bit gray, palette pages as RGB, chunky and planar layout |
 | Metadata | Aperio `ImageDescription` (MPP, AppMag, header, comment), ICC profile |
-| Associated images | Label, macro and thumbnail, as JPEG or LZW strips |
+| Associated images | Label, macro and thumbnail, as JPEG, LZW or uncompressed strips |
 | Annotations | Layers of the `.xml` file beside the slide, with their regions, colours, labels and excluded areas |
 
 ## Dependencies
 
-`petunia-core`, `petunia-codec` (JPEG, LZW), `petunia-jpeg2000` and `quick-xml` (annotations).
+`petunia-core`, `petunia-tiff` (tiles and strips) and `quick-xml` (annotations).

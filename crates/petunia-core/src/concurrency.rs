@@ -35,7 +35,7 @@ use std::cell::Cell;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-pub use petunia_kernels::pool::{blocked, cores};
+pub use petunia_kernels::pool::{blocked, cores, forked};
 
 thread_local! {
     static BUDGET: Cell<Budget> = const { Cell::new(Budget::Ambient) };

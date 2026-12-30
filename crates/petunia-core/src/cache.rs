@@ -46,7 +46,9 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, TryLockError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
+
+pub use petunia_kernels::wait::{OnceValue, Shared};
 
 use crate::Result;
 use crate::axes::Plane;
@@ -424,7 +426,7 @@ pub struct TileCache {
     clock: CachePadded<AtomicU64>,
     /// Buffers of evicted tiles that no reader still held, for
     /// [`TileCache::buffer`] to hand out.
-    spares: Mutex<Vec<Vec<u8>>>,
+    spares: Mutex<Option<Vec<Vec<u8>>>>,
 }
 
 /// The evicted tiles' buffers a single-shard cache keeps. A walk decodes a
@@ -461,15 +463,19 @@ impl TileCache {
             budget_bytes: CachePadded(AtomicUsize::new(budget_bytes)),
             used_bytes: CachePadded(AtomicUsize::new(0)),
             clock: CachePadded(AtomicU64::new(0)),
-            spares: Mutex::new(Vec::new()),
+            spares: Mutex::new(None),
         }
     }
 
     /// A buffer of `len` bytes to decode a tile into, which reuses the buffer
     /// of a tile the cache evicted when it keeps one of about that size. Its
     /// bytes are whatever they were, so the decode must write every one.
+    ///
+    /// The cache keeps evicted buffers from the first call on. One whose
+    /// decodes never ask would only hold memory beyond its budget.
     pub fn buffer(&self, len: usize) -> Vec<u8> {
         let spare = self.spares.lock().ok().and_then(|mut spares| {
+            let spares = spares.get_or_insert_default();
             let at = spares.iter().position(|v| (len..=len.saturating_mul(2)).contains(&v.capacity()))?;
             Some(spares.swap_remove(at))
         });
@@ -484,12 +490,15 @@ impl TileCache {
 
     /// Keep the buffers of `evicted` tiles that no reader still holds, up to
     /// `max_spares` beyond the budget, and drop the rest once the lock is free.
+    /// None are kept before [`TileCache::buffer`] has asked for one.
     fn keep_spares(&self, evicted: Vec<Arc<Array>>) {
         if evicted.is_empty() {
             return;
         }
         let mut evicted = evicted.into_iter();
-        if let Ok(mut spares) = self.spares.lock() {
+        if let Ok(mut spares) = self.spares.lock()
+            && let Some(spares) = spares.as_mut()
+        {
             while spares.len() < self.max_spares {
                 let Some(img) = evicted.next() else { break };
                 if let Ok(img) = Arc::try_unwrap(img) {
@@ -498,6 +507,15 @@ impl TileCache {
             }
         }
         drop(evicted);
+    }
+
+    /// Drop the buffers kept for reuse.
+    fn drop_spares(&self) {
+        if let Ok(mut spares) = self.spares.lock()
+            && let Some(spares) = spares.as_mut()
+        {
+            *spares = Vec::new();
+        }
     }
 
     /// The next stamp of the cache's clock.
@@ -674,9 +692,7 @@ impl TileCache {
     /// Drop everything, the buffers kept for reuse too. Counters are
     /// preserved.
     pub fn clear(&self) {
-        if let Ok(mut spares) = self.spares.lock() {
-            *spares = Vec::new();
-        }
+        self.drop_spares();
         for slot in self.shards.iter() {
             let slots = {
                 let mut s = slot.shard.lock().expect("tile cache poisoned");
@@ -695,7 +711,8 @@ impl TileCache {
         self.budget_bytes.0.load(Ordering::Relaxed)
     }
 
-    /// Re-budget in place, evicting immediately down to the new size.
+    /// Re-budget in place, evicting immediately down to the new size and
+    /// dropping the buffers kept for reuse.
     ///
     /// Takes `&self`, so a consumer running its own output cache can shrink
     /// this one, or set it to `0`, without rebuilding the reader. Under
@@ -706,6 +723,7 @@ impl TileCache {
         let mut evicted = Vec::new();
         self.shrink(&mut evicted);
         drop(evicted);
+        self.drop_spares();
     }
 
     /// Hit, miss and occupancy counters summed across shards.
@@ -998,7 +1016,7 @@ pub fn cached(scan: &crate::Scan, cache: Arc<TileCache>) -> crate::Scan {
 /// A value a backend builds on first use and keeps, until
 /// [`Releasable::release`] drops it for the next use to build again.
 ///
-/// It is what `OnceLock` is to a value built once for good, for the state
+/// It is what [`OnceValue`] is to a value built once for good, for the state
 /// [`LevelBackend::release`] promises to drop. One build runs at a time, and a
 /// caller that finds the value being built waits for it rather than building a
 /// second. A build runs on the threads of everyone waiting
@@ -1006,13 +1024,13 @@ pub fn cached(scan: &crate::Scan, cache: Arc<TileCache>) -> crate::Scan {
 /// gets the walk's whole budget, not one worker's share. A caller holding the
 /// value when it is released keeps its own `Arc`.
 pub struct Releasable<T> {
-    value: RwLock<Option<Arc<T>>>,
+    value: Shared<Option<Arc<T>>>,
     building: Mutex<()>,
 }
 
 impl<T> Default for Releasable<T> {
     fn default() -> Self {
-        Releasable { value: RwLock::new(None), building: Mutex::new(()) }
+        Releasable { value: Shared::new(None), building: Mutex::new(()) }
     }
 }
 
@@ -1040,7 +1058,7 @@ impl<T> Releasable<T> {
 
     /// The value, if it is built.
     pub fn get(&self) -> Option<Arc<T>> {
-        self.value.read().unwrap_or_else(PoisonError::into_inner).clone()
+        self.value.read().clone()
     }
 
     /// The value, built by `build` when it is not.
@@ -1066,13 +1084,13 @@ impl<T> Releasable<T> {
             return Ok(v);
         }
         let v = Arc::new(crate::concurrency::pin(crate::concurrency::shared_parallelism(), build)?);
-        *self.value.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&v));
+        *self.value.write() = Some(Arc::clone(&v));
         Ok(v)
     }
 
     /// Drop the value, so the next use builds it again.
     pub fn release(&self) {
-        let dropped = self.value.write().unwrap_or_else(PoisonError::into_inner).take();
+        let dropped = self.value.write().take();
         drop(dropped);
     }
 }
@@ -1108,6 +1126,8 @@ mod tests {
     #[test]
     fn an_evicted_tile_lends_its_buffer_to_the_next_decode() {
         let cache = TileCache::with_shards(3 * 4096, 1);
+        let kept = |cache: &TileCache| cache.spares.lock().unwrap().as_ref().map_or(0, Vec::len);
+        assert_eq!(cache.buffer(4096).len(), 4096, "nothing is evicted yet");
         let first = img(4096);
         let at = first.as_slice().as_ptr();
         cache.insert(key(0), first);
@@ -1127,14 +1147,34 @@ mod tests {
             cache.insert(key(unit), img(4096));
         }
         assert!(cache.get(&key(1)).is_none());
-        assert_eq!(cache.spares.lock().unwrap().len(), SPARES, "the two evicted tiles no reader held");
+        assert_eq!(kept(&cache), SPARES, "the two evicted tiles no reader held");
         let lent = cache.buffer(4096);
         assert!(lent.as_ptr() != held.as_slice().as_ptr());
         // A buffer far larger than the tile wanted stays for a tile its size.
         assert_eq!(cache.buffer(100).len(), 100);
-        assert_eq!(cache.spares.lock().unwrap().len(), 1);
+        assert_eq!(kept(&cache), 1);
         cache.clear();
-        assert!(cache.spares.lock().unwrap().is_empty(), "clearing drops the spares");
+        assert_eq!(kept(&cache), 0, "clearing drops the spares");
+
+        // So does a new budget, which counts none of them.
+        for unit in 7..12 {
+            cache.insert(key(unit), img(4096));
+        }
+        assert_eq!(kept(&cache), SPARES);
+        cache.set_budget_bytes(4096);
+        assert_eq!((kept(&cache), cache.stats().used_bytes), (0, 4096));
+    }
+
+    /// A cache whose decodes never ask for a buffer frees what it evicts, so
+    /// it holds its budget and no more.
+    #[test]
+    fn a_cache_nobody_takes_buffers_from_keeps_none() {
+        let cache = TileCache::with_shards(3 * 4096, 1);
+        for unit in 0..6 {
+            cache.insert(key(unit), img(4096));
+        }
+        assert_eq!(cache.stats().entries, 3);
+        assert!(cache.spares.lock().unwrap().is_none(), "nothing asked for a spare");
     }
 
     #[test]

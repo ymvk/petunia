@@ -69,11 +69,17 @@ fn rational(tag: u16, num: u32, den: u32) -> Entry {
 ///
 /// # Errors
 ///
-/// [`Error::InvalidOperation`] when the file would pass 4 GiB, plus any I/O
-/// error from `out`.
+/// [`Error::InvalidOperation`] when the image has no pixels or the file would
+/// pass 4 GiB, plus any I/O error from `out`.
 pub fn write<W: Write + Seek>(img: &Array, info: &TiffInfo, out: &mut W) -> Result<()> {
     let img = img.clone().to_layout(ChannelStorage::Interleaved);
     let [t, z, h, w, c] = img.shape();
+    if img.as_slice().is_empty() {
+        return Err(Error::InvalidOperation {
+            operation: "tiff::write",
+            reason: format!("the image of {w}x{h} pixels and {c} channels has no samples"),
+        });
+    }
     let st = img.sample_type();
     let bps = st.bytes();
     let chunky = t == 1
@@ -239,6 +245,19 @@ mod tests {
         let mut out = Cursor::new(Vec::new());
         write(img, info, &mut out).unwrap();
         out.into_inner()
+    }
+
+    #[test]
+    fn an_image_without_pixels_is_an_error() {
+        for (h, w) in [(0, 10), (10, 0), (0, 0)] {
+            for c in [1, 3] {
+                let img = Array::new([1, 1, h, w, c], ChannelStorage::Interleaved, SampleType::U8);
+                let mut out = Cursor::new(Vec::new());
+                let err = write(&img, &TiffInfo::of(&img), &mut out).unwrap_err();
+                assert!(matches!(&err, Error::InvalidOperation { reason, .. } if reason.contains(&format!("{w}x{h}"))), "{err}");
+                assert!(out.into_inner().is_empty());
+            }
+        }
     }
 
     /// One page as the tests check it.

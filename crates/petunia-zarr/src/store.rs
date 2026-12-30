@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
 use petunia_core::{Error, FileSource, Result, Source};
 
@@ -185,7 +185,10 @@ const OPEN_FILES_CAP: usize = 64;
 #[derive(Clone)]
 pub struct DirStore {
     root: PathBuf,
-    open_files: Arc<RwLock<OpenFiles>>,
+    /// Not in an `RwLock` because a thread that waits in one on macOS does so
+    /// with a semaphore of its own, and a child forked by it ends at its next
+    /// wait.
+    open_files: Arc<Mutex<OpenFiles>>,
 }
 
 impl std::fmt::Debug for DirStore {
@@ -212,8 +215,21 @@ impl DirStore {
         Ok(self.root.join(key))
     }
 
+    /// The open files. The lock is held for a lookup, so a thread that finds
+    /// it taken tries again a few times before it sleeps.
+    fn open_files(&self) -> MutexGuard<'_, OpenFiles> {
+        for _ in 0..100 {
+            match self.open_files.try_lock() {
+                Ok(files) => return files,
+                Err(TryLockError::Poisoned(files)) => return files.into_inner(),
+                Err(TryLockError::WouldBlock) => std::hint::spin_loop(),
+            }
+        }
+        self.open_files.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn open_cached(&self, key: &str) -> Result<Option<Arc<FileSource>>> {
-        if let Some(f) = self.open_files.read().unwrap_or_else(PoisonError::into_inner).map.get(key) {
+        if let Some(f) = self.open_files().map.get(key) {
             return Ok(Some(Arc::clone(f)));
         }
         let file = match FileSource::open(&self.path(key)?) {
@@ -221,7 +237,7 @@ impl DirStore {
             Err(e) if missing(&e) => return Ok(None),
             Err(e) => return Err(e),
         };
-        let mut cache = self.open_files.write().unwrap_or_else(PoisonError::into_inner);
+        let mut cache = self.open_files();
         if !cache.map.contains_key(key) {
             while cache.map.len() >= OPEN_FILES_CAP {
                 let Some(old) = cache.order.pop_front() else { break };
@@ -235,7 +251,7 @@ impl DirStore {
     }
 
     fn evict_cached(&self, key: &str) {
-        let mut cache = self.open_files.write().unwrap_or_else(PoisonError::into_inner);
+        let mut cache = self.open_files();
         cache.map.remove(key);
     }
 }

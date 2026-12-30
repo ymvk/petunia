@@ -22,6 +22,9 @@
 //! - Optionally an `OptimisationFile` of MCU-row offsets, a hint the reader
 //!   checks against the JPEG before it uses one.
 //!
+//! Each is looked for in the manifest's folder and the folders within it, by
+//! its last part when the manifest gives the path it had on another computer.
+//!
 //! Base-level region reads never materialise a whole tile. A tile's restart
 //! intervals, found a row of MCUs at a time as reads reach them, let a read
 //! decode only the MCU rows it touches and, within them, only the intervals it

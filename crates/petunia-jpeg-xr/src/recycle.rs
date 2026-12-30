@@ -20,9 +20,11 @@ const MIN_LEN: usize = 1 << 10;
 /// Maximum buffers kept per thread.
 const KEEP_COUNT: usize = 16;
 
-/// Maximum bytes of `i32` buffers kept per thread, sized to hold a full
-/// macroblock-plane's coefficient buffers across consecutive tiles.
-const KEEP_BYTES: usize = 68 << 20;
+/// Maximum bytes of `i32` buffers kept per thread. An image of several tiles
+/// is decoded a few macroblock rows at a time, whose buffers take less than
+/// half of this where the image is 2,000 pixels wide. The planes of an image
+/// read whole are made anew.
+const KEEP_BYTES: usize = 8 << 20;
 
 thread_local! {
     static I32: RefCell<Vec<Vec<i32>>> = const { RefCell::new(Vec::new()) };
@@ -99,4 +101,26 @@ pub(crate) fn give(v: Vec<i32>) {
         }
         p.push(v);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_thread_keeps_no_more_than_its_share() {
+        std::thread::spawn(|| {
+            let held = || I32.with(|p| p.borrow().iter().map(|v| v.capacity() * 4).sum::<usize>());
+            // The planes of a whole image are not kept, and its rows are.
+            give(Vec::with_capacity(KEEP_BYTES / 4 + 1));
+            assert_eq!(held(), 0);
+            for _ in 0..5 {
+                give(Vec::with_capacity(3 << 18));
+            }
+            assert_eq!(held(), 6 << 20);
+            assert!(kept(3 << 18).is_some());
+        })
+        .join()
+        .unwrap();
+    }
 }

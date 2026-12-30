@@ -337,13 +337,27 @@ struct Scratch {
     zstd: Option<petunia_zstd::Decoder>,
 }
 
+/// The most bytes of each buffer of [`Scratch`] a thread keeps for its next
+/// frame. A block is larger only where a writer asked for that.
+const SCRATCH_KEPT: usize = 16 << 20;
+
 thread_local! {
     static SCRATCH: RefCell<Scratch> = RefCell::new(Scratch::default());
 }
 
-/// Run `f` with this thread's scratch buffers.
+/// Run `f` with this thread's scratch buffers, dropping one it leaves larger
+/// than [`SCRATCH_KEPT`].
 fn with_scratch<R>(f: impl FnOnce(&mut Scratch) -> R) -> R {
-    SCRATCH.with(|s| f(&mut s.borrow_mut()))
+    SCRATCH.with(|s| {
+        let s = &mut *s.borrow_mut();
+        let r = f(s);
+        for buffer in [&mut s.block, &mut s.whole] {
+            if buffer.capacity() > SCRATCH_KEPT {
+                *buffer = Vec::new();
+            }
+        }
+        r
+    })
 }
 
 /// Decode block `j` of `frame` into `out`, the block's decoded bytes.
@@ -405,24 +419,28 @@ fn read_u32(frame: &[u8], at: usize, what: &'static str) -> Result<usize, Error>
 
 /// Decode one compressed stream into `dst`, which it must fill exactly.
 fn inner(codec: Codec, src: &[u8], dst: &mut [u8], zstd: &mut Option<petunia_zstd::Decoder>) -> Result<(), Error> {
+    let short = |codec, n, of| Error::Stream { codec, reason: format!("the stream holds {n} bytes of {of}") };
     match codec {
         Codec::BloscLz => blosclz::decode(src, dst),
         Codec::Lz4 => lz4::decode(src, dst),
         Codec::Snappy => snappy::decode(src, dst),
         Codec::Zlib => match petunia_codec::deflate::inflate_zlib_into(src, dst) {
             Ok(n) if n == dst.len() => Ok(()),
-            _ => Err(Error::Corrupt("zlib")),
+            Ok(n) => Err(short("zlib", n, dst.len())),
+            Err(e) => Err(Error::Stream { codec: "zlib", reason: e.to_string() }),
         },
         Codec::Zstd => {
             let zstd = zstd.get_or_insert_with(petunia_zstd::Decoder::new);
             // A stream may hold several frames back to back.
             let (mut input, mut written) = (src, 0);
             while !input.is_empty() {
-                let d = zstd.decode_frame(input, &mut dst[written..]).map_err(|_| Error::Corrupt("zstd"))?;
+                let d = zstd
+                    .decode_frame(input, &mut dst[written..])
+                    .map_err(|e| Error::Stream { codec: "zstd", reason: e.to_string() })?;
                 input = &input[d.consumed..];
                 written += d.written;
             }
-            if written == dst.len() { Ok(()) } else { Err(Error::Corrupt("zstd")) }
+            if written == dst.len() { Ok(()) } else { Err(short("zstd", written, dst.len())) }
         }
     }
 }
@@ -525,6 +543,61 @@ mod tests {
         f.extend_from_slice(&data);
         assert_eq!(decode_to_vec(&f, 100).unwrap(), data);
         assert!(matches!(decode_to_vec(&f, 99), Err(Error::LimitExceeded { .. })));
+    }
+
+    /// A thread keeps its buffers for the next frame while they are small, and
+    /// nothing of a block larger than that.
+    #[test]
+    fn a_large_block_leaves_no_buffer_behind() {
+        let kept = || SCRATCH.with(|s| (s.borrow().block.capacity(), s.borrow().whole.capacity()));
+        let decode = |block_size: usize| {
+            let data: Vec<u8> = (0..2 * block_size).map(|k| (k / 9) as u8).collect();
+            let frame = encode(&data, &Options { compressor: Compressor::Zstd, level: 1, shuffle: Shuffle::Byte, typesize: 2, block_size });
+            assert_eq!(header(&frame).unwrap().block_size, block_size);
+            let mut out = vec![0; block_size];
+            decode_range(&frame, 6, &mut out).unwrap();
+            assert!(out[..] == data[6..6 + block_size]);
+        };
+        decode(64 << 10);
+        assert!(kept().0 >= 64 << 10 && kept().1 >= 64 << 10, "kept {:?}", kept());
+        decode(SCRATCH_KEPT + 2);
+        assert_eq!(kept(), (0, 0));
+    }
+
+    /// A frame of one block, `data` as the one stream `stream` of `codec`.
+    fn frame_of(codec: u8, stream: &[u8], decoded: u32) -> Vec<u8> {
+        let mut f = vec![VERSION, 1, codec << 5 | 0x10, 1];
+        for v in [decoded, decoded, (HEADER + 8 + stream.len()) as u32, HEADER as u32 + 4, stream.len() as u32] {
+            f.extend_from_slice(&v.to_le_bytes());
+        }
+        f.extend_from_slice(stream);
+        f
+    }
+
+    /// What is wrong with a zlib or zstd stream reaches the error's text.
+    #[test]
+    fn a_damaged_stream_says_what_is_wrong_with_it() {
+        let data = [5u8; 400];
+        let zlib = petunia_codec::deflate::compress_zlib(&data, 6);
+        let zstd = petunia_zstd::encode(&data, 1, false);
+        assert_eq!(decode_to_vec(&frame_of(3, &zlib, 400), 400).unwrap(), data);
+        assert_eq!(decode_to_vec(&frame_of(4, &zstd, 400), 400).unwrap(), data);
+        let says = |codec, stream: &[u8], decoded, what: &str| {
+            let e = decode_to_vec(&frame_of(codec, stream, decoded), 1000).unwrap_err().to_string();
+            assert!(e.contains(what), "{e}");
+        };
+        let mut bad = zlib.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        says(3, &bad, 400, "corrupt zlib block (");
+        says(3, &bad, 400, "the checksum does not match");
+        says(3, &zlib, 401, "the stream holds 400 bytes of 401");
+        says(3, &zlib, 399, "more than 399 bytes");
+        let mut bad = zstd.clone();
+        bad[0] ^= 1;
+        says(4, &bad, 400, "corrupt zstd block (");
+        says(4, &bad, 400, "bad frame magic");
+        says(4, &zstd, 401, "the stream holds 400 bytes of 401");
+        says(4, &zstd, 399, "too small");
     }
 
     #[test]

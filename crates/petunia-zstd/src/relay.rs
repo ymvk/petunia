@@ -64,7 +64,7 @@ const TRAY: usize = LEG_MOST + REACH + 2;
 
 /// Whether the stream lanes of a leg write straight to their segments, and
 /// only the front lanes to trays.
-const DIRECT: bool = cfg!(all(target_arch = "aarch64", not(petunia_force_scalar)));
+const DIRECT: bool = cfg!(all(target_arch = "aarch64", not(petunia_force_scalar), not(miri)));
 
 /// The trays a leg needs, the front lanes' last.
 const TRAYS: usize = if DIRECT { 4 } else { 8 };
@@ -287,14 +287,14 @@ unsafe fn leg<const KERNEL: bool>(
         }
         [rounds * PER_RELOAD; 8]
     };
-    #[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
+    #[cfg(all(target_arch = "aarch64", not(petunia_force_scalar), not(miri)))]
     {
         let mut c = crate::legs::Eight::new(bits, at, to);
         // SAFETY: the caller's.
         unsafe { crate::legs::one(&mut c, table, rounds) };
         put_back(c.bits, c.at)
     }
-    #[cfg(not(all(target_arch = "aarch64", not(petunia_force_scalar))))]
+    #[cfg(not(all(target_arch = "aarch64", not(petunia_force_scalar), not(miri))))]
     {
         #[cfg(all(target_arch = "x86_64", not(petunia_force_scalar)))]
         if KERNEL {
@@ -348,14 +348,14 @@ unsafe fn leg_two(
         }
         [0, 1, 2, 3, 4, 5, 6, 7].map(|l| end[l].addr() - to[l].addr())
     };
-    #[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
+    #[cfg(all(target_arch = "aarch64", not(petunia_force_scalar), not(miri)))]
     {
         let mut c = crate::legs::Eight::new(bits, at, to);
         // SAFETY: the caller's.
         unsafe { crate::legs::two(&mut c, pair, rounds) };
         put_back(c.bits, c.at, c.to)
     }
-    #[cfg(not(all(target_arch = "aarch64", not(petunia_force_scalar))))]
+    #[cfg(not(all(target_arch = "aarch64", not(petunia_force_scalar), not(miri))))]
     {
         let (mut bits, mut at, mut place) = (bits, at, to);
         for _ in 0..rounds {
@@ -385,7 +385,7 @@ unsafe fn leg_two(
 ///
 /// A round uses at most 62 bits of a word, so a word moves back at most 7
 /// bytes; each must stay in its stream.
-#[cfg(not(all(target_arch = "aarch64", not(petunia_force_scalar))))]
+#[cfg(not(all(target_arch = "aarch64", not(petunia_force_scalar), not(miri))))]
 #[allow(unsafe_code)]
 #[inline(always)]
 unsafe fn reload(bits: &mut [u64; 8], at: &mut [*const u8; 8]) {

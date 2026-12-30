@@ -18,10 +18,10 @@ use std::fs;
 use std::io::Read;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::Arc;
 
 use petunia_codec::jpeg::partial::JpegInfo;
-use petunia_core::cache::Releasable;
+use petunia_core::cache::{OnceValue, Releasable, Shared};
 use petunia_core::concurrency::{inner_parallelism, pin, shared_parallelism};
 use petunia_core::schedule::{self, Canvas, DstRows, Job};
 use petunia_core::source::with_scratch;
@@ -32,6 +32,7 @@ use crate::decode;
 use crate::error::{Error, Result};
 use crate::grid::{Tile, TileGrid};
 use crate::index::{self, Span, TileIndex};
+use crate::manifest::in_file;
 use crate::partial;
 use crate::restart;
 
@@ -79,9 +80,7 @@ impl MapLevel {
     ///
     /// Decode is deferred until first read.
     pub fn open(path: PathBuf, base_width: u32, _base_height: u32) -> Result<Self> {
-        let mut file = fs::File::open(&path).map_err(|e| {
-            Error::InvalidFormat(format!("VMS MapFile {}: read failed: {e}", path.display()))
-        })?;
+        let mut file = fs::File::open(&path).map_err(|e| in_file("MapFile", &path, e))?;
         // Read only a prefix large enough to cover the JPEG headers (SOF + SOS),
         // growing 4x if large APP/metadata segments push the scan header further
         // into the file.
@@ -96,12 +95,7 @@ impl MapLevel {
                     Ok(0) => break,
                     Ok(n) => read_total += n,
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(e) => {
-                        return Err(Error::InvalidFormat(format!(
-                            "VMS MapFile {}: read failed: {e}",
-                            path.display()
-                        )));
-                    }
+                    Err(e) => return Err(in_file("MapFile", &path, e)),
                 }
             }
             bytes.truncate(start + read_total);
@@ -148,8 +142,7 @@ impl MapLevel {
 
     /// The MapFile's bytes.
     fn file(&self) -> Result<Vec<u8>> {
-        fs::read(&self.path)
-            .map_err(|e| Error::InvalidFormat(format!("VMS MapFile {}: read failed: {e}", self.path.display())))
+        fs::read(&self.path).map_err(|e| in_file("MapFile", &self.path, e))
     }
 
     /// The map as the first read made it, read once.
@@ -439,12 +432,7 @@ impl MapLevel {
 
 /// Decode the macro associated image (slide label) on demand.
 pub fn decode_macro(path: &Path) -> Result<Array> {
-    let bytes = fs::read(path).map_err(|e| {
-        Error::InvalidFormat(format!(
-            "VMS MacroImage {}: read failed: {e}",
-            path.display()
-        ))
-    })?;
+    let bytes = fs::read(path).map_err(|e| in_file("MacroImage", path, e))?;
     decode::decode_rgb(&bytes)
 }
 
@@ -458,12 +446,12 @@ pub struct BaseLevel {
     info: LevelInfo,
     grid: Arc<TileGrid>,
     /// Each tile's restart intervals, found as reads need them.
-    index: Vec<RwLock<Slot>>,
+    index: Vec<Shared<Slot>>,
     /// The slide's optimisation file, when its manifest names one.
     hints_path: Option<PathBuf>,
     /// The optimisation file's row hints for each tile, read on the first
     /// read of any tile.
-    hints: OnceLock<Vec<Vec<u64>>>,
+    hints: OnceValue<Vec<Vec<u64>>>,
 }
 
 /// What a tile's [`BaseLevel::index`] slot holds.
@@ -507,9 +495,9 @@ impl BaseLevel {
         Self {
             info,
             grid,
-            index: (0..n).map(|_| RwLock::new(Slot::Unread)).collect(),
+            index: (0..n).map(|_| Shared::new(Slot::Unread)).collect(),
             hints_path,
-            hints: OnceLock::new(),
+            hints: OnceValue::new(),
         }
     }
 
@@ -526,7 +514,7 @@ impl BaseLevel {
     fn span(&self, tile: &Tile, rows: Range<usize>) -> Result<Option<Span>> {
         let at = tile.row as usize * self.grid.cols() as usize + tile.col as usize;
         {
-            let slot = self.index[at].read().unwrap();
+            let slot = self.index[at].read();
             match &*slot {
                 Slot::Whole => return Ok(None),
                 Slot::Indexed(index) => {
@@ -537,7 +525,7 @@ impl BaseLevel {
                 Slot::Unread => {}
             }
         }
-        let mut slot = self.index[at].write().unwrap();
+        let mut slot = self.index[at].write();
         if matches!(*slot, Slot::Unread) {
             let hints = self.hints.get_or_init(|| self.load_hints());
             let tile_hints = hints.get(at).cloned().unwrap_or_default();
@@ -886,7 +874,7 @@ impl petunia_core::LevelBackend for BaseLevel {
     /// Drops every tile's restart intervals found so far.
     fn release(&self) {
         for slot in &self.index {
-            *slot.write().unwrap() = Slot::Unread;
+            *slot.write() = Slot::Unread;
         }
     }
 }

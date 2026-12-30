@@ -13,7 +13,7 @@
 //! component subsampling, and the decomposition depth. The formulas
 //! are a nested cascade of ceil-divisions; collecting them in one
 //! place prevents the same off-by-one bug from scattering across
-//! `decode.rs`.
+//! the decoder.
 //!
 //! Three terms recur throughout.
 //!

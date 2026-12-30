@@ -200,7 +200,7 @@ impl NdSelection {
 
     /// The single plane this selection names, if it names only one.
     pub fn as_plane(&self) -> Option<Selection> {
-        (self.t.1 == self.t.0 + 1 && self.z.1 == self.z.0 + 1).then(|| {
+        (self.t_len() == 1 && self.z_len() == 1).then(|| {
             Selection::new(crate::axes::Plane::at(self.t.0, self.z.0), self.c)
         })
     }
@@ -268,9 +268,9 @@ impl Selection {
     pub fn validate(&self, axes: &crate::axes::Axes, backend: &'static str) -> Result<()> {
         use crate::axes::check_axis;
         use crate::error::Axis;
-        check_axis(axes.t, (self.plane.t, self.plane.t + 1), Axis::T, backend)?;
+        check_axis(axes.t, (self.plane.t, self.plane.t.saturating_add(1)), Axis::T, backend)?;
         check_axis(axes.c, self.c, Axis::C, backend)?;
-        check_axis(axes.z, (self.plane.z, self.plane.z + 1), Axis::Z, backend)?;
+        check_axis(axes.z, (self.plane.z, self.plane.z.saturating_add(1)), Axis::Z, backend)?;
         Ok(())
     }
 }
@@ -557,16 +557,16 @@ impl Region {
     /// common 2-D read still travels the plane path.
     pub fn nd_selection(&self, channels: u32) -> NdSelection {
         NdSelection {
-            t: self.t_range.unwrap_or((self.plane.t, self.plane.t + 1)),
+            t: self.t_range.unwrap_or((self.plane.t, self.plane.t.saturating_add(1))),
             c: self.channels.unwrap_or((0, channels.max(1))),
-            z: self.z_range.unwrap_or((self.plane.z, self.plane.z + 1)),
+            z: self.z_range.unwrap_or((self.plane.z, self.plane.z.saturating_add(1))),
         }
     }
 
     /// Whether this request spans more than one plane.
     pub fn is_hypercube(&self) -> bool {
-        self.t_range.is_some_and(|(a, b)| b > a + 1)
-            || self.z_range.is_some_and(|(a, b)| b > a + 1)
+        self.t_range.is_some_and(|(a, b)| b.saturating_sub(a) > 1)
+            || self.z_range.is_some_and(|(a, b)| b.saturating_sub(a) > 1)
     }
 
     /// Half-open channel range.
@@ -1003,6 +1003,25 @@ mod tests {
             base_to_level(21001, level, base),
             base_to_level(21002, level, base)
         );
+    }
+
+    /// The last plane index there can be is refused as out of range, like any
+    /// other index the level does not have.
+    #[test]
+    fn the_largest_plane_index_is_out_of_range() {
+        use crate::axes::{Axes, Plane};
+        use crate::error::{Axis, Error};
+        for (plane, axis) in [(Plane::at(u32::MAX, 0), Axis::T), (Plane::at(0, u32::MAX), Axis::Z)] {
+            let nd = Region::all().plane(plane).nd_selection(1);
+            for refused in [Selection::new(plane, (0, 1)).validate(&Axes::default(), "test"), nd.validate(&Axes::default(), "test")] {
+                assert!(
+                    matches!(refused, Err(Error::AxisOutOfRange { axis: a, requested: u32::MAX, extent: 1 }) if a == axis),
+                    "{refused:?}"
+                );
+            }
+            assert!(nd.as_plane().is_none(), "a range that ends where it starts holds no plane");
+        }
+        assert!(!Region::all().z(u32::MAX..u32::MAX).is_hypercube());
     }
 
     #[test]

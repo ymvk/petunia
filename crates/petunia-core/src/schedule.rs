@@ -29,7 +29,8 @@
 //! enough would otherwise stand idle
 //! ([`inner_parallelism_at_cost`](crate::concurrency::inner_parallelism_at_cost)).
 //! No reader decides any of this, so every format is scheduled alike. The run is one
-//! [`pool::team`], so its threads at work never pass the budget. With one
+//! [`pool::team`], so its threads at work never pass the budget, except that a
+//! run that pastes in order has one worker more than it decodes on. With one
 //! worker, [`run`] is a plain loop on the calling thread that leaves the codec
 //! the whole budget.
 //!
@@ -546,6 +547,10 @@ impl Gate {
         }
         let mut guard = lock(&self.mu);
         self.waiters.fetch_add(1, Ordering::SeqCst);
+        // Pairs with the fences in `advance` and `halt`: either the loads
+        // below see what those stored, or those see this waiter and wake it.
+        // A halt comes once, so a waiter that missed it would sleep for good.
+        std::sync::atomic::fence(Ordering::SeqCst);
         while index >= self.pasted.load(Ordering::Acquire) + window && !self.stopped() {
             guard = self.moved.wait(guard).unwrap_or_else(|p| p.into_inner());
         }
@@ -699,6 +704,22 @@ mod tests {
     /// The jobs a tiled reader builds for `rect` over a `tw x th` grid.
     fn grid_jobs(rect: LevelRect, tw: u32, th: u32) -> Vec<Job<(u32, u32)>> {
         super::grid_jobs(rect, (tw, th)).collect()
+    }
+
+    /// A halt reaches a worker that is on its way to sleep. It comes once, so
+    /// one that is missed leaves the worker asleep for good. The processors
+    /// this was run on never miss it, and Miri does within a few rounds when
+    /// the gate's fences do not pair up.
+    #[test]
+    fn a_halt_wakes_a_worker_that_waits_for_the_window() {
+        for _ in 0..if cfg!(miri) { 30 } else { 500 } {
+            let gate = Gate::new();
+            std::thread::scope(|s| {
+                s.spawn(|| gate.wait_for_window(16, 16));
+                gate.halt();
+            });
+            assert_eq!(gate.waiters.load(Ordering::Relaxed), 0);
+        }
     }
 
     /// The grid's jobs tile the region exactly. Every pixel of the canvas

@@ -14,6 +14,20 @@
 use petunia_core::{Array, ChannelStorage, Error, Result, SampleType};
 use petunia_webp::{Channels, Info};
 
+/// The width and height a WebP image's headers give it, read without decoding
+/// its pixels.
+///
+/// A reader knows the size of the tile it stored, so it can refuse an image
+/// that claims another before [`decode`] makes a buffer for it.
+///
+/// # Errors
+///
+/// As [`decode`], for the headers.
+pub fn size(bytes: &[u8]) -> Result<(u32, u32)> {
+    let info = petunia_webp::info(bytes).map_err(decode_error)?;
+    Ok((info.width, info.height))
+}
+
 /// Decode a complete WebP image, lossy VP8 or lossless VP8L, into an 8-bit
 /// RGB or RGBA [`Array`].
 ///
@@ -67,6 +81,16 @@ mod tests {
     /// The alpha flag's bit, in the flags byte of an extended header and in
     /// the top byte of a lossless header word.
     const ALPHA_FLAG: u8 = 0x10;
+
+    #[test]
+    fn the_size_is_read_from_the_headers_alone() {
+        assert_eq!(size(&LOSSY_RGB).unwrap(), (16, 16));
+        for extended in [false, true] {
+            let file = lossless(&pixels(false), ColorType::Rgba8, extended);
+            assert_eq!(size(&file).unwrap(), (W, H));
+        }
+        assert!(size(&LOSSY_RGB[..20]).is_err());
+    }
 
     #[test]
     fn rejects_non_webp() {

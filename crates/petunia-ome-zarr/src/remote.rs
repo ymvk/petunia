@@ -35,15 +35,17 @@ use std::sync::Arc;
 use petunia_core::{Error, Result};
 use petunia_core::concurrency::blocked;
 use petunia_remote::opendal;
+use petunia_remote::options::RemoteOptions;
+use petunia_remote::process::PerProcess;
 
 /// A store rooted *inside* the URL's path, so every key the reader asks for
 /// is relative to the OME-Zarr root.
 pub(crate) fn build_store_with(
     url: &str,
-    opts: &petunia_remote::options::RemoteOptions,
+    opts: &RemoteOptions,
 ) -> Result<Arc<dyn petunia_zarr::Store>> {
     let op = petunia_remote::operator::directory_operator_with(url, opts)?;
-    Ok(Arc::new(OpendalSyncStore { op }))
+    Ok(Arc::new(OpendalSyncStore { url: url.to_string(), opts: opts.clone(), op: PerProcess::with(op) }))
 }
 
 fn map_opendal(key: &str, e: opendal::Error) -> Error {
@@ -52,13 +54,24 @@ fn map_opendal(key: &str, e: opendal::Error) -> Error {
     Error::Io(std::io::Error::other(format!("opendal {key}: {e}")))
 }
 
+/// The URL and options are what a forked child builds an operator of its own
+/// from, at its first read of a store its parent opened.
 struct OpendalSyncStore {
-    op: opendal::blocking::Operator,
+    url: String,
+    opts: RemoteOptions,
+    op: PerProcess<opendal::blocking::Operator>,
+}
+
+impl OpendalSyncStore {
+    fn op(&self) -> Result<&opendal::blocking::Operator> {
+        self.op.get_or_try_init(|| petunia_remote::operator::directory_operator_with(&self.url, &self.opts))
+    }
 }
 
 impl petunia_zarr::Store for OpendalSyncStore {
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
-        match blocked(|| self.op.read(key)) {
+        let op = self.op()?;
+        match blocked(|| op.read(key)) {
             Ok(buf) => Ok(Some(buf.to_vec())),
             Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(map_opendal(key, e)),
@@ -66,7 +79,8 @@ impl petunia_zarr::Store for OpendalSyncStore {
     }
 
     fn size(&self, key: &str) -> Result<Option<u64>> {
-        match blocked(|| self.op.stat(key)) {
+        let op = self.op()?;
+        match blocked(|| op.stat(key)) {
             Ok(meta) => Ok(Some(meta.content_length())),
             Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(map_opendal(key, e)),
@@ -83,7 +97,8 @@ impl petunia_zarr::Store for OpendalSyncStore {
             };
         };
         let opts = opendal::options::ReadOptions { range: (start..start + len).into(), ..Default::default() };
-        match blocked(|| self.op.read_options(key, opts)) {
+        let op = self.op()?;
+        match blocked(|| op.read_options(key, opts)) {
             Ok(buf) => {
                 let bytes = buf.to_vec();
                 if bytes.len() as u64 != len {

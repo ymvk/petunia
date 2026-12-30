@@ -27,6 +27,7 @@ use std::sync::Arc;
 use crate::annotation::Annotations;
 use crate::array::Array;
 use crate::backend::LevelBackend;
+use crate::cache::OnceValue;
 use crate::container::{ImageDesc, ImageRole};
 use crate::metadata::Metadata;
 use crate::note::Note;
@@ -84,14 +85,14 @@ pub struct IccProfile(Arc<Profile>);
 
 enum Profile {
     Held(Vec<u8>),
-    Stored { source: Arc<dyn crate::Source>, offset: u64, len: usize, read: std::sync::OnceLock<Option<Vec<u8>>> },
+    Stored { source: Arc<dyn crate::Source>, offset: u64, len: usize, read: OnceValue<Option<Vec<u8>>> },
 }
 
 impl IccProfile {
     /// The profile in the `len` bytes at `offset` of `source`, read when
     /// first asked for. The caller has checked that the source holds them.
     pub fn stored(source: Arc<dyn crate::Source>, offset: u64, len: usize) -> Self {
-        IccProfile(Arc::new(Profile::Stored { source, offset, len, read: std::sync::OnceLock::new() }))
+        IccProfile(Arc::new(Profile::Stored { source, offset, len, read: OnceValue::new() }))
     }
 
     /// The profile's bytes, read from the source at the first call; `None`

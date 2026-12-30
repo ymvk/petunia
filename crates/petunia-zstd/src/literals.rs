@@ -101,7 +101,7 @@ pub(crate) fn decode<'a>(
         Kind::Compressed | Kind::Treeless => {
             let comp = comp as usize;
             let mut data = body.get(..comp).ok_or(Error::Truncated("compressed literals"))?;
-            #[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
+            #[cfg(all(target_arch = "aarch64", not(petunia_force_scalar), not(miri)))]
             {
                 if data.len() <= 1 << 15 {
                     crate::legs::soon(data);

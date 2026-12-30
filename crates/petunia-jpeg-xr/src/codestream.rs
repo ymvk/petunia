@@ -15,7 +15,7 @@
 
 x86_v3_items! {
 use crate::error::DecodeError;
-use crate::header::CodedImage;
+use crate::header::{CodedImage, InternalClrFmt};
 use crate::{decode, reconstruct, tile};
 
 /// Run one codestream through the whole coefficient and reconstruction
@@ -64,10 +64,15 @@ pub fn decode_codestream(
 
 /// Refuse an image whose macroblocks a codestream of `bytes` bytes cannot
 /// hold, before room is made for them. The DC band alone codes each in a bit
-/// or more, for every component or jointly for three.
+/// or more for every component, or in two or more jointly for the three of a
+/// YUV image (Table 48).
 fn has_room(ci: &CodedImage, bytes: usize) -> crate::error::Result<()> {
     let macroblocks = u64::from(ci.image.mb_width) * u64::from(ci.image.mb_height);
-    if macroblocks / 8 > bytes as u64 {
+    let bits = match ci.primary.internal_clr_fmt {
+        InternalClrFmt::YOnly | InternalClrFmt::Yuvk | InternalClrFmt::NComponent => ci.primary.num_components as u64,
+        InternalClrFmt::Yuv420 | InternalClrFmt::Yuv422 | InternalClrFmt::Yuv444 => 2,
+    };
+    if macroblocks.saturating_mul(bits) / 8 > bytes as u64 {
         return Err(DecodeError::Truncated { at: "coded tiles, too few bytes for the image's size", pos: bytes });
     }
     // Their samples, 256 a component in 32 bits, take what `usize` counts.

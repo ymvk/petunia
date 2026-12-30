@@ -81,8 +81,7 @@ pub fn pack_to_ozx(path: &Path, store: &dyn Store) -> Result<()> {
             })?;
         let crc = crc32(&payload);
         let lfh_offset = written;
-        write_lfh(&mut out, name, &payload, crc)?;
-        written += (30 + name.len() + payload.len()) as u64;
+        written += write_lfh(&mut out, name, &payload, crc)? as u64;
         entries.push(CdEntry {
             name: name.clone(),
             crc,
@@ -136,8 +135,23 @@ struct CdEntry {
     lfh_offset: u64,
 }
 
-fn write_lfh(out: &mut fs::File, name: &str, payload: &[u8], crc: u32) -> Result<()> {
-    let mut buf = Vec::with_capacity(30 + name.len() + payload.len());
+/// Write an entry, its local file header and then its bytes, and return how
+/// many bytes that took.
+fn write_lfh(out: &mut fs::File, name: &str, payload: &[u8], crc: u32) -> Result<usize> {
+    let mut buf = Vec::with_capacity(30 + name.len() + ZIP64_SIZES + payload.len());
+    push_lfh(&mut buf, name, payload.len() as u64, crc);
+    buf.extend_from_slice(payload);
+    out.write_all(&buf).map_err(|e| {
+        crate::error::Error::Io(std::io::Error::other(format!("ozx pack: lfh write: {e}")))
+    })?;
+    Ok(buf.len())
+}
+
+/// The bytes the sizes take in a local header's ZIP64 extra field.
+const ZIP64_SIZES: usize = 20;
+
+/// Append the local file header of an entry of `size` bytes to `buf`.
+fn push_lfh(buf: &mut Vec<u8>, name: &str, size: u64, crc: u32) {
     buf.extend_from_slice(&SIG_LFH.to_le_bytes());
     buf.extend_from_slice(&VERSION_NEEDED_ZIP64.to_le_bytes());
     buf.extend_from_slice(&0u16.to_le_bytes()); // flags
@@ -145,25 +159,23 @@ fn write_lfh(out: &mut fs::File, name: &str, payload: &[u8], crc: u32) -> Result
     buf.extend_from_slice(&0u16.to_le_bytes()); // mtime
     buf.extend_from_slice(&0u16.to_le_bytes()); // mdate
     buf.extend_from_slice(&crc.to_le_bytes());
-    // For STORED entries inside ZIP64-but-fits-in-u32 archives we
-    // can keep size fields as 32-bit; only switch to sentinels +
-    // ZIP64 LFH extra when an individual entry exceeds 4 GiB. We
-    // don't expect chunks that big in practice.
-    let csize = if payload.len() as u64 > u32::MAX as u64 {
-        u32::MAX
-    } else {
-        payload.len() as u32
-    };
+    // An entry of 4 GiB or more has sentinels for its sizes and the sizes
+    // themselves in a ZIP64 extra field, both of them, which a local header
+    // must give even though the two are equal.
+    let zip64 = size >= u32::MAX as u64;
+    let csize = if zip64 { u32::MAX } else { size as u32 };
     buf.extend_from_slice(&csize.to_le_bytes());
     buf.extend_from_slice(&csize.to_le_bytes());
     buf.extend_from_slice(&(name.len() as u16).to_le_bytes());
-    buf.extend_from_slice(&0u16.to_le_bytes()); // extra len
+    let extra_len = if zip64 { ZIP64_SIZES as u16 } else { 0 };
+    buf.extend_from_slice(&extra_len.to_le_bytes());
     buf.extend_from_slice(name.as_bytes());
-    buf.extend_from_slice(payload);
-    out.write_all(&buf).map_err(|e| {
-        crate::error::Error::Io(std::io::Error::other(format!("ozx pack: lfh write: {e}")))
-    })?;
-    Ok(())
+    if zip64 {
+        buf.extend_from_slice(&0x0001u16.to_le_bytes());
+        buf.extend_from_slice(&16u16.to_le_bytes());
+        buf.extend_from_slice(&size.to_le_bytes()); // uncompressed
+        buf.extend_from_slice(&size.to_le_bytes()); // compressed
+    }
 }
 
 fn write_cdfh(out: &mut fs::File, e: &CdEntry) -> Result<usize> {
@@ -178,8 +190,8 @@ fn write_cdfh(out: &mut fs::File, e: &CdEntry) -> Result<usize> {
     buf.extend_from_slice(&e.crc.to_le_bytes());
 
     // Determine which fields need ZIP64 sentinels.
-    let need_csize_zip64 = e.size > u32::MAX as u64;
-    let need_offset_zip64 = e.lfh_offset > u32::MAX as u64;
+    let need_csize_zip64 = e.size >= u32::MAX as u64;
+    let need_offset_zip64 = e.lfh_offset >= u32::MAX as u64;
 
     let csize_field = if need_csize_zip64 { u32::MAX } else { e.size as u32 };
     let usize_field = csize_field; // STORED: csize == usize
@@ -430,8 +442,7 @@ impl WritableStore for ZipWritingStore {
             st.ome_version = root_ome_version(payload);
         }
         let lfh_offset = st.offset;
-        write_lfh(&mut st.out, name, payload, crc)?;
-        st.offset += (30 + name.len() + payload.len()) as u64;
+        st.offset += write_lfh(&mut st.out, name, payload, crc)? as u64;
         st.entries.push(CdEntry {
             name: name.to_string(),
             crc,
@@ -451,6 +462,27 @@ impl Store for ZipWritingStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An entry of 4 GiB or more says its size in a ZIP64 field of its local
+    /// header, which nothing but its size tells apart from a smaller one's.
+    #[test]
+    fn a_large_entry_has_its_size_in_the_local_header() {
+        let header = |size: u64| {
+            let mut buf = Vec::new();
+            push_lfh(&mut buf, "0/c/0", size, 0xCAFE);
+            buf
+        };
+        let small = header(u32::MAX as u64 - 1);
+        assert_eq!(small.len(), 30 + 5);
+        assert_eq!(small[18..30], [0xFE, 0xFF, 0xFF, 0xFF, 0xFE, 0xFF, 0xFF, 0xFF, 5, 0, 0, 0]);
+        for size in [u32::MAX as u64, u32::MAX as u64 + 1, 5 << 32] {
+            let large = header(size);
+            assert_eq!(large[..18], small[..18]);
+            assert_eq!(large[18..30], [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 5, 0, 20, 0]);
+            assert_eq!(large[30..39], *b"0/c/0\x01\0\x10\0");
+            assert_eq!(large[39..], [size.to_le_bytes(), size.to_le_bytes()].concat());
+        }
+    }
 
     #[test]
     fn metadata_keys_sort_first() {

@@ -45,6 +45,19 @@
 //! hundreds. Both paths go through the same widening; see
 //! `HttpRangeSource::coalesced`.
 //!
+//! # Forked processes
+//!
+//! A source opened before a fork reads in the child too, as when a Python
+//! program loads tiles in worker processes. The child makes connections, a
+//! readahead buffer and a request window of its own at its first read, and the
+//! parent's go on as they were. See [`process::PerProcess`].
+//!
+//! On macOS this holds for `file`, `http`, `webdav` and `ftp`. The system
+//! checks a server's certificate through services that a forked process cannot
+//! use, so an encrypted scheme is an error in the child of a process that has
+//! read a slide on several threads or from a URL, and a program whose workers read over `https` there starts
+//! them another way, as Python does by default.
+//!
 //! # URL schemes
 //!
 //! `file`, `http`, `https`, `s3`, `gs`, `azure`, `webdav`, `webdavs`, `ftp` and
@@ -53,6 +66,7 @@
 
 pub mod operator;
 pub mod options;
+pub mod process;
 mod throttle;
 
 use std::borrow::Cow;
@@ -73,6 +87,7 @@ pub use opendal;
 use opendal::blocking;
 use operator::io_err;
 use options::RetryPolicy;
+use process::PerProcess;
 use throttle::Throttle;
 
 /// Default readahead budget, in bytes of hinted ranges held at once.
@@ -191,24 +206,49 @@ impl Readahead {
 /// `Send + Sync`, so the readers' `par_tiles` workers can fetch different
 /// ranges concurrently exactly as they index a local mapping.
 pub struct HttpRangeSource {
+    link: PerProcess<Link>,
+    /// What a forked child builds its own link from.
+    opts: options::RemoteOptions,
+    /// Content length, resolved once at open so `len()` costs nothing.
+    len: u64,
+    url: String,
+    readahead_budget: usize,
+    coalesce_block: usize,
+}
+
+/// One process's connection to a source's object, and what it has fetched and
+/// asked for over it.
+struct Link {
     op: blocking::Operator,
     /// Async handle for spawned readahead, sharing the blocking handle's
     /// configuration and connection pool, since both wrap one built operator.
     async_op: opendal::Operator,
     /// Object key relative to the operator's root (the URL's last segment).
     key: String,
-    /// Content length, resolved once at open so `len()` costs nothing.
-    len: u64,
-    url: String,
     /// What has been fetched ahead and what is on its way, with the signal
     /// a fetch gives when it lands, for a read waiting on it.
     readahead: Arc<(Mutex<Readahead>, Condvar)>,
-    readahead_budget: usize,
-    coalesce_block: usize,
     /// The adaptive cap on requests in flight, `None` for no cap.
     throttle: Option<Arc<Throttle>>,
-    /// How a refused or failed request is retried, `None` for not at all.
-    retry: Option<RetryPolicy>,
+}
+
+impl Link {
+    fn new(url: &str, opts: &options::RemoteOptions) -> Result<Self> {
+        // The object's own name is the key; the operator is rooted at its
+        // parent directory. `operator` owns that split so this source and the
+        // zarr store agree on every service's `root` semantics. The source
+        // limits and retries its own requests, so that each refusal reaches
+        // the window, and the operator does neither.
+        let bare = options::RemoteOptions { retry: None, max_requests: None, ..opts.clone() };
+        let access = operator::object_operator_with(url, &bare)?;
+        Ok(Link {
+            op: access.blocking,
+            async_op: access.asynchronous,
+            key: access.key,
+            readahead: Arc::default(),
+            throttle: opts.max_requests.map(Throttle::new),
+        })
+    }
 }
 
 impl HttpRangeSource {
@@ -234,31 +274,24 @@ impl HttpRangeSource {
     ///
     /// As [`HttpRangeSource::open`].
     pub fn open_with(url: &str, opts: &options::RemoteOptions) -> Result<Self> {
-        // The object's own name is the key; the operator is rooted at its
-        // parent directory. `operator` owns that split so this source and the
-        // zarr store agree on every service's `root` semantics. The source
-        // limits and retries its own requests, so that each refusal reaches
-        // the window, and the operator does neither.
-        let bare = options::RemoteOptions { retry: None, max_requests: None, ..opts.clone() };
-        let access = operator::object_operator_with(url, &bare)?;
-        let throttle = opts.max_requests.map(Throttle::new);
-
-        let len = throttled(throttle.as_ref(), opts.retry, || access.blocking.stat(&access.key))
+        let link = Link::new(url, opts)?;
+        let len = throttled(link.throttle.as_ref(), opts.retry, || link.op.stat(&link.key))
             .map_err(|e| io_err(format!("cannot stat {url}: {e}")))?
             .content_length();
 
         Ok(HttpRangeSource {
-            op: access.blocking,
-            async_op: access.asynchronous,
-            key: access.key,
+            link: PerProcess::with(link),
+            opts: opts.clone(),
             len,
             url: url.to_string(),
-            readahead: Arc::default(),
             readahead_budget: DEFAULT_READAHEAD_BYTES,
             coalesce_block: DEFAULT_COALESCE_BLOCK,
-            throttle,
-            retry: opts.retry,
         })
+    }
+
+    /// This process's link, built at the first read of a forked child.
+    fn link(&self) -> Result<&Link> {
+        self.link.get_or_try_init(|| Link::new(&self.url, &self.opts))
     }
 
     /// The URL this source was opened from.
@@ -288,11 +321,8 @@ impl HttpRangeSource {
 
     /// Bytes currently held as completed readahead.
     pub fn readahead_bytes(&self) -> usize {
-        self.readahead
-            .0
-            .lock()
-            .expect("readahead poisoned")
-            .used_bytes
+        let Some(link) = self.link.get() else { return 0 };
+        link.readahead.0.lock().expect("readahead poisoned").used_bytes
     }
 
     /// The aligned block a read of `[offset, end)` fetches, or `None` when the
@@ -319,13 +349,13 @@ impl HttpRangeSource {
     }
 
     /// Fetch `[start, end)` synchronously, with no widening or buffering.
-    fn fetch(&self, start: u64, end: u64) -> Result<Vec<u8>> {
+    fn fetch(&self, link: &Link, start: u64, end: u64) -> Result<Vec<u8>> {
         let opts = opendal::options::ReadOptions {
             range: (start..end).into(),
             ..Default::default()
         };
-        let request = || self.op.read_options(&self.key, opts.clone());
-        let buf = blocked(|| throttled(self.throttle.as_ref(), self.retry, request))
+        let request = || link.op.read_options(&link.key, opts.clone());
+        let buf = blocked(|| throttled(link.throttle.as_ref(), self.opts.retry, request))
             .map_err(|e| io_err(format!("range [{start}..{end}) of {}: {e}", self.url)))?;
         let bytes = buf.to_vec();
         let want = (end - start) as usize;
@@ -426,7 +456,8 @@ impl Source for HttpRangeSource {
         // A small read is widened to an aligned block and kept, so the burst
         // of neighbouring small reads that always follows costs nothing.
         let block = self.coalesced(offset, end).filter(|_| self.readahead_budget > 0);
-        let (held, landed) = &*self.readahead;
+        let link = self.link()?;
+        let (held, landed) = &*link.readahead;
         {
             let mut ra = held.lock().expect("readahead poisoned");
             // Guarded so a source nobody hints to pays one branch, not a scan.
@@ -454,7 +485,7 @@ impl Source for HttpRangeSource {
             }
         }
         if let Some((start, stop)) = block {
-            let fetched = self.fetch(start, stop).map(Arc::new);
+            let fetched = self.fetch(link, start, stop).map(Arc::new);
             {
                 let mut ra = held.lock().expect("readahead poisoned");
                 ra.landed(start, stop);
@@ -466,7 +497,7 @@ impl Source for HttpRangeSource {
             let lo = (offset - start) as usize;
             return Ok(Cow::Owned(fetched?[lo..lo + len].to_vec()));
         }
-        Ok(Cow::Owned(self.fetch(offset, end)?))
+        Ok(Cow::Owned(self.fetch(link, offset, end)?))
     }
 
     /// Start the hinted ranges fetching concurrently, so the reads that follow
@@ -484,6 +515,8 @@ impl Source for HttpRangeSource {
         if self.readahead_budget == 0 || ranges.is_empty() {
             return;
         }
+        // A link that cannot be built is the next read's error to report.
+        let Ok(link) = self.link() else { return };
         let handle = operator::runtime_handle();
         let mut started = 0usize;
         for r in ranges {
@@ -502,13 +535,13 @@ impl Source for HttpRangeSource {
                 continue;
             }
             let slot = {
-                let mut ra = self.readahead.0.lock().expect("readahead poisoned");
+                let mut ra = link.readahead.0.lock().expect("readahead poisoned");
                 if ra.covers(start, len) || ra.awaited(start, end) {
                     continue;
                 }
                 // A hint never waits for the window; one that finds it full
                 // is dropped, and the read it stood for pays its own way.
-                let slot = match &self.throttle {
+                let slot = match &link.throttle {
                     Some(throttle) => match throttle.try_acquire() {
                         Some(slot) => Some(slot),
                         None => break,
@@ -519,10 +552,10 @@ impl Source for HttpRangeSource {
                 slot
             };
 
-            let op = self.async_op.clone();
-            let key = self.key.clone();
+            let op = link.async_op.clone();
+            let key = link.key.clone();
             let permit = slot;
-            let slot = Arc::clone(&self.readahead);
+            let slot = Arc::clone(&link.readahead);
             let budget = self.readahead_budget;
             handle.spawn(async move {
                 let opts = opendal::options::ReadOptions {
@@ -804,8 +837,32 @@ mod readahead_tests {
                 r.join().expect("a reader");
             }
             assert_eq!(src.readahead_bytes(), 1024, "one copy of the one block read");
-            let ra = src.readahead.0.lock().unwrap();
+            let ra = src.link().unwrap().readahead.0.lock().unwrap();
             assert!(ra.inflight.is_empty(), "nothing left on its way");
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A source reads on in a forked child, whose copy of the parent's state
+    /// has a lock that is never released and a fetch that never lands, and in
+    /// a child of that one.
+    #[test]
+    fn a_source_reads_in_a_child_of_the_process_that_opened_it() {
+        let data: Vec<u8> = (0..8192u32).map(|i| (i * 11 % 251) as u8).collect();
+        let (path, url) = fixture("fork", &data);
+        let src = HttpRangeSource::open(&url).expect("open").with_coalesce_block(1024);
+        for _ in 0..3 {
+            assert_eq!(&*src.range(100, 50).expect("read"), &data[100..150]);
+            assert_eq!(src.readahead_bytes(), 1024);
+            let mut held = src.link().unwrap().readahead.0.lock().unwrap();
+            held.inflight.push(4096..5120);
+            src.link.fork();
+            assert_eq!(src.readahead_bytes(), 0, "the parent's buffer is not the child's");
+            assert_eq!(&*src.range(4100, 50).expect("read"), &data[4100..4150]);
+            src.prefetch(&[7000..7100]);
+            assert!(wait_for(|| src.readahead_bytes() == 2048), "a hint lands in the child");
+            drop(held);
+            src.link.fork();
         }
         let _ = std::fs::remove_file(&path);
     }

@@ -20,6 +20,23 @@ use std::sync::Arc;
 use zarrs::array::{Array as ZArray, ArraySubset};
 use zarrs::filesystem::FilesystemStore;
 
+/// Accept a byte order on the one-byte v2 data types.
+///
+/// A one-byte type has no byte order, so `>u1` and `<u1` mean `|u1`. Some
+/// writers put their platform's order on every type, one-byte ones included,
+/// and real stores carry those spellings. The zarr layer knows a one-byte type
+/// only as `|u1` or `|i1`, so the other spellings join its names, once per
+/// process.
+fn accept_one_byte_orders() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        use zarrs::array::data_type::{Int8DataType, UInt8DataType};
+        use zarrs::plugin::ExtensionAliasesV2;
+        UInt8DataType::aliases_v2_mut().aliases_str.extend([">u1".into(), "<u1".into()]);
+        Int8DataType::aliases_v2_mut().aliases_str.extend([">i1".into(), "<i1".into()]);
+    });
+}
+
 /// Every directory below `root` holding a `zarr.json` of an array or a
 /// `.zarray`, with the store root it is under (the top `*.zarr` directory).
 fn arrays(root: &Path, out: &mut Vec<(PathBuf, String)>) {
@@ -67,7 +84,7 @@ impl Rng {
 
 #[test]
 fn region_reads_match_the_general_layer() {
-    crate::scan::accept_one_byte_orders();
+    accept_one_byte_orders();
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Some(d) = std::env::var_os("PETUNIA_TEST_DATA") {
         roots.push(PathBuf::from(d).join("ome-zarr"));

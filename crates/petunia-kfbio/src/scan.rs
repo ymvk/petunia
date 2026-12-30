@@ -54,7 +54,7 @@ use petunia_core::{Array, Axes, AxisExtent, ChannelStorage, DimensionOrder, Erro
 
 use petunia_core::ImageParts;
 use petunia_core::schedule::{self, Canvas, DstRows, Job, Paste};
-use crate::header::{self, Header, ImageRecord, KIND_IMAGE, KIND_LABEL};
+use crate::header::{self, HEADER_LEN, Header, ImageRecord, KIND_IMAGE, KIND_LABEL, Tag};
 use crate::index::{self, Level as IndexLevel};
 
 /// Guard against an absurd `SOF`, matching the other readers' JPEG calls.
@@ -79,14 +79,10 @@ impl Scan {
     /// KFB is one self-contained file with no sidecars and no tile directory,
     /// so this reader works unchanged over a remote or in-memory source.
     pub fn from_source(source: Arc<dyn Source>) -> Result<Self> {
-        let len = usize::try_from(source.len())
-            .map_err(|_| Error::InvalidFormat("KFBio: file too large to address".into()))?;
-        // The index and the record framing are random-access over the whole
-        // file, so the parse reads it as one range; over an mmap that is a
-        // borrow. The levels keep the source, not the bytes, so an open
+        // The header states where every record is, so only those are read: a
+        // remote slide opens by a few requests, not by its tiles. An open
         // handle holds the index and not the file.
-        let bytes = source.range(0, len)?;
-        build(&bytes, Arc::clone(&source))
+        build(source)
     }
 
     /// The header exactly as the file states it.
@@ -146,8 +142,8 @@ fn jpeg_components(bytes: &[u8]) -> Option<u8> {
     None
 }
 
-fn build(bytes: &[u8], source: Arc<dyn Source>) -> Result<Scan> {
-    let head = Header::parse(bytes)?;
+fn build(source: Arc<dyn Source>) -> Result<Scan> {
+    let head = Header::parse(&header::piece(&*source, 0, HEADER_LEN)?.unwrap_or_default())?;
     head.check_codec()?;
 
     let declared = head.index_tile_count();
@@ -173,7 +169,7 @@ fn build(bytes: &[u8], source: Arc<dyn Source>) -> Result<Scan> {
         )));
     }
 
-    let (sample_type, channels) = pixel_model(bytes, base)?;
+    let (sample_type, channels) = pixel_model(&*source, base)?;
     let axes = axes_for(channels);
     let base_w = f64::from(head.width.max(1));
 
@@ -206,40 +202,37 @@ fn build(bytes: &[u8], source: Arc<dyn Source>) -> Result<Scan> {
         // nothing else: the pyramid is already open, and refusing the whole
         // slide over a 1.4 KB thumbnail would be the wrong trade. Only its
         // headers are read here; it decodes when it is read.
-        let Some(rec) = ImageRecord::parse(bytes, off as usize, kind) else {
+        let Some(rec) = ImageRecord::read(&*source, u64::from(off), kind)? else {
             continue;
         };
-        let (from, len) = (rec.payload.0 as usize, rec.payload.1);
-        let Some(raw) = bytes.get(from..from.saturating_add(len)) else {
+        let (offset, length) = rec.payload;
+        let Some(raw) = header::piece(&*source, offset, length)? else {
             continue;
         };
-        let channels = match jpeg_components(raw) {
+        let channels = match jpeg_components(&raw) {
             Some(1) => 1,
             Some(3) | None => 3,
             Some(_) => continue,
         };
-        if let Ok((width, height)) = petunia_codec::jpeg::dimensions(raw) {
-            let jpeg = Jpeg { source: Arc::clone(&source), offset: from as u64, length: len };
+        if let Ok((width, height)) = petunia_codec::jpeg::dimensions(&raw) {
+            let jpeg = Jpeg { source: Arc::clone(&source), offset, length };
             images.push(KfbImage::associated(role, name, jpeg, width, height, channels));
         }
     }
 
-    let properties = build_properties(&head, bytes, &images);
+    let properties = build_properties(&head, &header::read_tags(&*source)?, &images);
     Ok(Scan { images, properties, header: head })
 }
 
 /// Sample type and channel count, from a real tile rather than by assertion.
-fn pixel_model(bytes: &[u8], level: &IndexLevel) -> Result<(SampleType, u32)> {
+fn pixel_model(source: &dyn Source, level: &IndexLevel) -> Result<(SampleType, u32)> {
     let tile = level
         .tiles()
         .next()
         .ok_or_else(|| Error::InvalidFormat("KFBio: the finest level has no tiles".into()))?;
-    let from = usize::try_from(tile.offset)
-        .map_err(|_| Error::InvalidFormat("KFBio: tile offset too large".into()))?;
-    let raw = bytes
-        .get(from..from.saturating_add(tile.length as usize))
+    let raw = header::piece(source, tile.offset, tile.length as usize)?
         .ok_or_else(|| Error::InvalidFormat("KFBio: a tile runs past the file".into()))?;
-    let n = jpeg_components(raw).unwrap_or(3);
+    let n = jpeg_components(&raw).unwrap_or(3);
     // JPEG is 8-bit in every mode this decoder supports, so the sample type is
     // not in question; the channel count is.
     match n {
@@ -251,7 +244,7 @@ fn pixel_model(bytes: &[u8], level: &IndexLevel) -> Result<(SampleType, u32)> {
     }
 }
 
-fn build_properties(head: &Header, bytes: &[u8], images: &[KfbImage]) -> Metadata {
+fn build_properties(head: &Header, tags: &[Tag], images: &[KfbImage]) -> Metadata {
     let mut p = Metadata::new();
     p.insert(metadata::VENDOR, "kfbio");
 
@@ -275,7 +268,7 @@ fn build_properties(head: &Header, bytes: &[u8], images: &[KfbImage]) -> Metadat
     // The scanner metadata block. Only the serial has a name that a corpus
     // file justifies; the rest go through as `kfbio.tag_*` rather than being
     // given invented meanings.
-    for tag in header::tags(bytes, bytes.len()) {
+    for tag in tags {
         if tag.id == header::TAG_SCANNER_SERIAL
             && let Some(s) = tag.as_str()
         {
@@ -484,6 +477,9 @@ impl KfbLevel {
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
     use super::*;
 
     #[test]
@@ -495,6 +491,113 @@ mod tests {
         b.pop();
         b.push(1);
         assert_eq!(jpeg_components(&b), Some(1));
+    }
+
+    /// Bytes that are not in memory, and count what is asked of them.
+    struct Counted {
+        bytes: Vec<u8>,
+        calls: AtomicU64,
+        read: AtomicU64,
+    }
+
+    impl Source for Counted {
+        fn len(&self) -> u64 {
+            self.bytes.len() as u64
+        }
+
+        fn range(&self, offset: u64, len: usize) -> Result<Cow<'_, [u8]>> {
+            self.calls.fetch_add(1, Relaxed);
+            self.read.fetch_add(len as u64, Relaxed);
+            let at = offset as usize;
+            Ok(Cow::Owned(self.bytes[at..at + len].to_vec()))
+        }
+    }
+
+    /// The bytes of a slide of `cols` x `rows` tiles of 16 x 16 pixels, with a
+    /// macro, a label, a thumbnail, one tag, and 8 MiB that nothing names in
+    /// front of the index.
+    fn slide(cols: u32, rows: u32) -> Vec<u8> {
+        fn put(b: &mut [u8], at: usize, value: u32) {
+            b[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let mark = |kind: u16, end: u16| (u32::from(header::MARKER) << 16) | u32::from(kind << 8 | end);
+        let jpeg = |w: u32, h: u32, value: u8| {
+            let data = vec![value; (w * h * 3) as usize];
+            let img = Array::from_raw(data, [1, 1, h, w, 3], ChannelStorage::Interleaved, SampleType::U8).unwrap();
+            petunia_codec::jpeg::encode(&img, 90, None).unwrap()
+        };
+        let mut b = vec![0u8; HEADER_LEN];
+        // The tag block, which holds the scanner's serial.
+        b.extend([1u32, header::TAG_SCANNER_SERIAL, 4].iter().flat_map(|v| v.to_le_bytes()));
+        b.extend(b"SN42");
+        let image = |b: &mut Vec<u8>, kind: u16, w: u32, h: u32, value: u8| {
+            let (at, data) = (b.len(), jpeg(w, h, value));
+            b.resize(at + 52, 0);
+            for (field, v) in [(0, mark(kind, 0xF1)), (4, 1), (8, h), (12, w), (16, 3), (20, data.len() as u32), (24, 52), (48, mark(kind, 0xFF))] {
+                put(b, at + field, v);
+            }
+            b.extend(data);
+            at as u32
+        };
+        let macro_at = image(&mut b, KIND_IMAGE, 40, 16, 200);
+        let label_at = image(&mut b, KIND_LABEL, 24, 16, 100);
+        // Tiles of five colours.
+        let tiles: Vec<(u32, u32)> = (0..5)
+            .map(|v| {
+                let (at, data) = (b.len(), jpeg(16, 16, 40 * v));
+                b.extend(&data);
+                (at as u32, data.len() as u32)
+            })
+            .collect();
+        b.resize(b.len() + (8 << 20), 0xEE);
+        let index = b.len() as u32;
+        for i in 0..cols * rows {
+            let (at, (offset, len)) = (b.len(), tiles[(i * 7 / 3 % 5) as usize]);
+            b.resize(at + header::INDEX_RECORD_LEN, 0);
+            for (field, v) in [(0, mark(header::KIND_TILE, 0xF1)), (4, i % cols * 16), (8, i / cols * 16), (12, 16), (16, 16), (20, 20f32.to_bits()), (32, len), (36, offset.wrapping_sub(index)), (60, mark(header::KIND_TILE, 0xFF))] {
+                put(&mut b, at + field, v);
+            }
+        }
+        let trailer = image(&mut b, KIND_IMAGE, 30, 10, 50);
+        for (at, v) in [(0, mark(header::KIND_HEADER, 0xF1)), (4, u32::from_le_bytes(header::MAGIC)), (0x10, cols * rows), (0x14, rows * 16), (0x18, cols * 16), (0x1c, 20), (0x20, u32::from_le_bytes(*b"JPEG")), (0x34, macro_at), (0x38, label_at), (0x3c, trailer), (0x44, index), (0x4c, 0.5f32.to_bits()), (0x58, 16), (0x5c, mark(header::KIND_HEADER, 0xFF))] {
+            put(&mut b, at, v);
+        }
+        b
+    }
+
+    /// Opening a remote slide fetches its header, its index and its small
+    /// images, and gives the slide that a local open gives.
+    #[test]
+    fn a_remote_slide_opens_without_its_tiles() {
+        // An index past one chunk of records.
+        let bytes = slide(300, 250);
+        let counted = Arc::new(Counted { bytes: bytes.clone(), calls: AtomicU64::new(0), read: AtomicU64::new(0) });
+        let remote = Scan::from_source(Arc::clone(&counted) as Arc<dyn Source>).unwrap();
+        let (calls, read) = (counted.calls.load(Relaxed), counted.read.load(Relaxed));
+        let index = 300 * 250 * header::INDEX_RECORD_LEN as u64;
+        assert!(calls < 30, "{calls} reads");
+        assert!((index..index + 16_384).contains(&read), "{read} bytes, of an index of {index}");
+
+        let local = Scan::from_source(Arc::new(petunia_core::MemSource::new(bytes))).unwrap();
+        assert!(remote.properties.iter().eq(local.properties.iter()));
+        assert_eq!(remote.properties.get("kfbio.scanner_serial"), Some("SN42"));
+        let sizes = |s: &Scan| s.images.iter().map(|i| (i.desc.role, i.desc.base_dimensions)).collect::<Vec<_>>();
+        assert_eq!(sizes(&remote), sizes(&local));
+        assert_eq!(sizes(&remote).len(), 4);
+        let level = |s: &Scan| Arc::clone(&s.images[0].levels[0]);
+        let (KfbLevel::Tiled { level: a, .. }, KfbLevel::Tiled { level: b, .. }) = (&*level(&remote), &*level(&local)) else {
+            panic!("the first image is the tiles")
+        };
+        for (x, y) in (0..250).flat_map(|y| (0..300).map(move |x| (x * 16, y * 16))) {
+            assert_eq!(a.tile(x, y), b.tile(x, y));
+            assert!(a.tile(x, y).is_some());
+        }
+        let pixels = |s: &Scan, i: usize, region: petunia_core::Region| s.to_scan().image(i).unwrap().read(region).unwrap().as_slice().to_vec();
+        let region = petunia_core::Region::rect(petunia_core::SlideRect::new(3_480, 100, 3_560, 200));
+        assert_eq!(pixels(&remote, 0, region), pixels(&local, 0, region));
+        for i in 1..4 {
+            assert_eq!(pixels(&remote, i, petunia_core::Region::all()), pixels(&local, i, petunia_core::Region::all()));
+        }
     }
 
     #[test]

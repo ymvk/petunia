@@ -10,7 +10,9 @@
 //! ISO/IEC 15444-1 Part 1.
 //!
 //! This is the shared codec behind the readers that pull JPEG 2000 tiles from a
-//! slide. Its source contains no `unsafe`, and it needs no native dependency.
+//! slide. It needs no native dependency. Its `unsafe` is the unchecked reads
+//! and writes of the Tier-1 passes ([`ebcot`], [`mq`]) alone, and every other
+//! function is denied any.
 //!
 //! # Codec
 //!
@@ -67,7 +69,8 @@
 
 // `unsafe` only where a function allows it: the Tier-1 passes' unchecked
 // reads and writes of their column grid (ebcot.rs), whose bounds each pass
-// asserts once before its loops.
+// asserts once before its loops, and the MQ decoder's reads of its input
+// (mq.rs).
 #![deny(unsafe_code)]
 #![deny(unsafe_op_in_unsafe_fn)]
 // Codec inner loops (Tier-1 decode, subband interleave, tag-tree walks) index
@@ -102,8 +105,14 @@ pub mod quant;
 pub mod tag_tree;
 pub mod tilepart;
 
+mod blocks;
+mod dwt_rows;
 mod image;
+mod overrides;
+mod packet_walk;
 mod recycle;
+mod synthesis;
+mod tile_out;
 
 pub use error::{DecodeError, Result};
 pub use codestream::{peek_size, CodestreamHeader, SizComponent, SizSegment};
@@ -115,8 +124,8 @@ pub type RowHalves<'a> = dyn FnMut(usize, &mut [i32], &mut [i32]) + 'a;
 
 petunia_macros::x86_v3_copy! {
     mod v3 = [
-        bit_reader, color, decode, dwt, ebcot, geometry, ht, ht_cleanup, ht_tables, mq, packet, precinct, quant,
-        tag_tree,
+        bit_reader, blocks, color, decode, dwt, dwt_rows, ebcot, geometry, ht, ht_cleanup, ht_tables, mq, overrides,
+        packet, packet_walk, precinct, quant, synthesis, tag_tree, tile_out,
     ];
     /// Decode a JPEG 2000 codestream (raw or JP2) and materialise an 8-bit
     /// interleaved tile.

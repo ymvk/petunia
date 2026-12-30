@@ -22,13 +22,12 @@
 
 use std::borrow::Cow;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use petunia_core::{Array, Axes, AxisExtent, ChannelStorage, DimensionOrder, Error, ImageDesc, ImageRole, LevelBackend, LevelInfo, MmapSource, Photometric, Metadata, Result, SampleType, Source, metadata};
 
 use petunia_core::ImageParts;
-use petunia_core::cache::Releasable;
+use petunia_core::cache::{OnceValue, Releasable};
 use crate::blocks::{self, BlockIndex};
 use crate::header::{GeneralHeader, Header, ImageKind};
 use crate::Version;
@@ -74,15 +73,15 @@ pub struct WsiSource {
     index: Releasable<BlockIndex>,
     /// Whether the index is built on first read, and so dropped on release.
     lazy: bool,
-    /// Set once the index fails to parse, so a read fails at once rather
-    /// than parsing it again.
-    failed: AtomicBool,
+    /// Why the index does not parse, set once it fails to, so a read fails at
+    /// once rather than parsing it again.
+    failed: OnceValue<String>,
     version: Version,
     data_offset: u64,
     /// The message a pixel read fails with when the index does not parse.
     reason: String,
     blocks: SourceBlocks,
-    white: OnceLock<i32>,
+    white: OnceValue<i32>,
     /// The codeblocks the reads so far have decoded, up to its budget.
     decoded: wsi::BlockCache,
 }
@@ -90,9 +89,9 @@ pub struct WsiSource {
 impl WsiSource {
     /// The block index, built on the first call after the open or a release.
     fn index(&self) -> Result<Arc<BlockIndex>> {
-        let refused = || Error::UnsupportedFormat(self.reason.clone());
-        if self.failed.load(Ordering::Relaxed) {
-            return Err(refused());
+        let refused = |why: &str| Error::UnsupportedFormat(with_cause(&self.reason, why));
+        if let Some(why) = self.failed.get() {
+            return Err(refused(why));
         }
         self.index.get_or_try_init(|| {
             let source = &*self.blocks.0;
@@ -100,9 +99,11 @@ impl WsiSource {
             let built = read_header(source, file_len)
                 .and_then(|head| index_prefix(source, head, self.data_offset, file_len))
                 .and_then(|prefix| blocks::index(&prefix, self.version, file_len));
-            built.map_err(|_| {
-                self.failed.store(true, Ordering::Relaxed);
-                refused()
+            built.map_err(|e| match e {
+                // The file could not be read this time, which says nothing of
+                // the index in it.
+                Error::Io(_) => e,
+                e => refused(self.failed.get_or_init(|| e.to_string())),
             })
         })
     }
@@ -151,7 +152,7 @@ impl Scan {
                 // only the header. Reuses the parsed XML root so the multi-MB
                 // header is parsed once.
                 let prefix = index_prefix(source.as_ref(), head, header.data_offset, file_len)?;
-                Index::Built(blocks::index_from_root(&root, header_len, &prefix, header.version, file_len).ok())
+                Index::Built(blocks::index_from_root(&root, header_len, &prefix, header.version, file_len))
             };
             (header, index, associated)
         };
@@ -216,8 +217,8 @@ fn index_prefix<'a>(source: &'a dyn Source, head: Cow<'a, [u8]>, data_offset: u6
 enum Index {
     /// Built on the first pixel read.
     Lazy,
-    /// Built at open, `None` when it does not parse.
-    Built(Option<BlockIndex>),
+    /// Built at open, or why it does not parse.
+    Built(Result<BlockIndex>),
 }
 
 /// The macro and label, ordinary JPEG kept in the header as base64 and
@@ -307,22 +308,22 @@ fn wsi_image(
     // Both layouts read. A slide whose index would not parse at all keeps the
     // typed refusal below rather than a panic.
     let shared = match index {
-        Index::Built(None) => None,
+        Index::Built(Err(why)) => Err(with_cause(&reason, &why.to_string())),
         index => {
             let lazy = matches!(index, Index::Lazy);
             let built = Releasable::new();
-            if let Index::Built(Some(index)) = index {
+            if let Index::Built(Ok(index)) = index {
                 built.get_or_init(|| index);
             }
-            Some(Arc::new(WsiSource {
+            Ok(Arc::new(WsiSource {
                 index: built,
                 lazy,
-                failed: AtomicBool::new(false),
+                failed: OnceValue::new(),
                 version,
                 data_offset,
-                reason: reason.clone(),
+                reason,
                 blocks: SourceBlocks(Arc::clone(source)),
-                white: OnceLock::new(),
+                white: OnceValue::new(),
                 decoded: wsi::BlockCache::default(),
             }))
         }
@@ -347,14 +348,14 @@ fn wsi_image(
                 axes,
             };
             match &shared {
-                Some(s) => IsyntaxLevel::Wsi {
+                Ok(s) => IsyntaxLevel::Wsi {
                     info,
                     level: l,
                     geom,
                     order,
                     shared: Arc::clone(s),
                 },
-                None => IsyntaxLevel::Undecoded { info, reason: reason.clone() },
+                Err(reason) => IsyntaxLevel::Undecoded { info, reason: reason.clone() },
             }
         })
         .collect();
@@ -385,6 +386,11 @@ fn reason(compression: Option<u32>, derivation: &Option<String>) -> String {
          codeblock holds which coefficients and the pixel read is refused rather than answered \
          with a wrong slide. Its macro and label images and every metadata property still read"
     )
+}
+
+/// That message, with the error the index failed to parse with.
+fn with_cause(reason: &str, why: &str) -> String {
+    format!("{reason}. What is wrong with the index: {why}")
 }
 
 fn build_properties(h: &Header) -> Metadata {
@@ -689,6 +695,8 @@ impl IsyntaxLevel {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
     use super::*;
 
     /// The failure names the codec the *file* declares, so a user reading it
@@ -703,6 +711,53 @@ mod tests {
         assert!(msg.contains("Compressor=Hulsken2"), "{msg}");
         // It must not claim the codec is missing - both compressors decode.
         assert!(msg.contains("block index"), "{msg}");
+    }
+
+    /// A slide whose bytes cannot be read while `down` is set.
+    struct Flaky {
+        bytes: Vec<u8>,
+        mapped: bool,
+        down: AtomicBool,
+    }
+
+    impl Source for Flaky {
+        fn len(&self) -> u64 {
+            self.bytes.len() as u64
+        }
+
+        fn range(&self, offset: u64, len: usize) -> Result<Cow<'_, [u8]>> {
+            if self.down.load(Relaxed) {
+                return Err(Error::Io(std::io::Error::other("the disk is away")));
+            }
+            petunia_core::MemSource::new(self.bytes.clone()).range(offset, len).map(|b| Cow::Owned(b.into_owned()))
+        }
+
+        fn as_contiguous(&self) -> Option<&[u8]> {
+            self.mapped.then_some(&self.bytes)
+        }
+    }
+
+    /// A pixel read says what is wrong with an index that does not parse, and
+    /// a file that could not be read for a while is not such an index.
+    #[test]
+    fn a_refused_pixel_read_says_why() {
+        let bytes = crate::header::tests::doc("100.4", "0 1 52761", "0 1 48279");
+        for mapped in [true, false] {
+            let source = Arc::new(Flaky { bytes: bytes.clone(), mapped, down: AtomicBool::new(false) });
+            let scan = Scan::from_source(Arc::clone(&source) as Arc<dyn Source>).unwrap().to_scan();
+            let read = || scan.read(petunia_core::Region::at(0, 0).size(8, 8)).unwrap_err();
+            if mapped {
+                // The index of a mapped slide is parsed by its first read.
+                source.down.store(true, Relaxed);
+                assert!(matches!(read(), Error::Io(_)));
+                source.down.store(false, Relaxed);
+            }
+            for _ in 0..2 {
+                let why = read();
+                assert!(matches!(why, Error::UnsupportedFormat(_)), "{why}");
+                assert!(why.to_string().contains("declares no block header templates"), "{why}");
+            }
+        }
     }
 
     #[test]

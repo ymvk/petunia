@@ -23,8 +23,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use petunia_core::Source;
 use petunia_core::source::open_file;
+use petunia_core::{Note, Source};
 
 use crate::error::{Error, Result};
 use crate::parser::{self, DicomFile};
@@ -301,57 +301,100 @@ pub fn dcm_files(path: &Path) -> Result<Vec<PathBuf>> {
 
 /// [`probe_dir`] over `files`, the folder `path`'s listing.
 pub fn probe_files(path: &Path, files: Vec<PathBuf>) -> Result<Vec<SopProbe>> {
-    let mut out = Vec::with_capacity(files.len());
-    let mut head = 0usize;
-    let threads = petunia_core::concurrency::inner_parallelism();
-    if files.len() > 2 && threads > 1 {
-        // Probe the first file to seed the header-size hint, then probe the
-        // remaining SOP instances concurrently in deterministic order.
-        let mut iter = files.into_iter();
-        if let Some(first) = iter.next() {
-            match probe_file_from(&first, 0) {
-                Ok((probe, read)) => {
-                    head = read.min(HEAD_HINT_MOST);
-                    out.push(probe);
-                }
-                Err(Error::UnsupportedFormat(_)) => {}
-                Err(e) => return Err(e),
-            }
-        }
-        let rest: Vec<PathBuf> = iter.collect();
-        let results = petunia_kernels::pool::map_units(rest.len(), threads.min(rest.len()), |i| {
-            probe_file_from(&rest[i], head)
-        });
-        for res in results {
-            match res {
-                Ok((probe, _)) => out.push(probe),
-                Err(Error::UnsupportedFormat(_)) => continue,
-                Err(e) => return Err(e),
-            }
-        }
-    } else {
-        for p in files {
-            match probe_file_from(&p, head) {
-                Ok((probe, read)) => {
-                    head = if head == 0 { read } else { head.min(read) }.min(HEAD_HINT_MOST);
-                    out.push(probe);
-                }
-                // Non-WSI SOP class: skip rather than fail the whole folder, since
-                // some folders ship a study header with a different SOP class.
-                Err(Error::UnsupportedFormat(_)) => continue,
-                Err(e) => return Err(e),
-            }
-        }
-    }
+    Ok(probe_listing(path, files)?.0)
+}
 
+/// [`probe_files`], and a note for each file it left out as not DICOM.
+pub(crate) fn probe_listing(path: &Path, files: Vec<PathBuf>) -> Result<(Vec<SopProbe>, Vec<Note>)> {
+    let (probes, notes) = probe_each(&files, 0)?;
+    let out: Vec<SopProbe> = probes.into_iter().flatten().collect();
     if out.is_empty() {
         return Err(Error::InvalidFormat(format!(
             "DICOM: no VL Whole Slide Microscopy SOP instances found in {}",
             path.display()
         )));
     }
+    Ok((out, notes))
+}
 
-    Ok(out)
+/// The probes of the slide the `*.dcm` file `file` belongs to, meaning those of
+/// folder `dir` that share its `SeriesInstanceUID`, in the order the folder
+/// lists them. `file` comes last where the listing leaves its name out. Notes as
+/// [`probe_listing`].
+pub(crate) fn probe_beside(dir: &Path, file: &Path) -> Result<(Vec<SopProbe>, Vec<Note>)> {
+    // Probed first, so that its own error is the one the caller sees, and
+    // once, since its head may hold a colour profile of many megabytes.
+    let (own, read) = probe_file_from(file, 0)?;
+    let mut files = dcm_files(dir)?;
+    let at = files.iter().position(|f| f.file_name() == file.file_name());
+    if let Some(at) = at {
+        files.remove(at);
+    }
+    let (mut probes, notes) = probe_each(&files, read)?;
+    let series = own.series_instance_uid.clone();
+    // A name the listing leaves out may be a second name of a file in it.
+    let listed = at.is_none() && probes.iter().flatten().any(|p| p.sop_instance_uid == own.sop_instance_uid);
+    if !listed {
+        probes.insert(at.unwrap_or(probes.len()), Some(own));
+    }
+    let slide = probes.into_iter().flatten().filter(|p| series.is_empty() || p.series_instance_uid == series);
+    Ok((slide.collect(), notes))
+}
+
+/// The probe of each of `files`, or `None` for one that is no image of a
+/// slide, with a note for each of those that is not DICOM at all.
+///
+/// `head` is what the head of an instance beside them took to read, or 0.
+fn probe_each(files: &[PathBuf], head: usize) -> Result<(Vec<Option<SopProbe>>, Vec<Note>)> {
+    let mut out = Vec::with_capacity(files.len());
+    let mut notes = Vec::new();
+    let mut head = head.min(HEAD_HINT_MOST);
+    let mut keep = |path: &Path, probed: Result<(SopProbe, usize)>| -> Result<Option<usize>> {
+        let (probe, read) = match probed {
+            Ok((probe, read)) => (Some(probe), Some(read)),
+            // Non-WSI SOP class: skip rather than fail the whole folder, since
+            // some folders ship a study header with a different SOP class.
+            Err(Error::UnsupportedFormat(_)) => (None, None),
+            // A file with the ending and none of the format, such as the
+            // `._name.dcm` a Mac leaves beside each file on a drive that
+            // cannot hold its attributes, is not the slide's to fail on. An
+            // instance that is damaged past its first bytes still fails.
+            Err(_) if open_file(path).and_then(|s| parser::has_magic(&*s)).is_ok_and(|dicom| !dicom) => {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                // One overwritten from its start looks the same, so what is
+                // left out is said, but for a Mac's own.
+                if !name.starts_with("._") {
+                    notes.push(Note::material(format!("The file {name} is left out, as it is not DICOM: it has no \"DICM\" at byte 128")));
+                }
+                (None, None)
+            }
+            Err(e) => return Err(e),
+        };
+        out.push(probe);
+        Ok(read)
+    };
+    let threads = petunia_core::concurrency::inner_parallelism();
+    // The first file's head tells how much of the others to read at once,
+    // unless the caller knew, and the others are probed concurrently and
+    // taken in their order.
+    let first = usize::from(head == 0);
+    if files.len() > 1 + first && threads > 1 {
+        if first == 1 {
+            head = keep(&files[0], probe_file_from(&files[0], 0))?.unwrap_or(0).min(HEAD_HINT_MOST);
+        }
+        let rest = &files[first..];
+        let probed = petunia_kernels::pool::map_units(rest.len(), threads.min(rest.len()), |i| probe_file_from(&rest[i], head));
+        for (path, probed) in rest.iter().zip(probed) {
+            keep(path, probed)?;
+        }
+    } else {
+        for path in files {
+            if let Some(read) = keep(path, probe_file_from(path, head))? {
+                head = if head == 0 { read } else { head.min(read) }.min(HEAD_HINT_MOST);
+            }
+        }
+    }
+    Ok((out, notes))
 }
 
 /// Probe a single `*.dcm` file.
@@ -369,13 +412,14 @@ const HEAD_HINT_MOST: usize = 256 << 10;
 /// [`probe_file`], reading `first` bytes of the file to begin with, and
 /// returning the bytes its head took to read.
 fn probe_file_from(path: &Path, first: usize) -> Result<(SopProbe, usize)> {
-    let source = open_file(path).map_err(|e| {
-        Error::InvalidFormat(format!(
-            "DICOM: cannot open {}: {e}",
-            path.display()
-        ))
+    #[cfg(test)]
+    tests::PROBED.with_borrow_mut(|p| p.push(path.to_path_buf()));
+    let source = open_file(path)?;
+    let (dicom, read) = parser::parse_source_keeping_from(source.as_ref(), HEAD_SEQUENCES, first).map_err(|e| match e {
+        Error::InvalidFormat(why) => Error::InvalidFormat(format!("{}: {why}", path.display())),
+        Error::UnsupportedFormat(why) => Error::UnsupportedFormat(format!("{}: {why}", path.display())),
+        e => e,
     })?;
-    let (dicom, read) = parser::parse_source_keeping_from(source.as_ref(), HEAD_SEQUENCES, first)?;
     let mut probe = probe_from_dicom(path, &dicom)?;
     probe.head = Some(Head(Arc::new((source, dicom))));
     Ok((probe, read))
@@ -569,6 +613,154 @@ fn int_field(dicom: &DicomFile<'_>, tag: u32) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// The files probed on this thread.
+        pub(super) static PROBED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// One explicit-VR element.
+    fn el(tag: u32, vr: &[u8; 2], value: &[u8]) -> Vec<u8> {
+        let mut v = [((tag >> 16) as u16).to_le_bytes(), (tag as u16).to_le_bytes(), *vr].concat();
+        if vr == b"OB" {
+            v.extend([0, 0]);
+            v.extend((value.len() as u32).to_le_bytes());
+        } else {
+            v.extend((value.len() as u16).to_le_bytes());
+        }
+        v.extend(value);
+        v
+    }
+
+    /// The text elements `of`, each padded to an even length.
+    fn text(of: &[(u32, &[u8; 2], &str)]) -> Vec<u8> {
+        of.iter().flat_map(|&(tag, vr, value)| el(tag, vr, format!("{value:0$}", value.len().next_multiple_of(2)).as_bytes())).collect()
+    }
+
+    /// A level of `size` x `size` RGB pixels in one frame, of slide `series`,
+    /// under transfer syntax `syntax`.
+    fn level(series: &str, size: u16, syntax: &str) -> Vec<u8> {
+        let meta = text(&[(0x0002_0002, b"UI", SOP_CLASS_VL_WHOLE_SLIDE), (0x0002_0010, b"UI", syntax)]);
+        let numbers = |of: &[(u32, u16)]| -> Vec<u8> { of.iter().flat_map(|&(tag, value)| el(tag, b"US", &value.to_le_bytes())).collect() };
+        [
+            vec![0; 128],
+            b"DICM".to_vec(),
+            el(0x0002_0000, b"UL", &(meta.len() as u32).to_le_bytes()),
+            meta,
+            text(&[
+                (TAG_IMAGE_TYPE, b"CS", "ORIGINAL\\PRIMARY\\VOLUME\\NONE"),
+                (TAG_SOP_CLASS_UID, b"UI", SOP_CLASS_VL_WHOLE_SLIDE),
+                (TAG_SOP_INSTANCE_UID, b"UI", &format!("{series}.{size}")),
+                (TAG_SERIES_INSTANCE_UID, b"UI", series),
+                (TAG_DIMENSION_ORGANIZATION_TYPE, b"CS", "TILED_FULL"),
+            ]),
+            numbers(&[(TAG_SAMPLES_PER_PIXEL, 3)]),
+            text(&[(TAG_PHOTOMETRIC_INTERPRETATION, b"CS", "RGB"), (TAG_NUMBER_OF_FRAMES, b"IS", "1")]),
+            numbers(&[(TAG_ROWS, size), (TAG_COLUMNS, size), (TAG_BITS_ALLOCATED, 8), (TAG_BITS_STORED, 8)]),
+            el(TAG_TOTAL_PIXEL_MATRIX_COLUMNS, b"UL", &u32::from(size).to_le_bytes()),
+            el(TAG_TOTAL_PIXEL_MATRIX_ROWS, b"UL", &u32::from(size).to_le_bytes()),
+            el(0x7FE0_0010, b"OB", &vec![size as u8; usize::from(size) * usize::from(size) * 3]),
+        ]
+        .concat()
+    }
+
+    const EXPLICIT: &str = "1.2.840.10008.1.2.1";
+
+    /// A folder of its own, gone when the test is.
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(tag: &str, files: &[(&str, Vec<u8>)]) -> Self {
+            let dir = std::env::temp_dir().join(format!("petunia-dicom-series-{tag}-{}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            for (name, bytes) in files {
+                fs::write(dir.join(name), bytes).unwrap();
+            }
+            Folder(dir)
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The widths of the levels `path` opens with, and what was noted.
+    fn opened(path: &Path) -> Result<(Vec<u32>, Vec<String>)> {
+        let scan = crate::Scan::open(path)?.to_scan();
+        let image = scan.default_image().unwrap();
+        let widths = (0..image.level_count()).map(|i| image.level_info(i).unwrap().width).collect();
+        Ok((widths, scan.notes().iter().map(|n| n.message.clone()).collect()))
+    }
+
+    /// A file that only has the ending does not stop a slide from opening, by
+    /// its folder or by one of its files, and is named unless a Mac left it.
+    #[test]
+    fn a_file_that_is_not_dicom_is_left_out_of_a_folder() {
+        let mac = [&[0, 5, 0x16, 7, 0, 2, 0, 0][..], &[0; 4088]].concat();
+        for (tag, stray, noted) in [("mac", ("._base.dcm", mac), false), ("other", ("a.dcm", vec![0; 4096]), true), ("empty", ("a.dcm", Vec::new()), true)] {
+            let files = [("base.dcm", level("1.2", 8, EXPLICIT)), ("half.dcm", level("1.2", 4, EXPLICIT)), stray.clone()];
+            // Two files beside the stray one are probed on several threads,
+            // and one is not.
+            for n in [2, 1] {
+                let dir = Folder::new(&format!("stray-{tag}-{n}"), &[&files[..n], &files[2..]].concat());
+                for path in [dir.0.clone(), dir.0.join("base.dcm")] {
+                    let (widths, notes) = opened(&path).unwrap_or_else(|e| panic!("{tag} {}: {e}", path.display()));
+                    assert_eq!(widths, [8, 4][..n]);
+                    assert_eq!(notes.len(), usize::from(noted), "{notes:?}");
+                    assert!(notes.iter().all(|note| note.contains("a.dcm")), "{notes:?}");
+                }
+                let by_name = opened(&dir.0.join(stray.0)).unwrap_err().to_string();
+                assert!(by_name.contains(stray.0) && by_name.contains("DICOM"), "{by_name}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_folder_without_a_dicom_file_is_an_error() {
+        let dir = Folder::new("none", &[("a.dcm", vec![0; 4096]), ("b.dcm", b"II*\0".to_vec()), ("c.dcm", vec![1; 200])]);
+        let why = opened(&dir.0).unwrap_err().to_string();
+        assert!(why.contains("no VL Whole Slide Microscopy") && why.contains(dir.0.to_str().unwrap()), "{why}");
+    }
+
+    /// An instance cut short may hold a level, so it is not left out, and the
+    /// error names it.
+    #[test]
+    fn a_damaged_instance_still_fails_the_folder() {
+        let mut cut = level("1.2", 4, EXPLICIT);
+        cut.truncate(300);
+        let dir = Folder::new("cut", &[("base.dcm", level("1.2", 8, EXPLICIT)), ("half.dcm", cut)]);
+        for path in [dir.0.clone(), dir.0.join("base.dcm")] {
+            let why = opened(&path).unwrap_err().to_string();
+            assert!(why.contains("half.dcm") && why.contains("truncated"), "{why}");
+        }
+    }
+
+    /// Opening one file probes each file of its folder once, and finds what
+    /// opening the folder finds, in the same order.
+    #[test]
+    fn a_file_opened_by_name_is_probed_once() {
+        let other = level("1.3", 16, EXPLICIT);
+        let dir = Folder::new("once", &[("a.dcm", level("1.2", 8, EXPLICIT)), ("b.dcm", level("1.2", 4, EXPLICIT)), ("c.dcm", other), ("d.dcm", level("1.2", 2, EXPLICIT))]);
+        let uids = |probes: &[SopProbe]| probes.iter().map(|p| p.sop_instance_uid.clone()).collect::<Vec<_>>();
+        petunia_core::concurrency::pin(1, || {
+            let mut whole = probe_dir(&dir.0).unwrap();
+            whole.retain(|p| p.series_instance_uid == "1.2");
+            for name in ["a.dcm", "b.dcm", "d.dcm"] {
+                PROBED.take();
+                let (probes, notes) = probe_beside(&dir.0, &dir.0.join(name)).unwrap();
+                assert_eq!(uids(&probes), uids(&whole), "{name}");
+                assert!(notes.is_empty());
+                let mut probed = PROBED.take();
+                probed.sort();
+                assert_eq!(probed, ["a.dcm", "b.dcm", "c.dcm", "d.dcm"].map(|n| dir.0.join(n)), "{name}");
+            }
+        });
+        // A name the listing passes over opens with the rest of its slide.
+        fs::rename(dir.0.join("a.dcm"), dir.0.join("a")).unwrap();
+        assert_eq!(opened(&dir.0.join("a")).unwrap().0, [8, 4, 2]);
+    }
 
     #[test]
     fn classify_volume_from_third_value() {

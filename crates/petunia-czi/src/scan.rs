@@ -99,7 +99,6 @@ impl PlaneTiles {
             }
         }
         let n_cells = cols * rows;
-        let mut counts = vec![0u32; n_cells];
         let tile_cells = |t: &Tile| -> Option<(usize, usize, usize, usize)> {
             let w = t.w.checked_sub(t.skip_x)?;
             let h = t.h.checked_sub(t.skip_y)?;
@@ -114,6 +113,18 @@ impl PlaneTiles {
             let cy1 = ((y1 / cell_h) as usize).min(rows - 1);
             Some((cx0, cy0, cx1, cy1))
         };
+        // The grid lists a tile in each cell it lies over, a few of them in a
+        // mosaic. Where tiles lie over so many cells that the lists would take
+        // far more memory than the tiles, each read looks through the tiles.
+        let listed: u64 = tiles
+            .iter()
+            .filter_map(tile_cells)
+            .map(|(cx0, cy0, cx1, cy1)| ((cx1 - cx0 + 1) * (cy1 - cy0 + 1)) as u64)
+            .sum();
+        if listed > (64 * tiles.len() as u64).min(u64::from(u32::MAX)) {
+            return PlaneTiles { tiles, grid: None };
+        }
+        let mut counts = vec![0u32; n_cells];
         for t in &tiles {
             if let Some((cx0, cy0, cx1, cy1)) = tile_cells(t) {
                 for cy in cy0..=cy1 {
@@ -863,6 +874,30 @@ mod tests {
         assert_eq!(place(-1, 4), (0, 1));
         assert_eq!(place(-512, 8), (0, 64));
         assert_eq!(place(-512, 1), (0, 512));
+    }
+
+    /// A grid lists a tile once per cell it lies over, so tiles as wide as the
+    /// level would fill every cell of it. Such a plane keeps no grid, and its
+    /// reads find the same tiles.
+    #[test]
+    fn tiles_that_cover_the_level_make_no_grid() {
+        use super::{LevelRect, PlaneTiles, Tile};
+
+        let side = 1 << 20;
+        let tile = |entry: usize, px, py, size| Tile { entry, px, py, skip_x: 0, skip_y: 0, w: size, h: size };
+        // The first tile sets the size of a cell.
+        let mut tiles = vec![tile(0, 0, 0, 4096)];
+        tiles.extend((1..200).map(|i| tile(i, i as u32, 0, side)));
+        let plane = PlaneTiles::build(tiles, side, side);
+        assert!(plane.grid.is_none());
+        let mut jobs = Vec::new();
+        plane.query(LevelRect::new(100, 9000, 164, 9064), 0, &mut jobs);
+        let found: Vec<usize> = jobs.iter().map(|j| j.unit).collect();
+        assert_eq!(found, (1..164).collect::<Vec<_>>());
+
+        // Tiles over a cell or a few each keep it.
+        let mosaic = (0..200).map(|i| tile(i, (i as u32 % 20) * 3700, (i as u32 / 20) * 3700, 4096)).collect();
+        assert!(PlaneTiles::build(mosaic, 80_000, 40_000).grid.is_some());
     }
 
     #[test]

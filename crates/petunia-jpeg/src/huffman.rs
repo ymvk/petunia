@@ -22,7 +22,9 @@
 //! spans leave out.
 
 use std::cell::RefCell;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+
+use petunia_kernels::wait::OnceValue;
 
 use crate::Error;
 use crate::bits::Window;
@@ -88,7 +90,7 @@ pub(crate) struct HuffTable {
     /// The lookups only the sequential decoder reads, built the first time it
     /// asks for them (see [`HuffTable::sequential`]). A progressive frame
     /// brings a table for almost every scan and never reads them.
-    sequential: OnceLock<Sequential>,
+    sequential: OnceValue<Sequential>,
     /// Whether this is an AC table.
     ac: bool,
     /// Largest code of each length, or -1 when the length has none.
@@ -155,7 +157,7 @@ impl HuffTable {
             code <<= 1;
         }
         let fast_ac = ac.then(|| fast_entries(counts, &values));
-        Ok(HuffTable { lut, fast_ac, sequential: OnceLock::new(), ac, maxcode, offset, values })
+        Ok(HuffTable { lut, fast_ac, sequential: OnceValue::new(), ac, maxcode, offset, values })
     }
 
     /// The sequential decoder's lookups, built on the first call.

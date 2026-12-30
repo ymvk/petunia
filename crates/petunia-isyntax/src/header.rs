@@ -544,10 +544,11 @@ fn decode_barcode(raw: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn doc(version: &str, x: &str, y: &str) -> Vec<u8> {
+    /// A slide's header, of a WSI without a block index and a label.
+    pub(crate) fn doc(version: &str, x: &str, y: &str) -> Vec<u8> {
         let s = format!(
             r#"<DataObject ObjectType="DPUfsImport">
 <Attribute Name="PIM_DP_UFS_INTERFACE_VERSION" PMSVR="IString">{version}</Attribute>

@@ -240,7 +240,7 @@ fn metadata_alone(source: &dyn Source) -> Result<Option<String>> {
 
 /// The metadata in the file `name` of `dir`, an OME-XML file or an OME-TIFF.
 fn elsewhere(dir: &Path, name: &str) -> Result<(OmeMetadata, Home, PathBuf)> {
-    let path: PathBuf = planes::sibling(dir, name).ok_or_else(|| Error::InvalidFormat("it is not there".into()))?;
+    let path: PathBuf = petunia_core::source::sibling(dir, name).ok_or_else(|| Error::InvalidFormat("it is not there".into()))?;
     let source = petunia_core::source::open_file(&path)?;
     let (ome, home) = match tiff_or_metadata(&source)? {
         Stored::Metadata(text) => (ome_xml::parse(&text)?, Home::MetadataOnly),
@@ -625,6 +625,15 @@ impl LevelBackend for Level {
         let pages = self.pages(plane, e0, e1)?;
         petunia_tiff::read_pages_into(&pages.iter().map(Deref::deref).collect::<Vec<_>>(), s, within, rect, layout, out)
     }
+
+    fn prefetch(&self, tiles: &[(u32, u32)], sel: petunia_core::Selection) {
+        for e in sel.c.0 / self.samples..sel.c.1.div_ceil(self.samples) {
+            // A page that is not there is the read's error to give.
+            if let Ok(page) = self.page(sel.plane, e) {
+                page.prefetch_tiles(tiles);
+            }
+        }
+    }
 }
 
 impl Level {
@@ -872,5 +881,76 @@ mod tests {
         assert_eq!(role_for(1, Some("Scene #2")), ImageRole::Pyramid);
         assert_eq!(role_for(1, None), ImageRole::Pyramid);
         assert_eq!(role_for(4, Some("A1 field 0")), ImageRole::Pyramid);
+    }
+
+    /// A source that is not local, and keeps the ranges it is told of.
+    struct Far {
+        bytes: Vec<u8>,
+        told: std::sync::Mutex<Vec<std::ops::Range<u64>>>,
+    }
+
+    impl petunia_core::Source for Far {
+        fn len(&self) -> u64 {
+            self.bytes.len() as u64
+        }
+
+        fn range(&self, offset: u64, len: usize) -> Result<std::borrow::Cow<'_, [u8]>> {
+            Ok(self.bytes[offset as usize..][..len].into())
+        }
+
+        fn is_local(&self) -> bool {
+            false
+        }
+
+        fn prefetch(&self, ranges: &[std::ops::Range<u64>]) {
+            self.told.lock().unwrap().extend_from_slice(ranges);
+        }
+    }
+
+    /// `n` pages of 8 x 8 grey pixels in four tiles, those of page `p` from
+    /// [`tile`]`(p, 0)` on.
+    fn pages(n: u32) -> (Arc<Far>, Vec<InnerLevel>) {
+        let mut bytes = b"II*\0\x08\0\0\0".to_vec();
+        for p in 0..n {
+            let at = 8 + 512 * p;
+            let entries = [(256, 1, 8), (257, 1, 8), (258, 1, 8), (262, 1, 1), (322, 1, 4), (323, 1, 4), (324, 4, at + 128), (325, 4, at + 144)];
+            bytes.extend(8u16.to_le_bytes());
+            for (tag, count, value) in entries {
+                bytes.extend([u16::to_le_bytes(tag), 4u16.to_le_bytes()].concat());
+                bytes.extend([u32::to_le_bytes(count), value.to_le_bytes()].concat());
+            }
+            bytes.extend(if p + 1 < n { at + 512 } else { 0 }.to_le_bytes());
+            bytes.resize(at as usize + 128, 0);
+            bytes.extend((0..4).flat_map(|i| (tile(p, i).start as u32).to_le_bytes()));
+            bytes.extend([16u32; 4].iter().flat_map(|v| v.to_le_bytes()));
+            bytes.resize(at as usize + 512, 0);
+        }
+        let far = Arc::new(Far { bytes, told: Default::default() });
+        let source: Arc<dyn petunia_core::Source> = Arc::clone(&far) as _;
+        let (reader, ifds) = petunia_tiff::TiffReader::from_source(Arc::clone(&source)).unwrap();
+        let levels = ifds.iter().map(|ifd| InnerLevel::from_ifd(Arc::clone(&source), &reader, ifd).unwrap()).collect();
+        (far, levels)
+    }
+
+    /// Where tile `i` of page `p` is.
+    fn tile(p: u32, i: u32) -> std::ops::Range<u64> {
+        let at = u64::from(8 + 512 * p + 192 + 16 * i);
+        at..at + 16
+    }
+
+    /// A walk over a slide that is far away says which tiles it will read, of
+    /// the plane and the channels it reads.
+    #[test]
+    fn a_walk_says_which_tiles_of_its_pages_come_next() {
+        let (far, planes) = pages(4);
+        let axes = build_axes(2, 2, 1, DimensionOrder::XYZCT);
+        let info = LevelInfo { axes, ..planes[0].info.clone() };
+        let lookup = PlaneLookup { size_z: 2, size_c: 2, size_t: 1, dimension_order: DimensionOrder::XYZCT };
+        let level = Level { pages: Pages::InOrder(planes, lookup), info, samples: 1 };
+        for (z, c, on) in [(0, (0, 2), vec![0, 2]), (1, (0, 2), vec![1, 3]), (1, (1, 2), vec![3])] {
+            level.prefetch(&[(1, 0), (0, 1)], petunia_core::Selection { plane: Plane { z, ..Plane::ZERO }, c });
+            let want: Vec<_> = on.iter().flat_map(|&p| [tile(p, 1), tile(p, 2)]).collect();
+            assert_eq!(std::mem::take(&mut *far.told.lock().unwrap()), want, "plane {z}, channels {c:?}");
+        }
     }
 }

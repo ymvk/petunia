@@ -178,6 +178,17 @@ pub fn inflate_zlib(input: &[u8]) -> Result<Vec<u8>> {
     decode_vec(input, input.len().saturating_mul(4), Wrap::Zlib)
 }
 
+/// [`inflate_zlib`], refusing a stream that holds more than `limit` bytes, for
+/// a value whose size a file does not state but no real one passes.
+///
+/// # Errors
+///
+/// [`Error::Decode`] when the stream is malformed, fails its checksum or holds
+/// more than `limit` bytes.
+pub fn inflate_zlib_within(input: &[u8], limit: usize) -> Result<Vec<u8>> {
+    decode_vec_within(input, input.len().saturating_mul(4).min(limit), Wrap::Zlib, limit)
+}
+
 /// Inflate a raw, headerless DEFLATE stream.
 ///
 /// # Errors
@@ -260,14 +271,20 @@ pub fn compress_zlib(input: &[u8], level: u8) -> Vec<u8> {
 /// Deflate into a zlib-wrapped stream appended directly onto `out`, with
 /// `level` in `0..=10`.
 pub fn compress_zlib_into(input: &[u8], level: u8, out: &mut Vec<u8>) {
+    compress_zlib_to(input, level, |piece| out.extend_from_slice(piece));
+}
+
+/// Deflate into a zlib-wrapped stream handed to `put` piece by piece, with
+/// `level` in `0..=10`.
+pub(crate) fn compress_zlib_to(input: &[u8], level: u8, mut put: impl FnMut(&[u8])) {
     use miniz_oxide::deflate::core::{
         CompressorOxide, TDEFLFlush, compress_to_output, create_comp_flags_from_zip_params,
         deflate_flags::TDEFL_WRITE_ZLIB_HEADER,
     };
     let flags = create_comp_flags_from_zip_params(i32::from(level.min(10)), 15, 0) | TDEFL_WRITE_ZLIB_HEADER;
     let mut c = CompressorOxide::new(flags);
-    compress_to_output(&mut c, input, TDEFLFlush::Finish, |chunk| {
-        out.extend_from_slice(chunk);
+    compress_to_output(&mut c, input, TDEFLFlush::Finish, |piece| {
+        put(piece);
         true
     });
 }
@@ -299,6 +316,10 @@ mod tests {
         assert_eq!(decode_vec_within(&comp, data.len(), Wrap::Zlib, 1 << 20).unwrap().len(), data.len());
         // A stated size of exabytes is cut to what the stream could hold.
         assert_eq!(inflate_zlib_sized(&comp, usize::MAX >> 1).unwrap().len(), data.len());
+        // The public form holds to its limit from the first buffer on.
+        assert_eq!(inflate_zlib_within(&comp, data.len()).unwrap().len(), data.len());
+        assert!(inflate_zlib_within(&comp, data.len() - 1).is_err());
+        assert!(inflate_zlib_within(&comp, comp.len()).is_err(), "a limit under the starting size");
         // Every stream is within the 1032-fold bound the cut relies on.
         assert!(data.len() <= comp.len() * 1032 + 4096);
     }

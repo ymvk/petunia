@@ -106,7 +106,7 @@ impl Writer for ImageWriter {
         let axes = image.desc().axes;
         let (t, z, c) = (axes.t.size.max(1), axes.z.size.max(1), axes.c.size.max(1));
         let refuse = |reason: String| Error::InvalidOperation { operation: "write", reason };
-        if self.format != ImageFormat::Tiff && t * z > 1 {
+        if self.format != ImageFormat::Tiff && (t > 1 || z > 1) {
             return Err(refuse(format!(
                 "a {fmt} holds one plane, and this image has {t} timepoint(s) and {z} focal plane(s); \
                  write a TIFF, OME-TIFF or Zarr, or read one plane first"
@@ -166,6 +166,34 @@ impl Writer for ImageWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 65536 timepoints of 65536 planes, whose product is zero in 32 bits,
+    /// are refused as any two planes are. The store holds no chunk, so it
+    /// takes no room.
+    #[cfg(feature = "ome-zarr")]
+    #[test]
+    fn a_picture_refuses_a_stack_of_any_size() {
+        let dir = std::env::temp_dir().join(format!("petunia-many-planes-{}.ome.zarr", std::process::id()));
+        std::fs::create_dir_all(dir.join("0")).unwrap();
+        for (planes, png) in [([65536, 65536], false), ([1, 2], false), ([1, 1], true)] {
+            let [t, z] = planes;
+            std::fs::write(dir.join("zarr.json"), r#"{"zarr_format": 3, "node_type": "group", "attributes": {"ome": {
+                "version": "0.5", "multiscales": [{"axes": [{"name": "t", "type": "time"}, {"name": "z", "type": "space"},
+                {"name": "y", "type": "space"}, {"name": "x", "type": "space"}], "datasets": [{"path": "0",
+                "coordinateTransformations": [{"type": "scale", "scale": [1, 1, 1, 1]}]}]}]}}}"#).unwrap();
+            std::fs::write(dir.join("0/zarr.json"), format!(r#"{{"zarr_format": 3, "node_type": "array",
+                "shape": [{t}, {z}, 8, 8], "data_type": "uint8", "fill_value": 0,
+                "chunk_grid": {{"name": "regular", "configuration": {{"chunk_shape": [1, 1, 8, 8]}}}},
+                "chunk_key_encoding": {{"name": "default"}}, "codecs": [{{"name": "bytes"}}]}}"#)).unwrap();
+            let src = crate::open(&dir).unwrap();
+            let done = ImageWriter::new(ImageFormat::Png).write(&src, &dir.join("a.png"), &WriteOptions::default());
+            match done {
+                Ok(_) => assert!(png, "{planes:?}"),
+                Err(e) => assert!(!png && e.to_string().contains("holds one plane"), "{planes:?}: {e}"),
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn the_extension_picks_the_format() {

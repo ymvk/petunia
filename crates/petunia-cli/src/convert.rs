@@ -417,8 +417,13 @@ fn open_label_masks(args: &[String]) -> Result<Vec<LabelSpec>, Box<dyn std::erro
 fn open_source(
     input: &str,
 ) -> Result<(petunia::Scan, Vec<LabelSpec>), Box<dyn std::error::Error>> {
-    let is_local_ome_zarr = !crate::input::looks_like_url(input)
-        && matches!(petunia::Backend::detect(input), Ok(petunia::Backend::OmeZarr));
+    let is_url = crate::input::looks_like_url(input);
+    #[cfg(feature = "remote")]
+    if is_url {
+        let (scan, labels) = petunia::open_remote_labelled(input, &petunia::OpenOptions::resilient())?;
+        return Ok((crate::input::reported(scan), labels));
+    }
+    let is_local_ome_zarr = !is_url && matches!(petunia::Backend::detect(input), Ok(petunia::Backend::OmeZarr));
     if is_local_ome_zarr {
         let src = petunia::ome_zarr::Scan::open(input)?;
         let labels = src.label_specs();

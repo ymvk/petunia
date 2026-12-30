@@ -190,7 +190,16 @@ impl Scan {
         }
 
         let manifest = parse_manifest_file(&slidedat)?;
-        let index_path = companion_dir.join(&manifest.hierarchical.index_file);
+        let index_name = &manifest.hierarchical.index_file;
+        let index_path = petunia_core::source::sibling(&companion_dir, index_name).ok_or_else(|| {
+            Error::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!(
+                    "MIRAX Slidedat.ini: INDEXFILE names {index_name:?}, which is not a file in {}",
+                    companion_dir.display()
+                ),
+            ))
+        })?;
         // Mapped rather than read, since each level walks its record's pages
         // again when it is first read.
         let index_file = Arc::new(MmapSource::open(&index_path)?);
@@ -565,4 +574,107 @@ fn build_properties(manifest: &Manifest) -> Metadata {
         }
     }
     p
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A folder of its own, gone when the test is.
+    struct Folder(PathBuf);
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A data file of one uncompressed 4 x 4 image, every sample of it `value`.
+    fn data(value: u8) -> Vec<u8> {
+        let mut out = vec![0; crate::data_files::DATA_FILE_HEADER_LEN];
+        out.extend(b"BM");
+        for (len, field) in [(4, 54 + 48), (4, 0), (4, 54), (4, 40), (4, 4), (4, 4), (2, 1), (2, 24), (24, 0u32)] {
+            let mut field = field.to_le_bytes().to_vec();
+            field.resize(len.max(4), 0);
+            out.extend(&field[..len]);
+        }
+        out.extend([value; 48]);
+        out
+    }
+
+    /// The index of a slide whose one level is the one image of [`data`].
+    fn index() -> Vec<u8> {
+        let mut out = vec![0; 45];
+        out[..5].copy_from_slice(b"01.02");
+        let mut put = |at: usize, value: u32| {
+            out.resize(out.len().max(at + 4), 0);
+            out[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        // The roots, the record of the level, and its page of one entry.
+        for (at, value) in [(37, 64), (41, 72), (64, 80), (72, 0), (80, 1), (84, 0)] {
+            put(at, value);
+        }
+        for (i, value) in [0, crate::data_files::DATA_FILE_HEADER_LEN as u32, 54 + 48, 0].into_iter().enumerate() {
+            put(88 + 4 * i, value);
+        }
+        out
+    }
+
+    /// Open the slide in `dir` whose manifest names its data file `data` and
+    /// its index `index`, and return the first sample of its pixels.
+    fn first_sample(dir: &Path, data: &str, index: &str) -> Result<u8> {
+        let ini = format!(
+            "[GENERAL]\nIMAGENUMBER_X = 1\nIMAGENUMBER_Y = 1\nCameraImageDivisionsPerSide = 1\n\
+             [HIERARCHICAL]\nINDEXFILE = {index}\nPAGEELEMENTCOUNT = 1\nHIER_COUNT = 1\nNONHIER_COUNT = 0\n\
+             HIER_0_NAME = Slide zoom level\nHIER_0_COUNT = 1\nHIER_0_SECTION = LAYER_0_SECTION\n\
+             HIER_0_VAL_0_SECTION = LAYER_0_LEVEL_0_SECTION\n\
+             [DATAFILE]\nFILE_COUNT = 1\nFILE_0 = {data}\n\
+             [LAYER_0_LEVEL_0_SECTION]\nDIGITIZER_WIDTH = 4\nDIGITIZER_HEIGHT = 4\nIMAGE_FORMAT = BMP24\n\
+             IMAGE_CONCAT_FACTOR = 0\n"
+        );
+        std::fs::write(dir.join("slide").join(SLIDEDAT_INI), ini).unwrap();
+        let scan = Scan::open(dir.join("slide.mrxs"))?.to_scan();
+        Ok(scan.read(petunia_core::Region::all())?.as_slice()[0])
+    }
+
+    /// A slide's manifest names its files, and only the ones in the slide's
+    /// folder are read, by whatever path it spells.
+    #[test]
+    fn a_manifest_reaches_no_file_outside_the_slides_folder() {
+        let dir = Folder(std::env::temp_dir().join(format!("petunia-mrxs-names-{}", std::process::id())));
+        let (slide, outside) = (dir.0.join("slide"), dir.0.join("outside"));
+        std::fs::create_dir_all(slide.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        for (path, bytes) in [
+            (dir.0.join("slide.mrxs"), Vec::new()),
+            (slide.join("Index.dat"), index()),
+            (slide.join("Data0000.dat"), data(10)),
+            (slide.join("sub/Data0001.dat"), data(20)),
+            (outside.join("Data0000.dat"), data(99)),
+            (outside.join("Secret.dat"), data(99)),
+            (outside.join("Other.dat"), index()),
+        ] {
+            std::fs::write(path, bytes).unwrap();
+        }
+        let there = |name: &str| outside.join(name).to_str().unwrap().to_owned();
+
+        assert_eq!(first_sample(&dir.0, "Data0000.dat", "Index.dat").unwrap(), 10);
+        for name in ["sub/Data0001.dat", "sub\\Data0001.dat"] {
+            assert_eq!(first_sample(&dir.0, name, "Index.dat").unwrap(), 20, "{name}");
+        }
+        // A path of the computer that wrote the slide means its own copy.
+        for name in [there("Data0000.dat"), "../outside/Data0000.dat".into(), "C:\\scans\\slide\\Data0000.dat".into()] {
+            assert_eq!(first_sample(&dir.0, &name, "Index.dat").unwrap(), 10, "{name}");
+        }
+        for name in [there("Secret.dat"), "../outside/Secret.dat".into(), "..\\outside\\Secret.dat".into(), "Data0007.dat".into()] {
+            let why = first_sample(&dir.0, &name, "Index.dat").unwrap_err().to_string();
+            assert!(why.contains(name.rsplit(['/', '\\']).next().unwrap()), "{why}");
+        }
+        for name in [there("Other.dat"), "../outside/Other.dat".into(), "Index2.dat".into()] {
+            let why = first_sample(&dir.0, "Data0000.dat", &name).unwrap_err();
+            assert!(matches!(&why, Error::Io(e) if e.kind() == std::io::ErrorKind::NotFound), "{why}");
+            let why = why.to_string();
+            assert!(why.contains("INDEXFILE") && why.contains(&format!("{name:?}")), "{why}");
+        }
+    }
 }

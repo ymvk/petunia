@@ -92,7 +92,9 @@ pub fn encode_into(input: &[u8], level: i32, checksum: bool, out: &mut Vec<u8>) 
             // Matched even when run-length coded, so later blocks find it.
             m.block(input, start, end, &mut seqs, &mut lits);
         }
-        if src.len() > 1 && src.iter().all(|&b| b == src[0]) {
+        // Bytes that each equal the one before are all the same, and comparing
+        // the block with itself one byte on is one call to `memcmp`.
+        if src.len() > 1 && src[1..] == src[..src.len() - 1] {
             m.rep = rep;
             out.extend_from_slice(&header(1, src.len())[..3]);
             out.push(src[0]);
@@ -165,6 +167,27 @@ mod tests {
                         let back = crate::decode_to_vec(&f, usize::MAX).unwrap_or_else(|e| panic!("n {n} shape {k} level {level}: {e:?}"));
                         assert!(back == data, "n {n} shape {k} level {level}: decoded differs");
                     }
+                }
+            }
+        }
+    }
+
+    /// A block of one byte is run-length coded at every level, whatever its
+    /// length, and one that differs in a single byte, wherever, is not.
+    #[test]
+    fn only_a_block_of_one_byte_is_run_length_coded() {
+        for level in LEVELS.step_by(if cfg!(miri) { 10 } else { 1 }) {
+            for n in [2usize, 3, 15, 16, 17, 1000, if cfg!(miri) { 2000 } else { BLOCK }] {
+                let frame = encode(&vec![9; n], level, false);
+                // The last block's header, its type in bits 1 and 2 and its
+                // decoded size above, and then the byte.
+                let header = (1 | 1 << 1 | (n as u32) << 3).to_le_bytes();
+                assert_eq!(frame[frame.len() - 4..], [header[0], header[1], header[2], 9], "{n} bytes at level {level}");
+                assert_eq!(crate::decode_to_vec(&frame, BLOCK).unwrap(), vec![9; n]);
+                for at in [0, 1, n / 2, n - 1] {
+                    let mut data = vec![9; n];
+                    data[at] = 8;
+                    assert_eq!(crate::decode_to_vec(&encode(&data, level, false), BLOCK).unwrap(), data, "{n} bytes, {at} differs");
                 }
             }
         }

@@ -30,6 +30,27 @@ use crate::unstuffed::{self, ReadHead, Interval, Tables};
 use crate::simd::Quantiser;
 use crate::{Error, idct, reduce, simd, upsample};
 
+/// Room on the stack for a block of coefficients that starts a cache line.
+///
+/// Vector loads that straddle two lines cost a few percent of a decode. Where
+/// a plain local lies depends on the depth of the stack, and on a thread of a
+/// pool also on the size of the program's thread-local storage. A local of an
+/// aligned type would have the whole frame realigned, which costs the decode
+/// loop a register.
+pub(crate) struct Room([i32; 65 + 15]);
+
+impl Room {
+    pub(crate) fn new() -> Self {
+        Room([0; 65 + 15])
+    }
+
+    /// The block, of up to 65 coefficients, all zero at first.
+    pub(crate) fn block<const N: usize>(&mut self) -> &mut [i32; N] {
+        let at = self.0.as_ptr().align_offset(64).min(15);
+        self.0[at..].first_chunk_mut().expect("65 entries past any offset")
+    }
+}
+
 /// Maximum capacity of one recycled MCU-strip buffer kept per thread.
 const POOL_MAX_BUF: usize = 1 << 20;
 /// Maximum number of MCU-strip buffers kept per thread.
@@ -815,7 +836,8 @@ impl<'a> Sequential<'a> {
     /// what a restart interval leaves unread.
     #[inline(always)]
     fn run_rows_lenient(&mut self, sink: &mut Sink<'_>) -> Result<(), Error> {
-        let mut coef = [0i32; 65];
+        let mut coef_room = Room::new();
+        let coef = coef_room.block::<65>();
         let first = self.planes.first_mcu_row(sink.y0);
         let (mut iv, mut cur) = Interval::new(self.data, self.entropy, self.blocks, take_buf(0));
         // MCUs before the next restart marker.
@@ -845,7 +867,7 @@ impl<'a> Sequential<'a> {
                     left -= 1;
                 }
                 cur = iv.ready(cur);
-                result = self.mcu_lenient(&mut cur, iv.bytes(), my, mx, my >= first, &mut coef, &starts);
+                result = self.mcu_lenient(&mut cur, iv.bytes(), my, mx, my >= first, coef, &starts);
                 if result.is_err() {
                     break;
                 }
@@ -865,7 +887,8 @@ impl<'a> Sequential<'a> {
 
     #[inline(always)]
     fn run_rows(&mut self, sink: &mut Sink<'_>) -> Result<(), Error> {
-        let mut coef = [0i32; 64];
+        let mut coef_room = Room::new();
+        let coef = coef_room.block::<64>();
         let mut done = 0usize;
         let first = self.planes.first_mcu_row(sink.y0);
         for my in 0..self.planes.mcu_rows_for(sink.y1) {
@@ -875,7 +898,7 @@ impl<'a> Sequential<'a> {
                     result = self.restart_interval();
                 }
                 if result.is_ok() {
-                    result = self.mcu(my, mx, my >= first, &mut coef);
+                    result = self.mcu(my, mx, my >= first, coef);
                 }
                 if result.is_err() {
                     break;
@@ -933,8 +956,10 @@ impl<'a> Sequential<'a> {
         }
         let (lo, hi) = self.planes.mcu_cols(&self.factors);
         let (k0, k1) = (lo / ri, hi.div_ceil(ri));
-        let mut coef = [0i32; 64];
-        let mut lenient_coef = [0i32; 65];
+        let mut coef_room = Room::new();
+        let coef = coef_room.block::<64>();
+        let mut lenient_coef_room = Room::new();
+        let lenient_coef = lenient_coef_room.block::<65>();
         let mut spare = Vec::new();
         let first = self.planes.first_mcu_row(sink.y0);
         self.planes.start_at(first);
@@ -963,7 +988,7 @@ impl<'a> Sequential<'a> {
                             c.pred = 0;
                         }
                         for mx in k * ri..(k + 1) * ri {
-                            self.mcu_ready(ready, my, mx, true, &mut lenient_coef, &[]);
+                            self.mcu_ready(ready, my, mx, true, lenient_coef, &[]);
                         }
                         continue;
                     }
@@ -982,7 +1007,7 @@ impl<'a> Sequential<'a> {
                     }
                     for mx in k * ri..(k + 1) * ri {
                         cur = iv.ready(cur);
-                        if let Err(e) = self.mcu_lenient(&mut cur, iv.bytes(), my, mx, true, &mut lenient_coef, &[]) {
+                        if let Err(e) = self.mcu_lenient(&mut cur, iv.bytes(), my, mx, true, lenient_coef, &[]) {
                             return self.fail(e, sink);
                         }
                     }
@@ -997,7 +1022,7 @@ impl<'a> Sequential<'a> {
                     c.pred = 0;
                 }
                 for mx in k * ri..(k + 1) * ri {
-                    if let Err(e) = self.mcu(my, mx, true, &mut coef) {
+                    if let Err(e) = self.mcu(my, mx, true, coef) {
                         return self.fail(e, sink);
                     }
                 }
@@ -1160,7 +1185,8 @@ impl Sequential<'_> {
     /// [`Sequential::run_rows_lenient`] with its blocks from `ready`, but for
     /// those the lanes leave.
     fn run_rows_lanes(&mut self, ready: &mut Ready, sink: &mut Sink<'_>) -> Result<(), Error> {
-        let mut coef = [0i32; 65];
+        let mut coef_room = Room::new();
+        let coef = coef_room.block::<65>();
         let first = self.planes.first_mcu_row(sink.y0);
         let rows = self.planes.mcu_rows_for(sink.y1);
         let (mut iv, mut cur) = Interval::new(self.data, self.entropy, self.blocks, take_buf(0));
@@ -1243,14 +1269,14 @@ impl Sequential<'_> {
                 left = left.saturating_sub(1);
                 mcus -= 1;
                 if ready.lanes.ready() {
-                    self.mcu_ready(ready, my, mx, my >= first, &mut coef, &starts);
+                    self.mcu_ready(ready, my, mx, my >= first, coef, &starts);
                     if !short && !ready.lanes.ready() {
                         cur = ReadHead::at(iv.bytes(), ready.lanes.end());
                     }
                     continue;
                 }
                 cur = iv.ready(cur);
-                result = self.mcu_lenient(&mut cur, iv.bytes(), my, mx, my >= first, &mut coef, &starts);
+                result = self.mcu_lenient(&mut cur, iv.bytes(), my, mx, my >= first, coef, &starts);
                 if result.is_err() {
                     break;
                 }

@@ -169,6 +169,19 @@ impl Pyramid {
         let overlap_x0 = s0.overlap_x.unwrap_or(0.0) * f64::from(level_0_image_concat);
         let overlap_y0 = s0.overlap_y.unwrap_or(0.0) * f64::from(level_0_image_concat);
 
+        // A file may state billions of images, and the extent below adds them
+        // up one by one, so a size past what a level can have is refused from
+        // an estimate first.
+        for (key, images, image, overlap) in
+            [("IMAGENUMBER_X", images_x, image_w0, overlap_x0), ("IMAGENUMBER_Y", images_y, image_h0, overlap_y0)]
+        {
+            let overlaps = f64::from((images - 1) / divisions);
+            let size = (f64::from(images) * f64::from(image) - overlaps * overlap) / f64::from(level_0_image_concat);
+            if size > f64::from(u32::MAX) + 1.0 {
+                return Err(too_large(key, images, size));
+            }
+        }
+
         let base_w = base_extent(images_x, divisions, image_w0 as f64, overlap_x0);
         let base_h = base_extent(images_y, divisions, image_h0 as f64, overlap_y0);
         if base_w <= 0 || base_h <= 0 {
@@ -232,6 +245,11 @@ impl Pyramid {
 
             let width = base_w as u64 / image_concat as u64;
             let height = base_h as u64 / image_concat as u64;
+            for (key, images, size) in [("IMAGENUMBER_X", images_x, width), ("IMAGENUMBER_Y", images_y, height)] {
+                if u32::try_from(size).is_err() {
+                    return Err(too_large(key, images, size as f64));
+                }
+            }
             let downsample = image_concat as f64 / level_0_image_concat as f64;
 
             levels.push(PyramidLevel {
@@ -296,6 +314,13 @@ fn require_u32(v: Option<u32>, section: &str, key: &str) -> Result<u32> {
         )));
     }
     Ok(v)
+}
+
+fn too_large(key: &str, images: u32, size: f64) -> Error {
+    Error::InvalidFormat(format!(
+        "MIRAX [GENERAL] {key}={images} makes the slide {size:.0} pixels long, and a level has at most {}",
+        u32::MAX
+    ))
 }
 
 fn missing(section: &str, key: &str) -> Error {
@@ -376,6 +401,32 @@ mod tests {
         assert_eq!(p.levels[0].downsample, 1.0);
         assert_eq!((p.levels[1].width, p.levels[1].height), (109_240 / 32, 220_696 / 32));
         assert_eq!(p.levels[1].downsample, 2.0);
+    }
+
+    /// A level's size is a `u32`, so a slide that states more is refused rather
+    /// than opened at what is left of the number, and before its images are
+    /// added up.
+    #[test]
+    fn a_slide_past_the_largest_size_is_refused() {
+        let pyramid = |down: u32, height: u32, concat: u32| {
+            let ini = format!(
+                "[GENERAL]\nIMAGENUMBER_X = 4\nIMAGENUMBER_Y = {down}\nCameraImageDivisionsPerSide = 4\n\
+                 [HIERARCHICAL]\nINDEXFILE = Index.dat\nPAGEELEMENTCOUNT = 128\nHIER_COUNT = 1\n\
+                 NONHIER_COUNT = 0\nHIER_0_NAME = Slide zoom level\nHIER_0_COUNT = 1\n\
+                 HIER_0_SECTION = LAYER_0_SECTION\nHIER_0_VAL_0_SECTION = LAYER_0_LEVEL_0_SECTION\n\
+                 [DATAFILE]\nFILE_COUNT = 1\nFILE_0 = Data0000.dat\n\
+                 [LAYER_0_LEVEL_0_SECTION]\nDIGITIZER_WIDTH = 256\nDIGITIZER_HEIGHT = {height}\n\
+                 IMAGE_FORMAT = JPEG\nIMAGE_CONCAT_FACTOR = {concat}\n"
+            );
+            Pyramid::from_manifest(&crate::manifest::parse(&ini).expect("parse"))
+        };
+        // 65,537 x 65,535 is the largest `u32`.
+        assert_eq!(pyramid(65_535, 65_537, 0).unwrap().levels[0].height, u64::from(u32::MAX));
+        assert_eq!(pyramid(65_536, 65_536, 1).unwrap().levels[0].height, 1 << 31);
+        for (down, height) in [(65_536, 65_536), (1 << 30, 256), (u32::MAX, 65_536)] {
+            let why = pyramid(down, height, 0).unwrap_err().to_string();
+            assert!(why.contains(&format!("IMAGENUMBER_Y={down}")), "{why}");
+        }
     }
 
     #[test]

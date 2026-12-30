@@ -160,6 +160,10 @@ const TAG_ITEM_DELIMITATION: Tag = 0xFFFE_E00D;
 const TAG_SEQ_DELIMITATION: Tag = 0xFFFE_E0DD;
 const UNDEFINED_LENGTH: u32 = 0xFFFF_FFFF;
 
+/// The most sequences read one inside another. A slide nests a handful, and a
+/// file may claim any number, each of them a call deeper on the stack.
+const MAX_NESTING: u32 = 64;
+
 /// One parsed DICOM file, holding its file-meta block, the main dataset, and a
 /// borrowed view of the source bytes so encapsulated frame ranges slice
 /// cheaply.
@@ -231,6 +235,20 @@ pub(crate) fn parse_in_place(bytes: &[u8]) -> Result<DicomFile<'_>> {
     Ok(parse_from(cursor, &mut 0)?.0)
 }
 
+/// Whether `source` has the bytes every DICOM file has after its preamble.
+///
+/// # Errors
+///
+/// When the source fails to read them.
+pub(crate) fn has_magic(source: &dyn Source) -> Result<bool> {
+    let mut magic = [0; 4];
+    if source.len() < 132 {
+        return Ok(false);
+    }
+    source.read_at(128, &mut magic)?;
+    Ok(magic == *b"DICM")
+}
+
 /// The SOP class of the DICOM file in `source`, from its file-meta block, or
 /// `None` when it is not a DICOM file or its block is not at its start.
 pub(crate) fn media_storage_class(source: &dyn Source) -> Option<String> {
@@ -294,7 +312,10 @@ fn parse_head(source: &dyn Source, keep: Option<&'static [Tag]>, first: usize) -
             Ok((f, false)) if n == len => {
                 return Ok((DicomFile { meta: f.meta, dataset: f.dataset, transfer_syntax: f.transfer_syntax, source: &[] }, n));
             }
-            Err(e) if n == len => return Err(e),
+            // Only a parse that ran out of bytes gets further with more of
+            // them. Any other error is the file's, as when it is not DICOM,
+            // and reading on would hold all of it to say the same.
+            Err(e) if n == len || need <= head.len() => return Err(e),
             // At least the value the parse ran out in, such as a profile
             // larger than the prefix, and some of what follows it.
             _ => n = need.saturating_add(HEAD_PREFIX).max(n.saturating_mul(4)).min(len),
@@ -614,10 +635,10 @@ fn read_value(
     // not keep.
     if vr == Vr::SQ {
         if cursor.keep.is_some_and(|keep| !keep.contains(&tag)) {
-            skip_sq(cursor, enc, length)?;
+            nested(cursor, tag, |cursor| skip_sq(cursor, enc, length))?;
             return Ok(None);
         }
-        let items = parse_sq_items(cursor, enc, length)?;
+        let items = nested(cursor, tag, |cursor| parse_sq_items(cursor, enc, length))?;
         return Ok(Some(Element {
             tag,
             vr,
@@ -690,6 +711,22 @@ fn read_value(
         vr,
         data: ElementData::Bytes(bytes),
     }))
+}
+
+/// Read the value of sequence `tag` with `read`, one sequence deeper than the
+/// cursor was, or refuse it past [`MAX_NESTING`].
+fn nested<T>(cursor: &mut Cursor<'_>, tag: Tag, read: impl FnOnce(&mut Cursor<'_>) -> Result<T>) -> Result<T> {
+    if cursor.depth == MAX_NESTING {
+        return Err(Error::InvalidFormat(format!(
+            "DICOM sequence ({:04X},{:04X}) lies inside {MAX_NESTING} others, more than a slide nests",
+            (tag >> 16) as u16,
+            tag as u16
+        )));
+    }
+    cursor.depth += 1;
+    let value = read(cursor);
+    cursor.depth -= 1;
+    value
 }
 
 fn parse_sq_items(
@@ -780,7 +817,7 @@ fn skip_item(cursor: &mut Cursor<'_>, enc: Encoding) -> Result<()> {
         }
         let (vr, length) = element_header(cursor, enc, tag)?;
         if vr == Vr::SQ || length == UNDEFINED_LENGTH {
-            skip_sq(cursor, enc, length)?;
+            nested(cursor, tag, |cursor| skip_sq(cursor, enc, length))?;
         } else {
             cursor.read_n(length as usize)?;
         }
@@ -1097,6 +1134,8 @@ struct Cursor<'a> {
     in_place: bool,
     /// The file offset a read that ran past the bytes needed to reach.
     need: usize,
+    /// How many sequences the cursor is inside of ([`nested`]).
+    depth: u32,
 }
 
 impl<'a> Cursor<'a> {
@@ -1110,6 +1149,7 @@ impl<'a> Cursor<'a> {
             keep: None,
             in_place: false,
             need: 0,
+            depth: 0,
         }
     }
 
@@ -1420,6 +1460,89 @@ mod tests {
         let mut bad = vec![0u8; 132];
         bad[128..132].copy_from_slice(b"NOPE");
         assert!(parse(&bad).is_err());
+    }
+
+    /// Counts the bytes read of it.
+    struct Counted(Vec<u8>, std::sync::atomic::AtomicUsize);
+
+    impl Source for Counted {
+        fn len(&self) -> u64 {
+            self.0.len() as u64
+        }
+        fn range(&self, offset: u64, len: usize) -> petunia_core::Result<std::borrow::Cow<'_, [u8]>> {
+            self.1.fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+            let at = offset as usize;
+            Ok(self.0[at..at + len].into())
+        }
+    }
+
+    /// A file that is refused is not read to its end first.
+    #[test]
+    fn a_file_that_is_not_read_further_is_refused_from_its_head() {
+        const LONG: usize = 4 << 20;
+        let mut video = synthetic_min();
+        // The last digits of the transfer syntax, `...1.2.1\0`.
+        let syntax = video.windows(20).position(|w| w == b"1.2.840.10008.1.2.1\0").unwrap();
+        video[syntax + 18] = b'9';
+        let mut unknown_vr = synthetic_min();
+        let rows = unknown_vr.windows(6).position(|w| w == [0x28, 0, 0x10, 0, b'U', b'S']).unwrap();
+        unknown_vr[rows + 4] = b'?';
+        for (name, mut bytes) in [("no magic", vec![0; 132]), ("another syntax", video), ("an unknown VR", unknown_vr)] {
+            bytes.resize(LONG, 0);
+            let source = Counted(bytes, 0.into());
+            assert!(parse_source(&source).is_err(), "{name}");
+            let read = source.1.load(std::sync::atomic::Ordering::Relaxed);
+            assert!(read <= HEAD_PREFIX, "{name}: {read} bytes read");
+        }
+        // One whose head is longer than the first read is read on.
+        let mut long = synthetic_min();
+        long.extend([0x28, 0, 0, 0x20, b'O', b'B', 0, 0]);
+        long.extend((LONG as u32).to_le_bytes());
+        long.resize(long.len() + LONG, 7);
+        let profile = parse_source(&Counted(long, 0.into())).unwrap().dataset.remove(&0x0028_2000).unwrap();
+        assert_eq!(profile.as_bytes().map(<[u8]>::len), Some(LONG));
+    }
+
+    /// `depth` sequences `tag`, each in an item of the one before, all closed.
+    fn nest(tag: Tag, depth: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        for _ in 0..depth {
+            out.extend(el((tag >> 16) as u16, tag as u16, UNDEFINED_LENGTH, &[]));
+            out.extend(el(0xFFFE, 0xE000, UNDEFINED_LENGTH, &[]));
+        }
+        for _ in 0..depth {
+            out.extend(el(0xFFFE, 0xE00D, 0, &[]));
+            out.extend(el(0xFFFE, 0xE0DD, 0, &[]));
+        }
+        out
+    }
+
+    /// A file may nest its sequences as deep as it likes, and each one is a
+    /// call deeper, so past a depth no slide has it is refused, whether the
+    /// sequences are built, stepped over or left in place.
+    #[test]
+    fn sequences_nested_past_any_slide_are_refused() {
+        const BUILT: Tag = 0x0048_0105;
+        let read = |depth: usize, kept: &'static [Tag]| {
+            let bytes = implicit(&nest(BUILT, depth));
+            let source = petunia_core::source::MemSource::new(bytes.clone());
+            [
+                parse(&bytes).map(|f| f.dataset.len()),
+                parse_in_place(&bytes).map(|f| f.dataset.len()),
+                parse_source_keeping(&source, kept).map(|f| f.dataset.len()),
+            ]
+        };
+        let most = MAX_NESTING as usize;
+        assert_eq!(read(most, &[BUILT]).map(|r| r.unwrap()), [1, 1, 1]);
+        assert_eq!(read(most, &[]).map(|r| r.unwrap()), [1, 1, 0]);
+        for depth in [most + 1, 200_000] {
+            for kept in [&[BUILT][..], &[]] {
+                for refused in read(depth, kept) {
+                    let why = refused.unwrap_err().to_string();
+                    assert!(why.contains("(0048,0105)") && why.contains("64"), "{depth}: {why}");
+                }
+            }
+        }
     }
 
     #[test]

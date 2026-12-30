@@ -23,11 +23,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use petunia_core::Source;
-use petunia_core::source::open_file;
 
 use crate::error::{Error, Result};
 use petunia_codec::jpeg::partial::{self as jpeg, JpegInfo};
-use crate::manifest::Manifest;
+use crate::manifest::{in_file, named_file, open_named, Manifest};
 
 /// One tile JPEG resolved from the manifest.
 ///
@@ -124,14 +123,10 @@ impl TileGrid {
             .collect();
 
         for (col, row, name) in manifest.tiles() {
-            let path = manifest_dir.join(name);
-            let source = open_source(&path)?;
-            let info = header(source.as_ref()).map_err(|e| {
-                Error::InvalidFormat(format!(
-                    "VMS tile ({col},{row}) at {}: {e}",
-                    path.display()
-                ))
-            })?;
+            let what = format!("tile ({col},{row})");
+            let path = named_file(manifest_dir, name, &what)?;
+            let source = open_named(&path, &what)?;
+            let info = header(source.as_ref()).map_err(|e| in_file(&what, &path, e))?;
             tiles[row as usize * cols as usize + col as usize] = Some(Tile {
                 col,
                 row,
@@ -322,15 +317,6 @@ fn head(source: &dyn Source) -> Result<(JpegInfo, Cow<'_, [u8]>)> {
             Err(_) => n = n.saturating_mul(4).min(len),
         }
     }
-}
-
-fn open_source(path: &Path) -> Result<Arc<dyn Source>> {
-    open_file(path).map_err(|e| {
-        Error::InvalidFormat(format!(
-            "VMS: cannot open tile {}: {e}",
-            path.display()
-        ))
-    })
 }
 
 #[cfg(test)]

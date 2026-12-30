@@ -6,13 +6,14 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! Decoding into a vector's spare capacity, the crate's one `unsafe` block.
+//! Decoding into a vector's spare capacity.
 //!
 //! A frame of declared size decodes straight into the capacity past the
 //! vector's length, as `MaybeUninit` bytes, which skips the zero fill a safe
-//! resize would make first. The decode itself is safe code; only the final
-//! `set_len` is not. The safe twin is [`Decoder::decode_frame`] into a zeroed
-//! slice, which the tests hold to the same output.
+//! resize would make first. The `unsafe` here views that capacity and sets the
+//! length once the bytes are written. The safe twin is
+//! [`Decoder::decode_frame`] into a zeroed slice, which the tests hold to the
+//! same output.
 
 #![allow(unsafe_code)]
 

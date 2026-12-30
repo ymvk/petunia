@@ -443,6 +443,9 @@ impl CodecChain {
             SCRATCH.with(|s| -> Result<()> {
                 let mut enc = s.borrow_mut();
                 // Every byte is written, or the decode is an error.
+                if enc.capacity() < out.len() {
+                    *enc = vec![0; out.len()];
+                }
                 enc.resize(out.len(), 0);
                 let put = decode_bytes(&self.bytes, stored, &mut enc, budget).and_then(|()| {
                     if swap {

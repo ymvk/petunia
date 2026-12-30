@@ -119,15 +119,21 @@ fn read_ihdr(b: &[u8]) -> Result<Ihdr> {
     Ok(Ihdr { width, height, sample_type, channels, icc_profile })
 }
 
+/// The most an ICC profile may hold, 16 MiB, which is more than the segments
+/// of a JPEG can. A megabyte of the chunk could otherwise inflate to a
+/// gigabyte.
+const ICC_MOST: usize = 16 << 20;
+
 /// The profile in an `iCCP` chunk, which holds a name, a compression method of
-/// 0, and the profile as a zlib stream.
+/// 0, and the profile as a zlib stream. A damaged profile, or one of more than
+/// [`ICC_MOST`] bytes, is passed over, as the pixels do not need it.
 fn icc(data: &[u8]) -> Option<Vec<u8>> {
     let name_end = data.iter().position(|&b| b == 0)?;
     let rest = data.get(name_end + 1..)?;
     if rest.first() != Some(&0) {
         return None;
     }
-    petunia_codec::deflate::inflate_zlib(&rest[1..]).ok()
+    petunia_codec::deflate::inflate_zlib_within(&rest[1..], ICC_MOST).ok()
 }
 
 impl PngLevel {
@@ -206,5 +212,40 @@ impl LevelBackend for PngLevel {
     fn release(&self) {
         self.decoded.release();
         self.bytes.release();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use petunia_core::MemSource;
+
+    /// A chunk of `payload`. Opening checks no CRC, so it is left at zero.
+    fn chunk(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        [&(payload.len() as u32).to_be_bytes(), &kind[..], payload, &[0; 4]].concat()
+    }
+
+    /// The ICC profile a PNG opens with, given the one `profile` deflated.
+    fn opened(profile: &[u8]) -> Option<Vec<u8>> {
+        let stream = petunia_codec::deflate::compress_zlib(profile, 6);
+        let png = [
+            b"\x89PNG\r\n\x1a\n".to_vec(),
+            chunk(b"IHDR", &[0, 0, 0, 2, 0, 0, 0, 2, 8, 2, 0, 0, 0]),
+            chunk(b"iCCP", &[b"name\0\0", &stream[..]].concat()),
+            chunk(b"IDAT", &[]),
+        ];
+        let opened = open(Arc::new(MemSource::new(png.concat()))).expect("a profile does not decide whether a file opens");
+        assert_eq!((opened.level.info().width, opened.level.info().height), (2, 2));
+        opened.icc_profile
+    }
+
+    /// A profile up to the limit is returned as stored, and one past it is
+    /// passed over as a damaged one is.
+    #[test]
+    fn a_profile_past_the_limit_is_passed_over() {
+        let small: Vec<u8> = (0..3000u32).map(|i| ((i * i) >> 5) as u8).collect();
+        assert_eq!(opened(&small).as_ref(), Some(&small));
+        assert_eq!(opened(&vec![7; ICC_MOST]).map(|p| p.len()), Some(ICC_MOST));
+        assert_eq!(opened(&vec![7; ICC_MOST + 1]).map(|p| p.len()), None);
     }
 }

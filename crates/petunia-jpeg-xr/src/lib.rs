@@ -62,8 +62,10 @@ pub mod header;
 pub mod mb;
 pub mod model;
 mod output;
+mod pixel_format;
 pub mod reconstruct;
 mod recycle;
+mod stream;
 #[cfg(test)]
 mod tests;
 pub mod tile;
@@ -71,7 +73,9 @@ pub mod transform;
 pub mod vlc;
 
 petunia_macros::x86_v3_copy! {
-    mod v3 = [bits, codestream, decode, header, mb, model, reconstruct, tile, transform, vlc];
+    mod v3 = [
+        bits, codestream, decode, header, mb, model, pixel_format, reconstruct, stream, tile, transform, vlc,
+    ];
     /// Run one codestream through the whole coefficient and reconstruction
     /// pipeline, returning its samples and component count.
     fn decode_codestream = codestream::decode_codestream;

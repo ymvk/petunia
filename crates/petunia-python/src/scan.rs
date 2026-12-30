@@ -93,33 +93,45 @@ struct RemoteChoices {
     anonymous: bool,
     s3_endpoint: Option<String>,
     s3_region: Option<String>,
+    s3_credential_chain: bool,
     chunk_cache: Option<u64>,
 }
+
+/// An opened slide and the segmentation masks of its store, if it has any.
+type Opened = (petunia_core::Scan, Vec<petunia::convert::LabelSpec>);
 
 /// What `Scan(url)` opens with, which is what `Scan.open_remote(url)` does.
 impl Default for RemoteChoices {
     fn default() -> Self {
-        RemoteChoices { resilient: true, anonymous: false, s3_endpoint: None, s3_region: None, chunk_cache: None }
+        RemoteChoices {
+            resilient: true,
+            anonymous: false,
+            s3_endpoint: None,
+            s3_region: None,
+            s3_credential_chain: false,
+            chunk_cache: None,
+        }
     }
 }
 
 #[cfg(feature = "remote")]
-fn open_remote_shared(py: Python<'_>, url: &str, choices: RemoteChoices) -> PyResult<petunia_core::Scan> {
+fn open_remote_shared(py: Python<'_>, url: &str, choices: RemoteChoices) -> PyResult<Opened> {
     let mut opts = if choices.resilient { petunia::OpenOptions::resilient() } else { petunia::OpenOptions::default() };
     opts.remote.s3.endpoint = choices.s3_endpoint;
     opts.remote.s3.region = choices.s3_region;
     opts.remote.s3.force_anonymous = choices.anonymous;
+    opts.remote.s3.credential_chain = choices.s3_credential_chain;
     opts.remote.gcs.force_anonymous = choices.anonymous;
     if let Some(bytes) = choices.chunk_cache {
         opts.chunk_cache = petunia::ome_zarr::ChunkCacheOptions::encoded(bytes);
     }
     // An open is file or network reads and parsing, none of it Python's:
     // other threads run while it does.
-    py.detach(|| petunia::open_remote_with(url, &opts)).map_err(to_pyerr)
+    py.detach(|| petunia::open_remote_labelled(url, &opts)).map_err(to_pyerr)
 }
 
 #[cfg(not(feature = "remote"))]
-fn open_remote_shared(_py: Python<'_>, url: &str, _choices: RemoteChoices) -> PyResult<petunia_core::Scan> {
+fn open_remote_shared(_py: Python<'_>, url: &str, _choices: RemoteChoices) -> PyResult<Opened> {
     Err(crate::PetuniaError::new_err(format!(
         "{url}: this build has no remote support; install a wheel built with \
          `--features remote` to read {} URLs",
@@ -233,7 +245,8 @@ impl Scan {
         // costs nothing and keeps `Scan(...)` the single way in - while
         // `pathlib.Path` arguments still convert as they always did.
         if let Some(url) = path.to_str().filter(|s| looks_like_url(s)) {
-            return Self::from_scan(open_remote_shared(py, url, RemoteChoices::default())?, image);
+            let (scan, labels) = open_remote_shared(py, url, RemoteChoices::default())?;
+            return Self::from_parts(scan, image, labels);
         }
         // An OME-Zarr store is opened through its own reader so its `labels/`
         // survive into a later `convert`. One open either way; the facade
@@ -274,12 +287,20 @@ impl Scan {
     /// anonymous : bool, default False
     ///     Read an `s3://` or `gs://` bucket without credentials, even when the
     ///     environment holds some. Credentials otherwise come from the
-    ///     environment, and a public bucket falls back to anonymous.
+    ///     environment, for `gs://` also from `gcloud` and the Google Cloud
+    ///     machine this runs on, and a public bucket falls back to anonymous.
     /// s3_endpoint : str, optional
     ///     The endpoint of an S3-compatible store other than AWS, such as
     ///     `"http://localhost:9000"`.
     /// s3_region : str, optional
     ///     The bucket's region, where the environment does not say.
+    /// s3_credential_chain : bool, default False
+    ///     Look for a credential for a private `s3://` bucket in every place
+    ///     AWS tools do, which are the environment, the files in `~/.aws` with
+    ///     the profile `AWS_PROFILE` names, single sign-on, and the role of the
+    ///     container or instance. Finding none is then an error. The region is
+    ///     not taken from a profile. By default only the environment's
+    ///     `AWS_ACCESS_KEY_ID` and the variables beside it are used.
     /// chunk_cache : int, optional
     ///     For an OME-Zarr store, keep up to this many bytes of fetched chunks
     ///     per pyramid level, still encoded, so a chunk read again is not
@@ -304,7 +325,7 @@ impl Scan {
     /// --------
     /// >>> slide = petunia.Scan.open_remote("s3://bucket/slide.svs")
     #[staticmethod]
-    #[pyo3(signature = (url, image = None, *, resilient = true, anonymous = false, s3_endpoint = None, s3_region = None, chunk_cache = None))]
+    #[pyo3(signature = (url, image = None, *, resilient = true, anonymous = false, s3_endpoint = None, s3_region = None, s3_credential_chain = false, chunk_cache = None))]
     #[allow(clippy::too_many_arguments)]
     fn open_remote(
         py: Python<'_>,
@@ -314,10 +335,12 @@ impl Scan {
         anonymous: bool,
         s3_endpoint: Option<String>,
         s3_region: Option<String>,
+        s3_credential_chain: bool,
         chunk_cache: Option<u64>,
     ) -> PyResult<Self> {
-        let choices = RemoteChoices { resilient, anonymous, s3_endpoint, s3_region, chunk_cache };
-        Self::from_scan(open_remote_shared(py, url, choices)?, image)
+        let choices = RemoteChoices { resilient, anonymous, s3_endpoint, s3_region, s3_credential_chain, chunk_cache };
+        let (scan, labels) = open_remote_shared(py, url, choices)?;
+        Self::from_parts(scan, image, labels)
     }
 
     /// Drop what reading this slide has built up, so it holds about what it

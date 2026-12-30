@@ -30,6 +30,14 @@ pub enum Error {
     },
     /// A block or split does not decode as its codec, named, says it should.
     Corrupt(&'static str),
+    /// A block or split does not decode as the zlib or zstd stream it should
+    /// be, with what that decoder says.
+    Stream {
+        /// The block codec, `zlib` or `zstd`.
+        codec: &'static str,
+        /// What is wrong with the stream.
+        reason: String,
+    },
     /// The output is shorter than the frame's decoded size.
     TargetTooSmall {
         /// The bytes the frame decodes to.
@@ -52,6 +60,7 @@ impl fmt::Display for Error {
             Error::Version(v) => write!(f, "blosc: frame format version {v}, expected 2"),
             Error::Codec { code, version } => write!(f, "blosc: unknown block codec {code} version {version}"),
             Error::Corrupt(what) => write!(f, "blosc: corrupt {what} block"),
+            Error::Stream { codec, reason } => write!(f, "blosc: corrupt {codec} block ({reason})"),
             Error::TargetTooSmall { needed } => write!(f, "blosc: output too small for {needed} bytes"),
             Error::LimitExceeded { needed, limit } => {
                 write!(f, "blosc: frame decodes to {needed} bytes, over the limit of {limit}")

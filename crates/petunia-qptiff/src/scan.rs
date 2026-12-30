@@ -343,6 +343,13 @@ impl LevelBackend for QptiffLevel {
     ) -> Result<()> {
         petunia_tiff::read_pages_into(&self.plane_refs(), self.samples, sel.c, rect, layout, out)
     }
+
+    fn prefetch(&self, tiles: &[(u32, u32)], sel: petunia_core::Selection) {
+        let (first, end) = (sel.c.0 / self.samples, sel.c.1.div_ceil(self.samples));
+        for plane in self.planes.iter().take(end as usize).skip(first as usize) {
+            plane.prefetch_tiles(tiles);
+        }
+    }
 }
 
 impl QptiffLevel {
@@ -450,5 +457,74 @@ mod tests {
         assert_eq!(mpp_from_resolution(1.0, 3), None, "10000 um/px is not a slide");
         assert_eq!(mpp_from_resolution(0.0, 3), None);
         assert_eq!(mpp_from_resolution(-5.0, 3), None);
+    }
+
+    /// A source that is not local, and keeps the ranges it is told of.
+    struct Far {
+        bytes: Vec<u8>,
+        told: std::sync::Mutex<Vec<std::ops::Range<u64>>>,
+    }
+
+    impl petunia_core::Source for Far {
+        fn len(&self) -> u64 {
+            self.bytes.len() as u64
+        }
+
+        fn range(&self, offset: u64, len: usize) -> Result<std::borrow::Cow<'_, [u8]>> {
+            Ok(self.bytes[offset as usize..][..len].into())
+        }
+
+        fn is_local(&self) -> bool {
+            false
+        }
+
+        fn prefetch(&self, ranges: &[std::ops::Range<u64>]) {
+            self.told.lock().unwrap().extend_from_slice(ranges);
+        }
+    }
+
+    /// `n` pages of 8 x 8 grey pixels in four tiles, those of page `p` from
+    /// [`tile`]`(p, 0)` on.
+    fn pages(n: u32) -> (Arc<Far>, Vec<InnerLevel>) {
+        let mut bytes = b"II*\0\x08\0\0\0".to_vec();
+        for p in 0..n {
+            let at = 8 + 512 * p;
+            let entries = [(256, 1, 8), (257, 1, 8), (258, 1, 8), (262, 1, 1), (322, 1, 4), (323, 1, 4), (324, 4, at + 128), (325, 4, at + 144)];
+            bytes.extend(8u16.to_le_bytes());
+            for (tag, count, value) in entries {
+                bytes.extend([u16::to_le_bytes(tag), 4u16.to_le_bytes()].concat());
+                bytes.extend([u32::to_le_bytes(count), value.to_le_bytes()].concat());
+            }
+            bytes.extend(if p + 1 < n { at + 512 } else { 0 }.to_le_bytes());
+            bytes.resize(at as usize + 128, 0);
+            bytes.extend((0..4).flat_map(|i| (tile(p, i).start as u32).to_le_bytes()));
+            bytes.extend([16u32; 4].iter().flat_map(|v| v.to_le_bytes()));
+            bytes.resize(at as usize + 512, 0);
+        }
+        let far = Arc::new(Far { bytes, told: Default::default() });
+        let source: Arc<dyn petunia_core::Source> = Arc::clone(&far) as _;
+        let (reader, ifds) = petunia_tiff::TiffReader::from_source(Arc::clone(&source)).unwrap();
+        let levels = ifds.iter().map(|ifd| InnerLevel::from_ifd(Arc::clone(&source), &reader, ifd).unwrap()).collect();
+        (far, levels)
+    }
+
+    /// Where tile `i` of page `p` is.
+    fn tile(p: u32, i: u32) -> std::ops::Range<u64> {
+        let at = u64::from(8 + 512 * p + 192 + 16 * i);
+        at..at + 16
+    }
+
+    /// A walk over a slide that is far away says which tiles it will read, of
+    /// the channels it reads.
+    #[test]
+    fn a_walk_says_which_tiles_of_its_channels_come_next() {
+        let (far, planes) = pages(3);
+        let info = LevelInfo { axes: Axes { c: AxisExtent::of(3), ..Axes::default() }, ..planes[0].info.clone() };
+        let level = QptiffLevel { planes, info, samples: 1 };
+        for (c, on) in [((0, 3), 0..3), ((1, 3), 1..3), ((1, 2), 1..2)] {
+            level.prefetch(&[(1, 0), (0, 1)], petunia_core::Selection { plane: petunia_core::Plane::ZERO, c });
+            let want: Vec<_> = on.flat_map(|p| [tile(p, 1), tile(p, 2)]).collect();
+            assert_eq!(std::mem::take(&mut *far.told.lock().unwrap()), want, "channels {c:?}");
+        }
     }
 }

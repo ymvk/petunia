@@ -51,7 +51,9 @@
 //! yields a plausible-looking slide of entirely the wrong size, which is why
 //! [`Header::parse`] cross-checks the count against the index length.
 
-use petunia_core::{Error, Result};
+use std::borrow::Cow;
+
+use petunia_core::{Error, Result, Source};
 
 /// `KFB\0`, at offset 4, which is after the first record marker rather than 0.
 pub const MAGIC: [u8; 4] = [b'K', b'F', b'B', 0];
@@ -89,6 +91,23 @@ pub fn opens(bytes: &[u8], off: usize, kind: u16) -> bool {
 /// Whether a record of `kind` closes at `off`.
 pub fn closes(bytes: &[u8], off: usize, kind: u16) -> bool {
     u16_at(bytes, off) == Some((kind << 8) | 0x00FF) && u16_at(bytes, off + 2) == Some(MARKER)
+}
+
+/// The `len` bytes at `at`, or `None` where the file ends before them.
+type Piece<'a> = Result<Option<Cow<'a, [u8]>>>;
+
+/// A [`Piece`] of a source, which reads no more of the file than that.
+pub(crate) fn piece(source: &dyn Source, at: u64, len: usize) -> Piece<'_> {
+    match at.checked_add(len as u64) {
+        Some(end) if end <= source.len() => source.range(at, len).map(Some),
+        _ => Ok(None),
+    }
+}
+
+/// A [`Piece`] of bytes already read.
+fn slice(bytes: &[u8], at: u64, len: usize) -> Piece<'_> {
+    let at = usize::try_from(at).ok();
+    Ok(at.and_then(|at| bytes.get(at..at.checked_add(len)?)).map(Cow::Borrowed))
 }
 
 /// The `.kfb` fixed header.
@@ -208,28 +227,30 @@ pub struct ImageRecord {
 impl ImageRecord {
     /// Parse the record at `off`, which the header pointed at.
     pub fn parse(bytes: &[u8], off: usize, kind: u16) -> Option<Self> {
-        if !opens(bytes, off, kind) {
-            return None;
-        }
-        let height = u32_at(bytes, off + 8)?;
-        let width = u32_at(bytes, off + 12)?;
-        let channels = u32_at(bytes, off + 16)?;
-        let len = u32_at(bytes, off + 20)? as usize;
-        let header_len = u32_at(bytes, off + 24)? as usize;
+        Self::from_pieces(|at, len| slice(bytes, at, len), off as u64, kind).ok()?
+    }
+
+    /// The record at `off` of `source`, or `None` where there is none.
+    pub(crate) fn read(source: &dyn Source, off: u64, kind: u16) -> Result<Option<Self>> {
+        Self::from_pieces(|at, len| piece(source, at, len), off, kind)
+    }
+
+    fn from_pieces<'a>(get: impl Fn(u64, usize) -> Piece<'a>, off: u64, kind: u16) -> Result<Option<Self>> {
+        let Some(fields) = get(off, 28)?.filter(|f| opens(f, 0, kind)) else {
+            return Ok(None);
+        };
+        let field = |at: usize| u32_at(&fields, at).unwrap_or(0);
+        let (height, width, channels, len, header_len) = (field(8), field(12), field(16), field(20), field(24));
         if width == 0 || height == 0 || len == 0 || header_len < 8 {
-            return None;
+            return Ok(None);
         }
         // The record must close where its declared header length says, or this
         // is not the record the offset promised.
-        if !closes(bytes, off + header_len - 4, kind) {
-            return None;
+        let payload = off + u64::from(header_len);
+        if get(payload - 4, 4)?.is_none_or(|end| !closes(&end, 0, kind)) {
+            return Ok(None);
         }
-        Some(ImageRecord {
-            width,
-            height,
-            channels,
-            payload: ((off + header_len) as u64, len),
-        })
+        Ok(Some(ImageRecord { width, height, channels, payload: (payload, len as usize) }))
     }
 }
 
@@ -267,29 +288,39 @@ impl Tag {
 /// `kfbio.*` properties and nothing else, so it returns what it managed rather
 /// than failing an otherwise readable slide.
 pub fn tags(bytes: &[u8], limit: usize) -> Vec<Tag> {
+    let bytes = &bytes[..limit.min(bytes.len())];
+    tags_from_pieces(|at, len| slice(bytes, at, len)).unwrap_or_default()
+}
+
+/// [`tags`] of `source`, a tag at a time.
+pub(crate) fn read_tags(source: &dyn Source) -> Result<Vec<Tag>> {
+    tags_from_pieces(|at, len| piece(source, at, len))
+}
+
+fn tags_from_pieces<'a>(get: impl Fn(u64, usize) -> Piece<'a>) -> Result<Vec<Tag>> {
     let mut out = Vec::new();
     // Record 1 closes right after the fixed header; the block follows it.
-    let Some(start) = (HEADER_LEN.checked_sub(4)).filter(|&o| closes(bytes, o, KIND_HEADER))
-    else {
-        return out;
+    let start = HEADER_LEN as u64 - 4;
+    let Some(opening) = get(start, 8)?.filter(|b| closes(b, 0, KIND_HEADER)) else {
+        return Ok(out);
     };
-    let Some(count) = u32_at(bytes, start + 4) else {
-        return out;
-    };
+    let count = u32_at(&opening, 4).unwrap_or(0);
     let mut at = start + 8;
     for _ in 0..count.min(1024) {
-        let (Some(id), Some(len)) = (u32_at(bytes, at), u32_at(bytes, at + 4)) else {
+        let Some(head) = get(at, 8)? else {
             break;
         };
-        let len = len as usize;
-        let from = at + 8;
-        if len > 1 << 20 || from + len > limit || from + len > bytes.len() {
+        let (id, len) = (u32_at(&head, 0).unwrap_or(0), u32_at(&head, 4).unwrap_or(0) as usize);
+        if len > 1 << 20 {
             break;
         }
-        out.push(Tag { id, bytes: bytes[from..from + len].to_vec() });
-        at = from + len;
+        let Some(value) = get(at + 8, len)? else {
+            break;
+        };
+        out.push(Tag { id, bytes: value.into_owned() });
+        at += 8 + len as u64;
     }
-    out
+    Ok(out)
 }
 
 /// Whether these bytes open like a `.kfb`.

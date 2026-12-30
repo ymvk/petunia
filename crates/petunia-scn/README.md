@@ -63,4 +63,4 @@ image.par_tiles(Tiles::native().level(0), |tile| {
 
 ## Dependencies
 
-`petunia-core`, `petunia-codec` (JPEG, LZW, Deflate), `quick-xml` (descriptor) and `base64` (barcode).
+`petunia-core`, `petunia-tiff` (tiles), `quick-xml` (descriptor) and `base64` (barcode).

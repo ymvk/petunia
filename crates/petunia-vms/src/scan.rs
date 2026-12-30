@@ -20,7 +20,7 @@ use petunia_core::{Array, Axes, ChannelStorage, ImageDesc, ImageRole, LevelInfo,
 use crate::error::{Error, Result};
 use crate::grid::TileGrid;
 use crate::level::{decode_macro, BaseLevel, MapLevel};
-use crate::manifest::{parse_manifest_file, Manifest};
+use crate::manifest::{in_file, named_file, open_named, parse_manifest_file, Manifest};
 
 
 /// Top-level handle to a Hamamatsu VMS slide.
@@ -148,12 +148,12 @@ impl Scan {
             .tile(0, 0)
             .and_then(|t| t.head().ok())
             .and_then(|b| crate::decode::extract_icc(&b));
-        let hints = manifest.optimisation_file.as_ref().map(|name| dir.join(name));
+        let hints = manifest.optimisation_file.as_ref().and_then(|name| named_file(dir, name, "OptimisationFile").ok());
         let base = Arc::new(BaseLevel::new(grid, hints));
 
         let mut levels: Vec<Arc<dyn petunia_core::LevelBackend>> = vec![base];
         if let Some(map_name) = manifest.map_file.as_ref() {
-            let map_path = dir.join(map_name);
+            let map_path = named_file(dir, map_name, "MapFile")?;
             let map = MapLevel::open(map_path, base_width, base_height)?;
             levels.push(Arc::new(map));
         }
@@ -174,21 +174,11 @@ impl Scan {
 
         let mut macro_assoc: Option<MacroPyramid> = None;
         if let Some(macro_name) = manifest.macro_image.as_ref() {
-            let p = dir.join(macro_name);
+            let p = named_file(dir, macro_name, "MacroImage")?;
             // Header-scan through the source to learn dimensions without
             // decoding.
-            let source = petunia_core::source::open_file(&p).map_err(|e| {
-                Error::InvalidFormat(format!(
-                    "VMS macro {}: open failed: {e}",
-                    p.display()
-                ))
-            })?;
-            let info = crate::grid::header(source.as_ref()).map_err(|e| {
-                Error::InvalidFormat(format!(
-                    "VMS macro {}: header parse failed: {e}",
-                    p.display()
-                ))
-            })?;
+            let source = open_named(&p, "MacroImage")?;
+            let info = crate::grid::header(source.as_ref()).map_err(|e| in_file("MacroImage", &p, e))?;
             let width = info.width as u32;
             let height = info.height as u32;
             let macro_level = MacroLevel::new(p, width, height);
@@ -270,5 +260,108 @@ impl Scan {
             });
         }
         petunia_core::Scan::from_parts(images, self.properties.clone(), 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use petunia_core::Region;
+
+    /// A folder of a slide's files that goes when the test is done.
+    struct Folder(PathBuf);
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    impl Folder {
+        /// Two tiles of 32 x 32 side by side, their map, macro image and
+        /// optimisation file, all in `slide` or, for the names in `sub`, in a
+        /// folder of it.
+        fn new(tag: &str) -> Folder {
+            let dir = std::env::temp_dir().join(format!("petunia-vms-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("slide/sub")).unwrap();
+            for (name, side, grey) in [("a.jpg", 32, 40), ("b.jpg", 32, 90), ("map.jpg", 16, 140), ("macro.jpg", 16, 200)] {
+                let px = Array::from_raw(vec![grey; side * side * 3], [1, 1, side as u32, side as u32, 3], ChannelStorage::Interleaved, SampleType::U8).unwrap();
+                let jpeg = petunia_codec::jpeg::encode(&px, 95, None).unwrap();
+                std::fs::write(dir.join("slide").join(name), &jpeg).unwrap();
+                std::fs::write(dir.join("slide/sub").join(format!("in {name}")), &jpeg).unwrap();
+                // One no slide may name.
+                std::fs::write(dir.join(format!("out {name}")), &jpeg).unwrap();
+            }
+            std::fs::write(dir.join("slide/a.opt"), b"no hints").unwrap();
+            Folder(dir)
+        }
+
+        /// The slide whose manifest gives these names to the two tiles, the
+        /// map, the optimisation file and the macro image.
+        fn open(&self, names: [&str; 5]) -> Result<petunia_core::Scan> {
+            let [a, b, map, opt, image] = names;
+            let text = format!(
+                "[Virtual Microscope Specimen]\r\nNoLayers=1\r\nNoJpegColumns=2\r\nNoJpegRows=1\r\nImageFile={a}\r\nImageFile(1,0)={b}\r\nMapFile={map}\r\nOptimisationFile={opt}\r\nMacroImage={image}\r\n"
+            );
+            let manifest = self.0.join("slide/slide.vms");
+            std::fs::write(&manifest, text).unwrap();
+            Ok(Scan::open(&manifest)?.to_scan())
+        }
+    }
+
+    const NAMES: [&str; 5] = ["a.jpg", "b.jpg", "map.jpg", "a.opt", "macro.jpg"];
+
+    /// A manifest names its files plainly, in a folder of its own, or by the
+    /// path they had on the computer that wrote it.
+    #[test]
+    fn the_files_of_a_manifest_are_found_beside_it() {
+        let folder = Folder::new("names");
+        for before in ["", "./", ".\\", "C:\\scans\\slide\\", "/scans/slide/", "../elsewhere/", "sub/in ", "sub\\in "] {
+            let names = NAMES.map(|name| if name == "a.opt" { name.to_string() } else { format!("{before}{name}") });
+            let scan = folder.open(names.each_ref().map(String::as_str)).unwrap_or_else(|e| panic!("{before:?}: {e}"));
+            let image = scan.default_image().unwrap();
+            assert_eq!((image.dimensions(), image.level_count()), ((64, 32), 2), "{before:?}");
+            for (x, level, grey) in [(0, 0, 40u8), (32, 0, 90), (0, 1, 140)] {
+                let got = image.read(Region::at(x, 0).size(8, 8).level(level)).unwrap();
+                assert!(got.as_slice().iter().all(|v| v.abs_diff(grey) < 4), "{before:?}, level {level} at {x}");
+            }
+            let picture = scan.images()[1].read(Region::at(0, 0).size(16, 16)).unwrap();
+            assert!(picture.as_slice().iter().all(|v| v.abs_diff(200) < 4), "{before:?}");
+        }
+        // The optimisation file is a hint, and a slide opens without it.
+        let mut names = NAMES;
+        names[3] = "gone.opt";
+        assert!(folder.open(names).is_ok());
+    }
+
+    /// A file that is not beside the manifest is an i/o error that names it,
+    /// also when the manifest names one elsewhere that is there, or a folder.
+    #[test]
+    fn a_file_that_is_not_beside_the_manifest_is_a_named_error() {
+        let folder = Folder::new("missing");
+        let outside = folder.0.join("out a.jpg");
+        assert!(outside.is_file());
+        for (i, what) in [(0, "tile (0,0)"), (1, "tile (1,0)"), (2, "MapFile"), (4, "MacroImage")] {
+            for name in ["gone.jpg", "sub", "../out a.jpg", "..\\out a.jpg", outside.to_str().unwrap()] {
+                let mut names = NAMES;
+                names[i] = name;
+                let err = folder.open(names).err().unwrap_or_else(|| panic!("{what} {name:?} opened"));
+                let said = err.to_string();
+                assert!(matches!(&err, Error::Io(e) if name == "sub" || e.kind() == std::io::ErrorKind::NotFound), "{said}");
+                let file = name.rsplit(['/', '\\']).next().unwrap();
+                assert!(said.contains(what) && said.contains(file), "{said}");
+                assert!(!what.starts_with("tile") || name != "gone.jpg" || said.matches(file).count() == 1, "{said}");
+            }
+        }
+        // One that goes after the slide is open is the same kind of error.
+        let scan = folder.open(NAMES).unwrap();
+        for name in ["map.jpg", "macro.jpg"] {
+            std::fs::remove_file(folder.0.join("slide").join(name)).unwrap();
+        }
+        for image in [scan.default_image().unwrap().read(Region::at(0, 0).size(8, 8).level(1)), scan.images()[1].read(Region::at(0, 0).size(8, 8))] {
+            assert!(matches!(image, Err(Error::Io(_))), "{image:?}");
+        }
+        assert!(matches!(Scan::open(folder.0.join("slide/no such.vms")), Err(Error::Io(_))));
     }
 }

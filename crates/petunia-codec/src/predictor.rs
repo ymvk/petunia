@@ -40,7 +40,8 @@ use petunia_core::{Error, Result, SampleType};
 /// # Errors
 ///
 /// [`Error::UnsupportedFormat`] for float samples or a sample width other than
-/// 1, 2 or 4 bytes, and [`Error::InvalidFormat`] for `spp` 0.
+/// 1, 2 or 4 bytes, and [`Error::InvalidFormat`] for `spp` 0 or a `buf` shorter
+/// than the rows.
 pub fn undo_horizontal(
     buf: &mut [u8],
     cols: u32,
@@ -69,6 +70,19 @@ pub fn undo_horizontal_to_host(
     undo(buf, cols, rows, spp, sample_type, big_endian, cfg!(target_endian = "big"))
 }
 
+/// The bytes a row of `cols * spp` samples of `w` bytes takes and those `rows`
+/// of them do, which `buf` has to hold.
+fn rows_of(buf: &[u8], cols: u32, rows: u32, spp: u8, w: usize) -> Result<(usize, usize)> {
+    let row = (cols as usize).checked_mul(usize::from(spp)).and_then(|n| n.checked_mul(w));
+    let sizes = row.and_then(|row| Some((row, row.checked_mul(rows as usize)?)));
+    sizes.filter(|&(_, all)| all <= buf.len()).ok_or_else(|| {
+        Error::InvalidFormat(format!(
+            "predictor on {} bytes, where {rows} rows of {cols} pixels of {spp} {w}-byte samples take more",
+            buf.len()
+        ))
+    })
+}
+
 /// The horizontal undo, reading samples in one byte order and writing them in
 /// another.
 fn undo(buf: &mut [u8], cols: u32, rows: u32, spp: u8, sample_type: SampleType, load_big: bool, store_big: bool) -> Result<()> {
@@ -78,13 +92,12 @@ fn undo(buf: &mut [u8], cols: u32, rows: u32, spp: u8, sample_type: SampleType, 
         ));
     }
     let w = sample_type.bytes();
-    let spp = spp as usize;
     if spp == 0 {
         return Err(Error::InvalidFormat("predictor with SamplesPerPixel=0".into()));
     }
-    let row_samples = cols as usize * spp;
-    let row_bytes = row_samples * w;
-    if row_bytes == 0 || rows == 0 {
+    let (row_bytes, bytes) = rows_of(buf, cols, rows, spp, w)?;
+    let spp = spp as usize;
+    if bytes == 0 {
         return Ok(());
     }
     if !matches!(w, 1 | 2 | 4) {
@@ -92,7 +105,7 @@ fn undo(buf: &mut [u8], cols: u32, rows: u32, spp: u8, sample_type: SampleType, 
             "horizontal predictor on {w}-byte integer samples"
         )));
     }
-    let rows = buf[..rows as usize * row_bytes].chunks_exact_mut(row_bytes);
+    let rows = buf[..bytes].chunks_exact_mut(row_bytes);
     if w == 1 && matches!(spp, 1..=4) {
         for row in rows {
             petunia_kernels::filter::prefix_sum_u8(spp, row);
@@ -123,16 +136,11 @@ fn undo(buf: &mut [u8], cols: u32, rows: u32, spp: u8, sample_type: SampleType, 
             }
         };
     }
-    let fast: Option<fn(&mut [u8])> = match (w, spp, load_big, store_big) {
-        // Bytes have no order.
-        (1, 1, ..) => Some(accumulate::<u8, 1, 1, false, false>),
-        (1, 2, ..) => Some(accumulate::<u8, 1, 2, false, false>),
-        (1, 3, ..) => Some(accumulate::<u8, 1, 3, false, false>),
-        (1, 4, ..) => Some(accumulate::<u8, 1, 4, false, false>),
-        (_, _, false, false) => pick!(false, false),
-        (_, _, false, true) => pick!(false, true),
-        (_, _, true, false) => pick!(true, false),
-        (_, _, true, true) => pick!(true, true),
+    let fast: Option<fn(&mut [u8])> = match (load_big, store_big) {
+        (false, false) => pick!(false, false),
+        (false, true) => pick!(false, true),
+        (true, false) => pick!(true, false),
+        (true, true) => pick!(true, true),
     };
     match fast {
         Some(f) => rows.for_each(f),
@@ -167,7 +175,6 @@ macro_rules! impl_sample {
     };
 }
 
-impl_sample!(u8, 1);
 impl_sample!(u16, 2);
 impl_sample!(u32, 4);
 
@@ -236,6 +243,11 @@ fn accumulate_any(row: &mut [u8], w: usize, spp: usize, big: bool, store_big: bo
 /// most-significant-first byte planes into host byte order. `w` is the sample
 /// byte width, 4 for f32 and 8 for f64.
 /// Emits host-order bytes, so the caller must not byte-swap afterwards.
+///
+/// # Errors
+///
+/// [`Error::UnsupportedFormat`] for any other width, and
+/// [`Error::InvalidFormat`] for `spp` 0 or a `buf` shorter than the rows.
 pub fn undo_float(
     buf: &mut [u8],
     cols: u32,
@@ -248,13 +260,12 @@ pub fn undo_float(
             "float predictor on {w}-byte samples (expected 4 or 8)"
         )));
     }
-    let spp = spp as usize;
     if spp == 0 {
         return Err(Error::InvalidFormat("predictor with SamplesPerPixel=0".into()));
     }
-    let row_samples = cols as usize * spp;
-    let row_bytes = row_samples * w;
-    if row_bytes == 0 {
+    let (row_bytes, bytes) = rows_of(buf, cols, rows, spp, w)?;
+    let spp = spp as usize;
+    if bytes == 0 {
         return Ok(());
     }
     thread_local! {
@@ -266,8 +277,7 @@ pub fn undo_float(
             scratch.resize(row_bytes, 0);
         }
         let tmp = &mut scratch[..row_bytes];
-        for r in 0..rows as usize {
-            let row = &mut buf[r * row_bytes..r * row_bytes + row_bytes];
+        for row in buf[..bytes].chunks_exact_mut(row_bytes) {
             // (A) horizontal byte accumulate across the whole row, stride = spp.
             petunia_kernels::filter::prefix_sum_u8(spp, row);
             // (B) de-planarize: plane 0 holds the most-significant byte of every
@@ -441,6 +451,31 @@ mod tests {
         let decoded: Vec<u32> =
             enc.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
         assert_eq!(decoded, orig);
+    }
+
+    /// A buffer a byte short of its rows is an error that leaves it alone, as
+    /// are dimensions no buffer holds. Bytes past the rows are not touched.
+    #[test]
+    fn a_buffer_shorter_than_its_rows_is_refused() {
+        let undo = |buf: &mut [u8], cols, rows, st: SampleType| match st {
+            SampleType::F32 | SampleType::F64 => undo_float(buf, cols, rows, 3, st.bytes()),
+            _ => undo_horizontal(buf, cols, rows, 3, st, true)
+                .and_then(|()| undo_horizontal_to_host(buf, cols, rows, 3, st, true)),
+        };
+        for st in [SampleType::U8, SampleType::U16, SampleType::U32, SampleType::F32, SampleType::F64] {
+            let need = 5 * 3 * st.bytes() * 4;
+            for len in [0, 1, need / 2, need - 1] {
+                let mut buf = vec![3u8; len];
+                let e = undo(&mut buf, 5, 4, st).unwrap_err();
+                assert!(matches!(&e, Error::InvalidFormat(m) if m.contains("4 rows of 5 pixels")), "{st:?}, {len} bytes: {e}");
+                assert!(buf.iter().all(|&b| b == 3));
+            }
+            assert!(undo(&mut [0; 64], u32::MAX, u32::MAX, st).is_err());
+            assert!(undo(&mut [], 5, 0, st).is_ok() && undo(&mut [], 0, 5, st).is_ok(), "no pixels need no bytes");
+            let mut long = vec![3u8; need + 7];
+            undo(&mut long, 5, 4, st).unwrap();
+            assert_eq!(long[need..], [3; 7]);
+        }
     }
 
     #[test]

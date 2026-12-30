@@ -40,8 +40,8 @@ opendal = { version = "0.56.0", features = [
 ] }
 
 # The storage layer's own HTTP client, named here only to build one that
-# sends a `User-Agent`. Same version and features as the storage layer's, so
-# the build resolves one copy.
+# sends a `User-Agent` and to ask whether a metadata service is there. Same
+# version and features as the storage layer's, so the build resolves one copy.
 reqwest = { version = "0.13", default-features = false }
 
 # Drives the async core of `opendal::blocking::Operator`.

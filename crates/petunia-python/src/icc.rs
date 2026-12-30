@@ -79,7 +79,9 @@ impl SrgbTransform {
     /// no other thread may read or write the array until the call returns.
     fn apply(&self, py: Python<'_>, mut array: PyReadwriteArray3<'_, u8>) -> PyResult<()> {
         let channels = array.shape().get(2).copied().unwrap_or(0) as u32;
-        let data = array.as_slice_mut().map_err(|_| {
+        // `as_slice_mut` also takes an array in Fortran order.
+        let in_order = array.is_c_contiguous();
+        let data = array.as_slice_mut().ok().filter(|_| in_order).ok_or_else(|| {
             crate::PetuniaError::new_err(
                 "srgb apply expects a C-contiguous array (use numpy.ascontiguousarray)",
             )

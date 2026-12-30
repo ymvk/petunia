@@ -219,7 +219,7 @@ pub fn parse_main_header(bytes: &[u8]) -> Result<CodestreamHeader> {
         match m {
             markers::SIZ => {
                 let seg = read_segment(&mut cur, "SIZ")?;
-                siz = Some(parse_siz(seg)?);
+                siz = Some(parse_siz(seg, cur.pos() - seg.len())?);
             }
             markers::CAP => {
                 // Extended-capabilities marker. Part 15 (High-Throughput JPEG
@@ -227,13 +227,13 @@ pub fn parse_main_header(bytes: &[u8]) -> Result<CodestreamHeader> {
                 // (MEL / VLC / MagSgn instead of the MQ arithmetic coder). The
                 // HT block decoder (`crate::ht`) handles them; routing is done
                 // per-tile-component on the COD/COC code-block-style HT bit in
-                // `decode::decode_one_block`, so we only consume the marker
+                // `blocks::decode_one_block`, so we only consume the marker
                 // here. Capabilities for other parts are ignored (Part 1).
                 let _ = read_segment(&mut cur, "CAP")?;
             }
             markers::COD => {
                 let seg = read_segment(&mut cur, "COD")?;
-                cod = Some(parse_cod(seg)?);
+                cod = Some(parse_cod(seg, cur.pos() - seg.len())?);
             }
             markers::COC => {
                 let seg = read_segment(&mut cur, "COC")?;
@@ -250,11 +250,11 @@ pub fn parse_main_header(bytes: &[u8]) -> Result<CodestreamHeader> {
                     if seg.len() < 2 { continue; }
                     (u16::from_be_bytes([seg[0], seg[1]]), &seg[2..])
                 };
-                coc.insert(ccoc, parse_coc(rest)?);
+                coc.insert(ccoc, parse_coc(rest, cur.pos() - rest.len())?);
             }
             markers::QCD => {
                 let seg = read_segment(&mut cur, "QCD")?;
-                qcd = Some(parse_qcd(seg)?);
+                qcd = Some(parse_qcd(seg, cur.pos() - seg.len())?);
             }
             markers::QCC => {
                 let seg = read_segment(&mut cur, "QCC")?;
@@ -271,7 +271,7 @@ pub fn parse_main_header(bytes: &[u8]) -> Result<CodestreamHeader> {
                     }
                     (u16::from_be_bytes([seg[0], seg[1]]), &seg[2..])
                 };
-                qcc.insert(cqcc, parse_qcd(rest)?);
+                qcc.insert(cqcc, parse_qcd(rest, cur.pos() - rest.len())?);
             }
             markers::RGN => {
                 let seg = read_segment(&mut cur, "RGN")?;
@@ -395,7 +395,7 @@ pub fn parse_main_header(bytes: &[u8]) -> Result<CodestreamHeader> {
 /// to an HT block decoder.
 ///
 /// HT routing is per-tile-component via the COD and COC code-block-style HT bit
-/// in `decode::decode_one_block`. This helper carries the `CAP` layout for its
+/// in `blocks::decode_one_block`. This helper carries the `CAP` layout for its
 /// unit tests.
 #[cfg_attr(not(test), allow(dead_code))]
 fn cap_signals_htj2k(seg: &[u8]) -> bool {
@@ -458,9 +458,11 @@ pub(crate) fn peek_tiles(bytes: &[u8]) -> Option<u64> {
     Some(u64::from(across) * u64::from(down))
 }
 
-pub(crate) fn parse_siz(seg: &[u8]) -> Result<SizSegment> {
+/// The SIZ segment `seg`, which starts at byte `pos` of the codestream, as an
+/// error gives it.
+pub(crate) fn parse_siz(seg: &[u8], pos: usize) -> Result<SizSegment> {
     if seg.len() < 36 {
-        return Err(DecodeError::Truncated { at: "SIZ", pos: 0 });
+        return Err(DecodeError::Truncated { at: "SIZ", pos });
     }
     let rsiz = u16::from_be_bytes([seg[0], seg[1]]);
     let xsiz = u32::from_be_bytes(seg[2..6].try_into().unwrap());
@@ -607,9 +609,10 @@ fn check_coding(levels: u8, cblk: (u8, u8), precincts: Option<&[u8]>) -> Result<
     Ok(())
 }
 
-pub(crate) fn parse_cod(seg: &[u8]) -> Result<CodSegment> {
+/// The COD segment `seg`, which starts at byte `pos` of the codestream.
+pub(crate) fn parse_cod(seg: &[u8], pos: usize) -> Result<CodSegment> {
     if seg.len() < 10 {
-        return Err(DecodeError::Truncated { at: "COD", pos: 0 });
+        return Err(DecodeError::Truncated { at: "COD", pos });
     }
     let scod = seg[0];
     let progression_order = seg[1];
@@ -643,10 +646,10 @@ pub(crate) fn parse_cod(seg: &[u8]) -> Result<CodSegment> {
 /// The coding style of one component from a COC segment, past its component
 /// index (Annex A.6.2). It holds Scoc, the decomposition levels, the
 /// code-block exponents and style, the transform, and the precinct sizes when
-/// bit 0 of Scoc is set.
-pub(crate) fn parse_coc(rest: &[u8]) -> Result<CocOverride> {
+/// bit 0 of Scoc is set. `rest` starts at byte `pos` of the codestream.
+pub(crate) fn parse_coc(rest: &[u8], pos: usize) -> Result<CocOverride> {
     let [scoc, levels, width, height, style, transform, sizes @ ..] = rest else {
-        return Err(DecodeError::Truncated { at: "COC", pos: 0 });
+        return Err(DecodeError::Truncated { at: "COC", pos });
     };
     let precinct_sizes =
         (scoc & 0x01 != 0).then(|| sizes[..sizes.len().min(usize::from(*levels) + 1)].to_vec());
@@ -661,9 +664,11 @@ pub(crate) fn parse_coc(rest: &[u8]) -> Result<CocOverride> {
     })
 }
 
-pub(crate) fn parse_qcd(seg: &[u8]) -> Result<QcdSegment> {
+/// The quantization of a QCD segment, or of a QCC segment past its component
+/// index. `seg` starts at byte `pos` of the codestream.
+pub(crate) fn parse_qcd(seg: &[u8], pos: usize) -> Result<QcdSegment> {
     if seg.is_empty() {
-        return Err(DecodeError::Truncated { at: "QCD", pos: 0 });
+        return Err(DecodeError::Truncated { at: "QCD", pos });
     }
     let sqcd = seg[0];
     // Step sizes depend on style: for reversible, each is a single
@@ -695,7 +700,7 @@ pub(crate) fn parse_qcd(seg: &[u8]) -> Result<QcdSegment> {
         }
     }
     if step_sizes.is_empty() {
-        return Err(DecodeError::Truncated { at: "QCD step sizes", pos: 0 });
+        return Err(DecodeError::Truncated { at: "QCD step sizes", pos });
     }
     Ok(QcdSegment { sqcd, step_sizes })
 }
@@ -795,7 +800,7 @@ mod tests {
 
     #[test]
     fn parse_siz_accepts_a_well_formed_header() {
-        let siz = parse_siz(&valid_siz()).expect("valid SIZ");
+        let siz = parse_siz(&valid_siz(), 0).expect("valid SIZ");
         assert_eq!(siz.width(), 256);
         assert_eq!(siz.height(), 256);
         assert_eq!(siz.components.len(), 1);
@@ -806,37 +811,37 @@ mod tests {
     fn parse_siz_rejects_zero_tile_size() {
         let mut s = valid_siz();
         put_u32(&mut s, 18, 0); // XTsiz = 0 -> div_ceil would divide by zero
-        assert!(parse_siz(&s).is_err());
+        assert!(parse_siz(&s, 0).is_err());
         let mut s = valid_siz();
         put_u32(&mut s, 22, 0); // YTsiz = 0
-        assert!(parse_siz(&s).is_err());
+        assert!(parse_siz(&s, 0).is_err());
     }
 
     #[test]
     fn parse_siz_rejects_origin_outside_extent() {
         let mut s = valid_siz();
         put_u32(&mut s, 10, 512); // XOsiz > Xsiz -> `xsiz - xosiz` underflows
-        assert!(parse_siz(&s).is_err());
+        assert!(parse_siz(&s, 0).is_err());
         let mut s = valid_siz();
         put_u32(&mut s, 14, 512); // YOsiz > Ysiz
-        assert!(parse_siz(&s).is_err());
+        assert!(parse_siz(&s, 0).is_err());
     }
 
     #[test]
     fn parse_siz_rejects_zero_subsampling() {
         let mut s = valid_siz();
         s[37] = 0; // Xrsiz = 0 -> divide by zero in component geometry
-        assert!(parse_siz(&s).is_err());
+        assert!(parse_siz(&s, 0).is_err());
         let mut s = valid_siz();
         s[38] = 0; // Yrsiz = 0
-        assert!(parse_siz(&s).is_err());
+        assert!(parse_siz(&s, 0).is_err());
     }
 
     #[test]
     fn parse_siz_rejects_bit_depth_over_32() {
         let mut s = valid_siz();
         s[36] = 0x7F; // Ssiz -> bit depth 128
-        assert!(parse_siz(&s).is_err());
+        assert!(parse_siz(&s, 0).is_err());
     }
 
     #[test]
@@ -844,6 +849,6 @@ mod tests {
         let mut s = valid_siz();
         put_u32(&mut s, 10, 8); // XOsiz = 8
         put_u32(&mut s, 26, 16); // XTOsiz = 16 > XOsiz
-        assert!(parse_siz(&s).is_err());
+        assert!(parse_siz(&s, 0).is_err());
     }
 }

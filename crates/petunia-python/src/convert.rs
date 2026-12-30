@@ -228,18 +228,24 @@ where
 }
 
 /// A numpy dtype petunia can round-trip, naming which [`SampleType`] it is and
-/// how one sample serialises to the native-endian bytes an [`Array`] stores.
+/// how samples serialise to the native-endian bytes an [`Array`] stores.
 trait NativeSample: numpy::Element + Copy {
     const SAMPLE_TYPE: SampleType;
-    fn push_ne(self, out: &mut Vec<u8>);
+    fn to_bytes(samples: &[Self]) -> Vec<u8>;
 }
 
 macro_rules! native_sample {
     ($t:ty, $st:expr) => {
         impl NativeSample for $t {
             const SAMPLE_TYPE: SampleType = $st;
-            fn push_ne(self, out: &mut Vec<u8>) {
-                out.extend_from_slice(&self.to_ne_bytes());
+            fn to_bytes(samples: &[Self]) -> Vec<u8> {
+                // Into chunks of a known size this is one copy of memory.
+                // Pushed onto a vector it took thirty times as long.
+                let mut out = vec![0u8; size_of_val(samples)];
+                for (to, s) in out.as_chunks_mut().0.iter_mut().zip(samples) {
+                    *to = s.to_ne_bytes();
+                }
+                out
             }
         }
     };
@@ -278,14 +284,12 @@ fn try_image_as<T: NativeSample>(array: &Bound<'_, PyAny>, stack: bool) -> PyRes
             }));
         }
     };
-    let samples = view.as_slice().map_err(|_| {
+    // `as_slice` also takes an array in Fortran order, such as a transposed
+    // one, and gives its samples column by column.
+    let samples = view.as_slice().ok().filter(|_| view.is_c_contiguous()).ok_or_else(|| {
         crate::PetuniaError::new_err("expected a C-contiguous array (use numpy.ascontiguousarray)")
     })?;
-    let mut data = Vec::with_capacity(samples.len() * T::SAMPLE_TYPE.bytes());
-    for s in samples {
-        s.push_ne(&mut data);
-    }
-    Array::from_raw(data, dims.map(|d| d as u32), layout, T::SAMPLE_TYPE)
+    Array::from_raw(T::to_bytes(samples), dims.map(|d| d as u32), layout, T::SAMPLE_TYPE)
     .map(Some)
     .map_err(|e| crate::PetuniaError::new_err(e.to_string()))
 }

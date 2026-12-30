@@ -58,7 +58,7 @@ A level with several optical paths reads planar, one channel per path, and an RG
 
 | Area | Supported |
 | --- | --- |
-| Container | Folder of SOP instances, explicit and implicit VR little-endian, images joined across instances by `ConcatenationUID` |
+| Container | Folder of SOP instances, where files that are not DICOM are left out with a note, explicit and implicit VR little-endian, images joined across instances by `ConcatenationUID` |
 | Frame addressing | `TILED_FULL` per PS3.3 C.7.6.17.3, `TILED_SPARSE`, frames spread over several fragments |
 | Transfer syntaxes | JPEG Baseline and Extended, JPEG 2000 and HTJ2K (lossless and lossy), native uncompressed, RLE |
 | Axes | Focal planes, optical paths as channels |

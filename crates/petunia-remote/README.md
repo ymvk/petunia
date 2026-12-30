@@ -38,11 +38,12 @@ let source = source.with_coalesce_block(1 << 20).with_readahead_budget(64 << 20)
 | Area | Supported |
 | --- | --- |
 | Schemes | `file`, `http`, `https`, `s3`, `gs`, `azure`, `webdav`, `webdavs`, `ftp`, `ftps` |
-| S3 | Access key, secret, session token, region, endpoint, forced anonymous, the `AWS_*` environment variables |
-| GCS | Inline credential, credential path, forced anonymous |
+| S3 | Access key, secret, session token, region, endpoint, forced anonymous, the `AWS_*` environment variables, and `credential_chain` for profiles, `~/.aws` and instance roles |
+| GCS | Inline credential, credential path, Application Default Credentials, forced anonymous |
 | Azure | `azure://account/container/key`, account key, SAS token, endpoint override |
 | WebDAV, FTP | Basic auth, or `ftp://user:password@host` userinfo |
 | Resilience | Retry with jittered backoff, per-request timeouts |
+| Forked processes | A source opened before a fork reads in the child; on macOS not over an encrypted scheme |
 | Reads | Aligned block coalescing, concurrent readahead through `Source::prefetch` |
 
 ## Dependencies

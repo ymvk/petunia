@@ -27,6 +27,15 @@ use crate::deflate;
 /// [`Error::InvalidOperation`] for more than one plane or a channel count PNG
 /// cannot hold.
 pub fn encode(img: &Array, mpp: Option<(f64, f64)>) -> Result<Vec<u8>> {
+    encode_in_chunks(img, mpp, IDAT_MOST)
+}
+
+/// The most image data one chunk is given, 1 GiB. A chunk's length may not
+/// pass `2^31 - 1`, so an image that deflates to more takes several chunks.
+const IDAT_MOST: usize = 1 << 30;
+
+/// [`encode`], with at most `most` bytes of image data to a chunk.
+fn encode_in_chunks(img: &Array, mpp: Option<(f64, f64)>, most: usize) -> Result<Vec<u8>> {
     let refuse = |reason: String| Error::InvalidOperation { operation: "png::encode", reason };
     if img.t() != 1 || img.z() != 1 {
         return Err(refuse(format!(
@@ -85,17 +94,20 @@ pub fn encode(img: &Array, mpp: Option<(f64, f64)>) -> Result<Vec<u8>> {
         phys[8] = 1; // the unit is the metre
         chunk(&mut out, b"pHYs", &phys);
     }
-    // Stream IDAT directly into `out`, then backpatch its length and CRC.
-    let len_at = out.len();
-    out.extend_from_slice(&[0; 4]);
-    let crc_start = out.len();
-    out.extend_from_slice(b"IDAT");
-    let data_start = out.len();
-    deflate::compress_zlib_into(&raw, 6, &mut out);
-    let data_len = (out.len() - data_start) as u32;
-    out[len_at..len_at + 4].copy_from_slice(&data_len.to_be_bytes());
-    let crc = petunia_kernels::crc::crc32(&out[crc_start..]);
-    out.extend_from_slice(&crc.to_be_bytes());
+    // Stream the image data directly into `out`, each chunk's length and CRC
+    // written once it is full.
+    let mut data = begin_chunk(&mut out, b"IDAT");
+    deflate::compress_zlib_to(&raw, 6, |mut piece| {
+        while out.len() - data + piece.len() > most {
+            let (fits, rest) = piece.split_at(most - (out.len() - data));
+            out.extend_from_slice(fits);
+            end_chunk(&mut out, data);
+            data = begin_chunk(&mut out, b"IDAT");
+            piece = rest;
+        }
+        out.extend_from_slice(piece);
+    });
+    end_chunk(&mut out, data);
     chunk(&mut out, b"IEND", &[]);
     Ok(out)
 }
@@ -326,11 +338,25 @@ fn per_metre(mpp: f64) -> Option<u32> {
 }
 
 fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], payload: &[u8]) {
-    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    let start = out.len();
-    out.extend_from_slice(kind);
+    let data = begin_chunk(out, kind);
     out.extend_from_slice(payload);
-    let crc = petunia_kernels::crc::crc32(&out[start..]);
+    end_chunk(out, data);
+}
+
+/// Start a chunk whose payload is written to `out` next, returning where the
+/// payload starts, for [`end_chunk`].
+fn begin_chunk(out: &mut Vec<u8>, kind: &[u8; 4]) -> usize {
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(kind);
+    out.len()
+}
+
+/// Finish the chunk whose payload is `out` from `data` on, writing its length
+/// and its CRC, which covers the kind as well.
+fn end_chunk(out: &mut Vec<u8>, data: usize) {
+    let len = (out.len() - data) as u32;
+    out[data - 8..data - 4].copy_from_slice(&len.to_be_bytes());
+    let crc = petunia_kernels::crc::crc32(&out[data - 4..]);
     out.extend_from_slice(&crc.to_be_bytes());
 }
 
@@ -432,6 +458,52 @@ mod tests {
         assert!(decode(&tall).is_err());
         tall[20..24].copy_from_slice(&u32::MAX.to_be_bytes());
         assert!(decode(&tall).is_err());
+    }
+
+    /// The chunks of `png`, each its kind and payload, their CRCs checked.
+    fn chunks(png: &[u8]) -> Vec<(&[u8], &[u8])> {
+        let (mut at, mut out) = (8, Vec::new());
+        while at < png.len() {
+            let len = u32::from_be_bytes(png[at..at + 4].try_into().unwrap()) as usize;
+            let end = at + 8 + len;
+            let crc = petunia_kernels::crc::crc32(&png[at + 4..end]);
+            assert_eq!(png[end..end + 4], crc.to_be_bytes(), "the chunk at {at}");
+            out.push((&png[at + 4..at + 8], &png[at + 8..end]));
+            at = end + 4;
+        }
+        out
+    }
+
+    /// Image data past the most a chunk is given goes into several, which
+    /// decode to the same pixels and hold the same stream as one would.
+    #[test]
+    fn image_data_past_the_limit_is_split_into_chunks() {
+        let mut img = Array::new([1, 1, 200, 300, 3], ChannelStorage::Interleaved, SampleType::U8);
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        for b in img.as_mut_slice() {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            *b = seed as u8;
+        }
+        let whole = encode(&img, None).unwrap();
+        let data = |png: &[u8]| -> Vec<Vec<u8>> {
+            chunks(png).iter().filter(|(kind, _)| *kind == b"IDAT").map(|(_, payload)| payload.to_vec()).collect()
+        };
+        let one = data(&whole);
+        assert_eq!(one.len(), 1, "below the limit it is one chunk");
+        let len = one[0].len();
+        assert!(len > 100_000, "the stream is {len} bytes");
+        for most in [997, 4096, len / 2, len - 1] {
+            let png = encode_in_chunks(&img, None, most).unwrap();
+            let parts = data(&png);
+            assert_eq!(parts.len(), len.div_ceil(most), "chunks of {most}");
+            assert!(parts.iter().all(|p| !p.is_empty() && p.len() <= most));
+            assert!(parts.concat() == one[0], "chunks of {most} hold the same stream");
+            assert!(decode(&png).unwrap().unwrap().pixels == img.as_slice(), "chunks of {most} decode");
+        }
+        // A stream that just fits stays one chunk, and the file is the same.
+        assert!(encode_in_chunks(&img, None, len).unwrap() == whole);
     }
 
     #[test]

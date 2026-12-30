@@ -20,8 +20,9 @@
 //! level, and for the width from the index, since the table holds the same
 //! number of intervals for every MCU row.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
+use petunia_core::cache::OnceValue;
 use petunia_core::schedule::{self, copy_rect, Canvas, DstRows, Job};
 use petunia_core::{Array, Axes, AxisExtent, ChannelStorage, Error, LevelBackend, LevelInfo, LevelRect, Photometric, Result, SampleType, Selection};
 
@@ -49,10 +50,10 @@ pub struct Level {
     /// `from_parsed`'s cost, so deferring it to the first `decode` call keeps
     /// `Scan::open` fast on a large file. For a non-JPEG compression the cell
     /// stays empty and is never populated.
-    jpeg_info: OnceLock<jpeg::JpegInfo>,
+    jpeg_info: OnceValue<jpeg::JpegInfo>,
     /// The strip's bytes before its first restart interval, its JPEG
     /// headers, kept from the first band read through a source that reads.
-    head: OnceLock<Vec<u8>>,
+    head: OnceValue<Vec<u8>>,
     compression: u16,
 }
 
@@ -168,8 +169,8 @@ impl Level {
         let strip_offset = parsed.strip_offsets[0];
         let strip_byte_count = parsed.strip_byte_counts[0];
 
-        let jpeg_info = OnceLock::new();
-        let head = OnceLock::new();
+        let jpeg_info = OnceValue::new();
+        let head = OnceValue::new();
 
         Ok(Level {
             source,
@@ -207,7 +208,7 @@ impl Level {
     ///
     /// Returns `None` for a non-JPEG compression, where there is nothing to
     /// parse. Two threads racing to first-touch is harmless, because both
-    /// produce identical `JpegInfo`, `OnceLock` keeps one, and the other parse
+    /// produce identical `JpegInfo`, the cell keeps one, and the other parse
     /// is dropped.
     fn jpeg_info(&self) -> Result<Option<&jpeg::JpegInfo>> {
         if self.compression != tags::COMP_JPEG {
@@ -508,7 +509,7 @@ impl Level {
             _ => {
                 let head = self.source.range(self.strip_offset, first as usize)?.into_owned();
                 bytes.extend_from_slice(&head);
-                let _ = self.head.set(head);
+                self.head.get_or_init(|| head);
             }
         }
         // The window's starts, with each row's end: the start after its last

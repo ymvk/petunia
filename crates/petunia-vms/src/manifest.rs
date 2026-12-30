@@ -15,7 +15,8 @@
 //! can mirror them as `hamamatsu.<Key>` properties.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::error::{Error, Result};
 
@@ -268,15 +269,41 @@ pub fn parse_manifest(text: &str) -> Result<Manifest> {
     })
 }
 
+/// The `what` that a manifest calls `name`, a file in the manifest's folder
+/// `dir` or in one within it.
+pub(crate) fn named_file(dir: &Path, name: &str, what: &str) -> Result<PathBuf> {
+    // A name without folders is not looked for, since opening the file says
+    // whether it is there, and asking first made an open a sixth slower.
+    if !name.contains('\\') && Path::new(name).file_name() == Some(name.as_ref()) {
+        return Ok(dir.join(name));
+    }
+    petunia_core::source::sibling(dir, name).ok_or_else(|| {
+        let missing = std::io::Error::new(std::io::ErrorKind::NotFound, "no such file beside the manifest");
+        in_file(what, &dir.join(name), missing)
+    })
+}
+
+/// The error `e` of reading the `what` at `path`, saying so. An i/o error
+/// stays one.
+pub(crate) fn in_file(what: &str, path: &Path, e: impl Into<Error>) -> Error {
+    match e.into() {
+        Error::Io(e) => Error::Io(std::io::Error::new(e.kind(), format!("VMS {what} {}: {e}", path.display()))),
+        e => Error::InvalidFormat(format!("VMS {what} {}: {e}", path.display())),
+    }
+}
+
+/// The `what` at `path`, opened. The error of opening a file names it already.
+pub(crate) fn open_named(path: &Path, what: &str) -> Result<Arc<dyn petunia_core::Source>> {
+    petunia_core::source::open_file(path).map_err(|e| match e {
+        Error::Io(e) => Error::Io(std::io::Error::new(e.kind(), format!("VMS {what} {e}"))),
+        e => e,
+    })
+}
+
 /// Read and parse a `.vms` manifest from disk.
 pub fn parse_manifest_file(path: impl AsRef<Path>) -> Result<Manifest> {
     let path = path.as_ref();
-    let bytes = std::fs::read(path).map_err(|e| {
-        Error::InvalidFormat(format!(
-            "VMS manifest: cannot read {}: {e}",
-            path.display()
-        ))
-    })?;
+    let bytes = std::fs::read(path).map_err(|e| in_file("manifest", path, e))?;
     // VMS files are Windows-style ASCII / Latin-1 in practice; treat
     // as UTF-8-ish via `from_utf8_lossy` so a stray non-ASCII byte
     // doesn't kill the parse.

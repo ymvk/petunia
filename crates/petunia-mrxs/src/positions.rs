@@ -30,6 +30,9 @@ use crate::error::{Error, Result};
 use crate::index::IndexData;
 use crate::manifest::Manifest;
 
+/// The bytes of one record.
+const RECORD_LEN: usize = 9;
+
 /// Per-camera-position record from the slide-position buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Position {
@@ -148,7 +151,7 @@ fn try_v22(
     // index entry's offset already points past any Data*.dat
     // header.
     let blob = data_files.range(entry.file, entry.offset, entry.length)?;
-    let raw = deflate_decompress(&blob).map_err(|e| {
+    let raw = inflate_records(&blob, manifest).map_err(|e| {
         Error::InvalidFormat(format!(
             "MIRAX position buffer (v2.2): DEFLATE decompress failed: {e}"
         ))
@@ -205,12 +208,13 @@ fn lookup_nonhier_record(
         .find(|r| r.layer_index == layer_idx && r.value_index == value_idx)
 }
 
-fn deflate_decompress(input: &[u8]) -> std::result::Result<Vec<u8>, String> {
+fn inflate_records(input: &[u8], manifest: &Manifest) -> petunia_core::Result<Vec<u8>> {
+    // The manifest says how many records there are, and a blob that holds more
+    // or fewer still inflates.
+    let len = usize::try_from(manifest.position_count()).unwrap_or(usize::MAX).saturating_mul(RECORD_LEN);
     // Some MIRAX writers ship raw DEFLATE without the 2-byte zlib header, so
     // fall back to the raw-deflate decoder.
-    petunia_codec::deflate::inflate_zlib(input)
-        .or_else(|_| petunia_codec::deflate::inflate_raw(input))
-        .map_err(|e| format!("MIRAX position buffer deflate: {e}"))
+    petunia_codec::deflate::inflate_zlib_sized(input, len).or_else(|_| petunia_codec::deflate::inflate_raw_sized(input, len))
 }
 
 fn decode_position_records(
@@ -218,15 +222,14 @@ fn decode_position_records(
     manifest: &Manifest,
     compressed: bool,
 ) -> Result<PositionBuffer> {
-    const REC: usize = 9;
-    if bytes.len() < REC {
+    if bytes.len() < RECORD_LEN {
         return Ok(PositionBuffer {
             positions: Vec::new(),
             compressed,
             has_meaningful_flags: false,
         });
     }
-    let n_positions = bytes.len() / REC;
+    let n_positions = bytes.len() / RECORD_LEN;
     let expected = manifest.position_count();
     // Tolerate the buffer being smaller (some fixtures truncate
     // the trailing all-zero rows) or slightly larger (alignment
@@ -236,7 +239,7 @@ fn decode_position_records(
     let mut positions = Vec::with_capacity(cap);
     let mut has_flag = false;
     for i in 0..cap {
-        let off = i * REC;
+        let off = i * RECORD_LEN;
         let flag = bytes[off];
         let x = i32::from_le_bytes([
             bytes[off + 1],
@@ -395,4 +398,24 @@ mod tests {
         assert_eq!(buf.len(), 2);
     }
 
+    /// The records inflate into room for as many as the manifest states, with
+    /// or without the zlib header, and a blob that holds fewer or more does too.
+    #[test]
+    fn inflates_the_records_a_manifest_states() {
+        for held in [4, 1, 9] {
+            // Four camera frames.
+            let m = make_synth_manifest(8, 8);
+            let records = make_synth_records(held, true);
+            let zlib = petunia_codec::deflate::compress_zlib(&records, 6);
+            for blob in [&zlib[..], &zlib[2..zlib.len() - 4]] {
+                let raw = inflate_records(blob, &m).unwrap();
+                assert_eq!(raw, records);
+                assert!(held != 4 || raw.capacity() == raw.len());
+            }
+            assert!(inflate_records(&zlib[..zlib.len() / 2], &m).is_err());
+        }
+        // A manifest may state more than any file holds.
+        let zlib = petunia_codec::deflate::compress_zlib(&make_synth_records(4, true), 6);
+        assert_eq!(inflate_records(&zlib, &make_synth_manifest(u32::MAX, u32::MAX)).unwrap().len(), 36);
+    }
 }

@@ -18,7 +18,8 @@
 //! [`inflate`] run through raw pointers on every target, checking each
 //! sequence or each round of symbols once rather than each access, and are
 //! tested against plain decoders. [`pool`] keeps threads from
-//! one call to the next for work split across a call's threads. This crate is the one place
+//! one call to the next for work split across a call's threads, and [`wait`]
+//! has the locks whose waits a forked process survives. This crate is the one place
 //! outside the JPEG and zstd decoders where petunia uses `unsafe`; the crates
 //! that call it stay free of it.
 //!
@@ -43,4 +44,5 @@ pub mod snappy;
 pub mod swap;
 pub mod vp8;
 pub mod vp8l;
+pub mod wait;
 pub mod ycc;

@@ -542,8 +542,13 @@ impl Array {
         };
         let mut shape = per.to_vec();
         shape.push(2);
-        let mut bytes = vec![0u8; 16 * n as usize];
+        // Made once the store has given the index, whose length bounds it.
+        let mut bytes = Vec::new();
         let held = self.store.read(key, Some((at, len)), &mut |stored| {
+            if stored.len() as u64 != len {
+                return Err(Error::InvalidFormat(format!("zarr shard {key}: {} bytes stored for an index of {len}", stored.len())));
+            }
+            bytes = vec![0u8; 16 * n as usize];
             sharding.index_codecs.decode(stored, &shape, DataType::UInt64, &mut bytes)
         })?;
         if !held {
@@ -588,12 +593,30 @@ struct Ctx<'a> {
 pub(crate) mod pool {
     use std::cell::RefCell;
 
+    use petunia_core::{Error, Result};
+
     /// The most buffers kept per thread, and the most bytes one may hold to be kept.
     const KEEP_PER_THREAD: usize = 2;
-    const KEEP_BYTES: usize = 8 << 20;
+    pub(crate) const KEEP_BYTES: usize = 8 << 20;
 
     thread_local! {
         static BUFS: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// `n` zero bytes, which take no memory until they are written, or an
+    /// error when there is no room for them, as for a chunk of a size that
+    /// only a damaged `zarr.json` claims.
+    pub(crate) fn zeroed(n: usize) -> Result<Vec<u8>> {
+        if n > KEEP_BYTES {
+            let mut room = Vec::<u8>::new();
+            let fits = room.try_reserve_exact(n).is_ok();
+            // Else the compiler may leave the unused allocation out.
+            std::hint::black_box(&room);
+            if !fits {
+                return Err(Error::InvalidFormat(format!("a zarr chunk of {n} bytes does not fit in memory")));
+            }
+        }
+        Ok(vec![0; n])
     }
 
     /// Call `f` with a buffer of `n` bytes, whose contents are unspecified.
@@ -660,11 +683,10 @@ impl Ctx<'_> {
             let chunk = match cache.get(&u.key, u.range) {
                 Some(c) => c,
                 None => {
-                    let mut buf = vec![0u8; chunk_bytes];
-                    if !self.decode(u, &mut buf)? {
+                    let Some(chunk) = self.decoded(u, chunk_bytes)? else {
                         return self.fill(part, dest);
-                    }
-                    let c = Arc::new(buf);
+                    };
+                    let c = Arc::new(chunk);
                     cache.insert(&u.key, u.range, Arc::clone(&c));
                     c
                 }
@@ -679,13 +701,20 @@ impl Ctx<'_> {
                 Dest::Segments(segs) => &mut segs[0][..],
                 Dest::Blocks(blocks) => blocks.whole().expect("a straight part is one run of the answer"),
             };
-            if !self.decode(u, dst)? {
+            if !self.stored(u, &mut |stored| self.decode(stored, dst))? {
                 return self.fill(part, Dest::Segments(&mut [dst]));
             }
             return Ok(());
         }
+        if chunk_bytes > pool::KEEP_BYTES {
+            let Some(chunk) = self.decoded(u, chunk_bytes)? else {
+                return self.fill(part, dest);
+            };
+            self.place(&chunk, part, dest);
+            return Ok(());
+        }
         pool::with(chunk_bytes, |c| {
-            if !self.decode(u, c)? {
+            if !self.stored(u, &mut |stored| self.decode(stored, c))? {
                 return self.fill(part, dest);
             }
             self.place(c, part, dest);
@@ -693,13 +722,29 @@ impl Ctx<'_> {
         })
     }
 
-    /// Decode the unit into `buf`, through the encoded cache when there is
-    /// one; `false` when the store holds no such value.
-    fn decode(&self, u: &Unit, buf: &mut [u8]) -> Result<bool> {
-        let (codecs, shape, dtype, spare) = (self.codecs, self.shape, self.array.meta.data_type, self.spare);
+    /// The unit's chunk of `len` bytes in a buffer of its own, or `None` when
+    /// the store has no such value. The buffer is made once the store has, as
+    /// an absent chunk needs none, whatever size its `zarr.json` claims.
+    fn decoded(&self, u: &Unit, len: usize) -> Result<Option<Vec<u8>>> {
+        let mut chunk = Vec::new();
+        let held = self.stored(u, &mut |stored| {
+            chunk = pool::zeroed(len)?;
+            self.decode(stored, &mut chunk)
+        })?;
+        Ok(held.then_some(chunk))
+    }
+
+    /// Decode the unit's stored bytes into `buf`.
+    fn decode(&self, stored: &[u8], buf: &mut [u8]) -> Result<()> {
+        self.codecs.decode_split(stored, self.shape, self.array.meta.data_type, buf, self.spare)
+    }
+
+    /// Call `f` with the unit's stored bytes, through the encoded cache when
+    /// there is one; `false` when the store holds no such value.
+    fn stored(&self, u: &Unit, f: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<bool> {
         let store = &self.array.store;
         let Some(cache) = self.array.cache.as_ref().filter(|c| c.mode() == CacheMode::Encoded) else {
-            return store.read(&u.key, u.range, &mut |stored| codecs.decode_split(stored, shape, dtype, buf, spare));
+            return store.read(&u.key, u.range, f);
         };
         let stored = match cache.get(&u.key, u.range) {
             Some(v) => v,
@@ -716,7 +761,7 @@ impl Ctx<'_> {
                 v
             }
         };
-        codecs.decode_split(&stored, shape, dtype, buf, spare)?;
+        f(&stored)?;
         Ok(true)
     }
 
@@ -992,6 +1037,64 @@ mod tests {
         assert_eq!(grid_cover(&[6], &[10], &[4], &[8], Some(&[2])), vec![vec![0], vec![1]]);
         assert_eq!(grid_cover(&[13], &[1], &[4], &[8], Some(&[2])), vec![vec![1]]);
         assert!(grid_cover(&[0], &[8], &[4], &[8], Some(&[2])).is_empty());
+    }
+
+    /// A read of `[0..8, 0..8]` of a 512 x 512 array of bytes whose metadata
+    /// claims `chunk` and `codecs`, and whose store holds `stored` as its
+    /// first chunk.
+    fn crafted(chunk: [u64; 2], codecs: &str, stored: Option<&[u8]>, cached: bool) -> Result<Vec<u8>> {
+        let store = crate::MemStore::new();
+        let meta = format!(
+            r#"{{"zarr_format": 3, "node_type": "array", "shape": [512, 512], "data_type": "uint8",
+            "chunk_grid": {{"name": "regular", "configuration": {{"chunk_shape": {chunk:?}}}}},
+            "chunk_key_encoding": {{"name": "default"}}, "fill_value": 7, "codecs": [{codecs}]}}"#
+        );
+        crate::WritableStore::set(&store, "zarr.json", meta.as_bytes())?;
+        if let Some(stored) = stored {
+            crate::WritableStore::set(&store, "c/0/0", stored)?;
+        }
+        let cache = cached.then(|| Arc::new(ChunkCache::new(CacheMode::Decoded, 1 << 20)));
+        Array::open(Arc::new(store), "")?.with_cache(cache).read(&[0, 0], &[8, 8], 1)
+    }
+
+    fn sharded(inner: [u64; 2], index_at: &str) -> String {
+        format!(
+            r#"{{"name": "sharding_indexed", "configuration": {{"chunk_shape": {inner:?}, "codecs": [{{"name": "bytes"}}],
+            "index_codecs": [{{"name": "bytes", "configuration": {{"endian": "little"}}}}], "index_location": "{index_at}"}}}}"#
+        )
+    }
+
+    /// A chunk the store does not hold takes no memory, whatever size the
+    /// metadata gives it. No machine has room for this one.
+    #[test]
+    fn an_absent_chunk_is_filled_without_a_buffer() {
+        for cached in [false, true] {
+            assert_eq!(crafted([1 << 31, 1 << 31], r#"{"name": "bytes"}"#, None, cached).unwrap(), [7; 64]);
+        }
+    }
+
+    #[test]
+    fn metadata_that_claims_too_much_is_an_error() {
+        let bytes = r#"{"name": "bytes"}"#;
+        let refused = |chunk, codecs: &str, stored: &[u8]| {
+            [false, true].map(|cached| crafted(chunk, codecs, Some(stored), cached).unwrap_err().to_string())
+        };
+        for said in refused([1 << 31, 1 << 31], bytes, &[1; 64]) {
+            assert!(said.contains("does not fit in memory"), "{said}");
+        }
+        for said in refused([1 << 32, 1 << 32], bytes, &[1; 64]) {
+            assert!(said.contains("is too large"), "{said}");
+        }
+        // 2^56 inner chunks, whose index the store does not hold, then a
+        // number of them that wraps to none.
+        for index_at in ["start", "end"] {
+            for said in refused([1 << 28, 1 << 28], &sharded([1, 1], index_at), &[1; 64]) {
+                assert!(said.contains("64 bytes"), "{said}");
+            }
+            for said in refused([1 << 62, 4], &sharded([1, 1], index_at), &[1; 64]) {
+                assert!(said.contains("too large"), "{said}");
+            }
+        }
     }
 
     /// A 1024 x 1040 array of u16 in 128 x 96 chunks, every seventh one not

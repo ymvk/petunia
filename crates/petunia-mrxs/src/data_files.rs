@@ -25,7 +25,7 @@ use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use petunia_core::source::open_file;
+use petunia_core::source::{open_file, sibling};
 use petunia_core::Source;
 
 use crate::error::{Error, Result};
@@ -77,9 +77,14 @@ pub struct DataFiles {
 }
 
 impl DataFiles {
-    /// Open every file declared by `manifest.data_files`,
-    /// resolving relative names against `slide_dir` (the
-    /// `<basename>/` folder next to the .mrxs).
+    /// Open every file declared by `manifest.data_files`, each looked for in
+    /// `slide_dir` (the `<basename>/` folder next to the .mrxs) and nowhere
+    /// else, whatever path its name spells.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidFormat`] when one is not in the folder or is too short
+    /// for its header, and [`Error::Io`] when it cannot be opened.
     pub fn open(manifest: &Manifest, slide_dir: &Path) -> Result<Self> {
         let max_idx = manifest
             .data_files
@@ -90,7 +95,12 @@ impl DataFiles {
             .unwrap_or(0);
         let mut files: Vec<Option<DataFile>> = (0..max_idx).map(|_| None).collect();
         for (&num, name) in &manifest.data_files {
-            let path = slide_dir.join(name);
+            let path = located(slide_dir, name).ok_or_else(|| {
+                Error::InvalidFormat(format!(
+                    "MIRAX Slidedat.ini: FILE_{num} names {name:?}, which is not a file in {}",
+                    slide_dir.display()
+                ))
+            })?;
             files[num as usize] = Some(open_one(num, path)?);
         }
         Ok(Self { files })
@@ -124,14 +134,19 @@ impl DataFiles {
     }
 }
 
+/// Where the data file `name` is in `slide_dir`, if it is there.
+///
+/// A bare file name, which is what scanners write, is not looked for here,
+/// since opening it says whether it is there.
+fn located(slide_dir: &Path, name: &str) -> Option<PathBuf> {
+    if Path::new(name).file_name() == Some(name.as_ref()) && !name.contains('\\') {
+        return Some(slide_dir.join(name));
+    }
+    sibling(slide_dir, name)
+}
+
 fn open_one(num: u32, path: PathBuf) -> Result<DataFile> {
-    let source = open_file(&path).map_err(|e| {
-        Error::InvalidFormat(format!(
-            "MIRAX Data{:04}.dat: cannot open {}: {e}",
-            num,
-            path.display()
-        ))
-    })?;
+    let source = open_file(&path)?;
     if source.len() < DATA_FILE_HEADER_LEN as u64 {
         return Err(Error::InvalidFormat(format!(
             "MIRAX Data{:04}.dat: file too short for header ({} bytes)",

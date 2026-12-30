@@ -28,12 +28,12 @@ pub const REMOTE_SCHEMES: [&str; 8] = ["file", "http", "https", "s3", "gs", "azu
 /// Whether `input` names a remote object rather than a local path.
 ///
 /// Matches on `<scheme>://` specifically, because a Windows path such as
-/// `C:\slides\a.svs` has a colon but no `//`. An unknown scheme is left to the
-/// filesystem, so the error says "no such file" where a remote failure would
-/// be an invention.
+/// `C:\slides\a.svs` has a colon but no `//`. A scheme may be in capitals, as
+/// in any URL. An unknown scheme is left to the filesystem, so the error says
+/// "no such file" where a remote failure would be an invention.
 pub fn looks_like_url(input: &str) -> bool {
     match input.split_once("://") {
-        Some((scheme, rest)) => !rest.is_empty() && REMOTE_SCHEMES.contains(&scheme),
+        Some((scheme, rest)) => !rest.is_empty() && REMOTE_SCHEMES.iter().any(|known| known.eq_ignore_ascii_case(scheme)),
         None => false,
     }
 }
@@ -132,7 +132,16 @@ pub fn open(path: impl AsRef<Path>) -> Result<Scan> {
         )));
     }
     match detect_local(path)? {
-        Detected::Path(backend) => open_backend(backend, path),
+        // Each reader looks for a file of its own first, and says that what it
+        // found is no slide of its format. Where nothing is there, that is the
+        // error.
+        Detected::Path(backend) => open_backend(backend, path).map_err(|e| match path.try_exists() {
+            Ok(false) => Error::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("{}: no such file or directory", path.display()),
+            )),
+            _ => e,
+        }),
         Detected::Opened(backend, source, parsed) => open_source(backend, source, parsed, path),
         #[cfg(feature = "dicom")]
         Detected::DicomFolder(files) => Ok(petunia_dicom::Scan::open_listed(path, files)?.to_scan()),
@@ -143,8 +152,8 @@ pub fn open(path: impl AsRef<Path>) -> Result<Scan> {
 /// Credentials, resilience and caching for a remote open.
 ///
 /// `Default` is the ambient behaviour. Credentials come from the environment,
-/// public buckets fall back to anonymous, and there is no retry and no chunk
-/// cache.
+/// public S3 and GCS buckets fall back to anonymous, and there is no retry and
+/// no chunk cache.
 ///
 /// ```no_run
 /// use petunia::OpenOptions;
@@ -268,12 +277,32 @@ pub fn open_remote_with(url: &str, opts: &OpenOptions) -> Result<Scan> {
             std::path::Path::new(url),
         )?
         .to_scan()),
-        other => Err(Error::UnsupportedFormat(format!(
-            "{} slides cannot be opened remotely: the format resolves sibling \
-             files by path, which a single-object URL cannot express",
-            other.feature_name()
-        ))),
+        Backend::Trestle | Backend::Dicom | Backend::Vms | Backend::Mrxs | Backend::Vsi => {
+            Err(Error::UnsupportedFormat(format!(
+                "{} slides cannot be opened remotely: the format resolves sibling \
+                 files by path, which a single-object URL cannot express",
+                backend.feature_name()
+            )))
+        }
+        // What is left reads one object, by a reader this build has not got.
+        other => disabled(other.feature_name()),
     }
+}
+
+/// [`open_remote_with`], and the segmentation masks of an OME-Zarr store for
+/// [`ConvertOptions::labels`](crate::convert::ConvertOptions::labels), which a
+/// [`Scan`] cannot carry. A slide of another format has none.
+///
+/// # Errors
+///
+/// As [`open_remote`].
+#[cfg(all(feature = "remote", feature = "ome-zarr-write"))]
+pub fn open_remote_labelled(url: &str, opts: &OpenOptions) -> Result<(Scan, Vec<crate::convert::LabelSpec>)> {
+    if detect_remote_backend(url)? == Backend::OmeZarr {
+        let store = ome_zarr_store(url, opts)?;
+        return Ok((store.to_scan(), store.label_specs()));
+    }
+    Ok((open_remote_with(url, opts)?, Vec::new()))
 }
 
 /// The zarr family reads remotely through its own keyed-range store rather than
@@ -283,9 +312,11 @@ pub fn open_remote_with(url: &str, opts: &OpenOptions) -> Result<Scan> {
 /// off here.
 #[cfg(all(feature = "remote", feature = "ome-zarr"))]
 fn open_ome_zarr_remote(url: &str, opts: &OpenOptions) -> Result<Scan> {
-    Ok(petunia_ome_zarr::Scan::open_remote_with(url, &opts.remote)?
-        .with_chunk_cache(opts.chunk_cache)
-        .to_scan())
+    Ok(ome_zarr_store(url, opts)?.to_scan())
+}
+#[cfg(all(feature = "remote", feature = "ome-zarr"))]
+fn ome_zarr_store(url: &str, opts: &OpenOptions) -> Result<petunia_ome_zarr::Scan> {
+    Ok(petunia_ome_zarr::Scan::open_remote_with(url, &opts.remote)?.with_chunk_cache(opts.chunk_cache))
 }
 #[cfg(all(feature = "remote", not(feature = "ome-zarr")))]
 fn open_ome_zarr_remote(_: &str, _: &OpenOptions) -> Result<Scan> {
@@ -1046,17 +1077,54 @@ mod tests {
         assert!(msg.contains("`remote` feature") && msg.contains("https"), "{msg}");
     }
 
+    #[test]
+    fn a_scheme_in_capitals_is_a_url() {
+        for scheme in REMOTE_SCHEMES {
+            for url in [format!("{scheme}://host/a.svs"), format!("{}://host/a.svs", scheme.to_uppercase())] {
+                assert!(looks_like_url(&url), "{url}");
+            }
+        }
+        assert!(looks_like_url("Https://host/a.svs"));
+        assert!(!looks_like_url("HTTPS://") && !looks_like_url("C://slides/a.svs"));
+    }
+
+    /// A URL is refused because the format is of several files or because this
+    /// build has no reader for it, and the error says which.
+    #[cfg(all(feature = "remote", unix))]
+    #[test]
+    fn a_remote_open_says_what_is_in_the_way() {
+        let refused = |scheme: &str, name: &str| {
+            let file = std::env::temp_dir().join(format!("petunia-remote-{}-{name}", std::process::id()));
+            std::fs::write(&file, [0; 4096]).unwrap();
+            let opened = open_remote(&format!("{scheme}://{}", file.display()));
+            std::fs::remove_file(&file).unwrap();
+            match opened {
+                Err(Error::UnsupportedFormat(why)) => why,
+                Err(other) => panic!("{name}: {other}"),
+                Ok(_) => panic!("{name} opened"),
+            }
+        };
+        assert!(refused("file", "slide.mrxs").contains("sibling files"));
+        #[cfg(not(feature = "czi"))]
+        assert!(refused("file", "slide.czi").contains("requires the `czi` Cargo feature"));
+        #[cfg(not(feature = "isyntax"))]
+        assert!(refused("FILE", "slide.isyntax").contains("requires the `isyntax` Cargo feature"));
+    }
+
     /// A path with no extension a reader claims is sniffed, and one that
     /// does not exist fails as a missing file, not as a malformed slide.
     #[test]
     fn a_missing_file_is_an_io_error() {
-        match open("no/such/slide.bin") {
-            Err(Error::Io(e)) => {
-                assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
-                assert!(e.to_string().contains("no/such/slide.bin"), "{e}");
+        for name in ["bin", "svs", "mrxs", "dcm", "vms", "ome.zarr", "zarr", "ozx", "czi", "isyntax", "ndpi", "scn", "png"] {
+            let path = format!("no/such/slide.{name}");
+            match open(&path) {
+                Err(Error::Io(e)) => {
+                    assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{name}: {e}");
+                    assert_eq!(e.to_string().matches(&path).count(), 1, "{e}");
+                }
+                Err(other) => panic!("a missing {name} reported as {other:?}"),
+                Ok(_) => panic!("a missing {name} opened"),
             }
-            Err(other) => panic!("a missing file reported as {other:?}"),
-            Ok(_) => panic!("a missing file opened"),
         }
     }
 

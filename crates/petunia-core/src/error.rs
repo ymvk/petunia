@@ -38,6 +38,9 @@ pub enum Error {
 
     /// A requested range falls outside an axis's declared extent.
     ///
+    /// `requested` is the last index asked for, and `extent` the number of
+    /// positions the axis has.
+    ///
     /// The extent is published through `Axes` and `LevelInfo` before any read.
     AxisOutOfRange { axis: Axis, requested: u32, extent: u32 },
 
@@ -82,7 +85,7 @@ impl fmt::Display for Error {
             Error::AxisOutOfRange { axis, requested, extent } => {
                 write!(
                     f,
-                    "axis {axis:?}: requested index {requested} exceeds extent {extent}"
+                    "axis {axis:?}: index {requested} out of bounds (size {extent})"
                 )
             }
             Error::AxisUnreadable { axis, requested_range, pinned_at, backend } => {

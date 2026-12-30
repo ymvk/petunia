@@ -58,13 +58,13 @@ mod fse;
 mod huffman;
 #[cfg(all(target_arch = "x86_64", not(petunia_force_scalar)))]
 mod kernel;
-#[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
+#[cfg(all(target_arch = "aarch64", not(petunia_force_scalar), not(miri)))]
 #[path = "kernel_a64.rs"]
 mod kernel;
 #[cfg(all(target_arch = "x86_64", not(petunia_force_scalar)))]
 mod lanes;
 mod literals;
-#[cfg(all(target_arch = "aarch64", not(petunia_force_scalar)))]
+#[cfg(all(target_arch = "aarch64", not(petunia_force_scalar), not(miri)))]
 mod legs;
 mod relay;
 mod sequences;

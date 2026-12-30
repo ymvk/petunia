@@ -50,6 +50,8 @@ pub use write::{write, write_image, writer_for};
 
 #[cfg(feature = "remote")]
 pub use dispatch::{OpenOptions, open_remote, open_remote_with};
+#[cfg(all(feature = "remote", feature = "ome-zarr-write"))]
+pub use dispatch::open_remote_labelled;
 
 #[cfg(feature = "icc")]
 pub use petunia_core::SrgbTransform;

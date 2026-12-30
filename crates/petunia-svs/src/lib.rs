@@ -41,8 +41,8 @@
 //! SVS has no Z, C or T axes. Every image's [`Axes`] is all-absent, with the
 //! three RGB samples on the C axis, and reads pass [`Plane::ZERO`]. Reads
 //! return raw device RGB with no colour management; enable the core `icc`
-//! feature to convert to sRGB in place. Planar, palette and CMYK layouts are
-//! refused.
+//! feature to convert to sRGB in place. CMYK samples, and YCbCr ones without an
+//! image codec, read as the channels the file stores.
 
 pub mod annotations;
 pub mod aperio;

@@ -3853,6 +3853,7 @@ dependencies = [
  "base64",
  "petunia-codec",
  "petunia-core",
+ "petunia-tiff",
  "quick-xml 0.39.3",
 ]
 
@@ -3862,7 +3863,7 @@ version = "0.1.3"
 dependencies = [
  "petunia-codec",
  "petunia-core",
- "petunia-kernels",
+ "petunia-tiff",
  "quick-xml 0.39.3",
 ]
 

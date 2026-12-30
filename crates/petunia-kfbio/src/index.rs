@@ -57,13 +57,19 @@ pub struct Tile {
 ///
 /// Over a source resident in memory, as a mapped file is, each record is read
 /// from the source when it is asked for, so the index costs only the levels'
-/// grids. Over any other source the records are read once, here.
+/// grids. Over any other source the records are read once, many at a time, and
+/// held.
 pub struct Records {
     source: Arc<dyn Source>,
     index_offset: u64,
     count: usize,
-    held: Option<Vec<Tile>>,
+    /// Each record's tile, and its magnification.
+    held: Option<(Vec<Tile>, Vec<f32>)>,
 }
+
+/// How many records are read at once, 4 MiB of them, which is the whole index
+/// of most slides.
+const RECORDS_AT_ONCE: usize = 1 << 16;
 
 impl Records {
     /// The `count` records at `index_offset` of `source`, each checked.
@@ -84,8 +90,9 @@ impl Records {
             )));
         }
         let mut records = Records { source, index_offset, count, held: None };
-        let mut held = Vec::new();
-        let keep = records.source.as_contiguous().is_none();
+        if records.source.as_contiguous().is_none() {
+            records.held = Some(records.read()?);
+        }
         for i in 0..count {
             let (tile, mag) = records.parse(i)?;
             if !mag.is_finite() || mag <= 0.0 {
@@ -99,14 +106,23 @@ impl Records {
                     tile.width, tile.height
                 )));
             }
-            if keep {
-                held.push(tile);
-            }
-        }
-        if keep {
-            records.held = Some(held);
         }
         Ok(records)
+    }
+
+    /// Every record's tile and magnification.
+    fn read(&self) -> Result<(Vec<Tile>, Vec<f32>)> {
+        let mut held = (Vec::new(), Vec::new());
+        for first in (0..self.count).step_by(RECORDS_AT_ONCE) {
+            let n = RECORDS_AT_ONCE.min(self.count - first);
+            let bytes = self.source.range(self.at(first), n * INDEX_RECORD_LEN)?;
+            for (i, record) in bytes.as_chunks::<INDEX_RECORD_LEN>().0.iter().enumerate() {
+                let (tile, mag) = self.decode(first + i, record)?;
+                held.0.push(tile);
+                held.1.push(mag);
+            }
+        }
+        Ok(held)
     }
 
     /// The number of records.
@@ -114,29 +130,39 @@ impl Records {
         self.count
     }
 
-    /// Record `i`'s tile and magnification, read from the source.
+    /// Where record `i` starts.
+    fn at(&self, i: usize) -> u64 {
+        self.index_offset + (i * INDEX_RECORD_LEN) as u64
+    }
+
+    /// Record `i`'s tile and magnification.
+    #[inline(always)]
     fn parse(&self, i: usize) -> Result<(Tile, f32)> {
-        let at = self.index_offset + (i * INDEX_RECORD_LEN) as u64;
-        let r = self.source.range(at, INDEX_RECORD_LEN)?;
-        if !header::opens(&r, 0, KIND_TILE) || !header::closes(&r, 60, KIND_TILE) {
+        match &self.held {
+            Some((tiles, mags)) => Ok((tiles[i], mags[i])),
+            None => self.decode(i, &self.source.range(self.at(i), INDEX_RECORD_LEN)?),
+        }
+    }
+
+    /// The tile and magnification that the bytes `r` of record `i` state.
+    #[inline(always)]
+    fn decode(&self, i: usize, r: &[u8]) -> Result<(Tile, f32)> {
+        if !header::opens(r, 0, KIND_TILE) || !header::closes(r, 60, KIND_TILE) {
             return Err(Error::InvalidFormat(format!(
                 "KFBio: tile index record {i} is not framed as one"
             )));
         }
-        let g = |o: usize| header::u32_at(&r, o).unwrap_or(0);
+        let g = |o: usize| header::u32_at(r, o).unwrap_or(0);
         // Wrapping on purpose: the tiles precede the index, so the stored
         // value is a negative displacement written as a `u32`.
         let offset = u64::from(g(36).wrapping_add(self.index_offset as u32));
         let tile = Tile { x: g(4), y: g(8), width: g(12), height: g(16), offset, length: g(32) };
-        Ok((tile, header::f32_at(&r, 20).unwrap_or(0.0)))
+        Ok((tile, header::f32_at(r, 20).unwrap_or(0.0)))
     }
 
     /// Record `i`'s tile.
     fn tile(&self, i: usize) -> Option<Tile> {
-        match &self.held {
-            Some(held) => held.get(i).copied(),
-            None => self.parse(i).ok().map(|(t, _)| t),
-        }
+        self.parse(i).ok().map(|(t, _)| t)
     }
 }
 

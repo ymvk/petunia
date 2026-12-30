@@ -850,6 +850,16 @@ impl Queue {
     }
 }
 
+/// Set in a child, by its fork.
+static FORKED: AtomicBool = AtomicBool::new(false);
+
+/// Whether this process was forked from one that had a pool, or from a child
+/// of one, and still runs its program. Such a process can do less than one
+/// started anew. On macOS, for one, it cannot check a server's certificate.
+pub fn forked() -> bool {
+    FORKED.load(Ordering::Relaxed)
+}
+
 /// The cores this process may run on, at least one, asked of the system once.
 /// On Linux the answer comes from reading the process's control groups, a
 /// dozen system calls.
@@ -924,7 +934,8 @@ fn first_pool() -> &'static Pool {
 /// counts threads that do not exist, so work waits on them or runs on one
 /// thread, and the queue may have been copied while locked, which hangs. The
 /// child therefore drops its reference to that copy, and the next call makes
-/// a new one.
+/// a new one. A thread that forks inside a call also leaves the call's team in
+/// the child, where the team's other threads would take up its limit for good.
 ///
 /// Rust's own library takes a lock in every thread it starts, and a child
 /// copied while one is held can never start a thread. A fork therefore waits
@@ -932,8 +943,8 @@ fn first_pool() -> &'static Pool {
 /// over. Threads the rest of the program starts are out of reach here.
 #[cfg(all(unix, not(miri)))]
 mod fork {
-    use super::{Ordering, POOL, Pool, Queue};
-    use std::cell::Cell;
+    use super::{Ordering, PLACE, POOL, Place, Pool, Queue};
+    use std::cell::{Cell, RefCell};
     use std::ffi::c_int;
     use std::sync::{MutexGuard, Once};
 
@@ -944,10 +955,12 @@ mod fork {
         fn pthread_atfork(prepare: Handler, parent: Handler, child: Handler) -> c_int;
     }
 
+    /// The queue's lock, and the forking thread's place in a team.
+    type Kept = (MutexGuard<'static, Queue>, Option<Place>);
+
     thread_local! {
-        /// The queue's lock, held by a thread that forks from before the fork
-        /// until after it.
-        static HELD: Cell<Option<MutexGuard<'static, Queue>>> = const { Cell::new(None) };
+        /// What a thread that forks holds from before the fork until after it.
+        static HELD: Cell<Option<Kept>> = const { Cell::new(None) };
     }
 
     unsafe extern "C" fn before() {
@@ -967,19 +980,25 @@ mod fork {
             drop(queue);
             std::thread::yield_now();
         };
-        let _ = HELD.try_with(|held| held.set(Some(queue)));
+        // The place goes here, so that the child has only to leave it out.
+        let place = PLACE.try_with(RefCell::take).unwrap_or(None);
+        let _ = HELD.try_with(|held| held.set(Some((queue, place))));
     }
 
     unsafe extern "C" fn in_parent() {
-        let _ = HELD.try_with(|held| drop(held.take()));
+        if let Ok(Some((queue, place))) = HELD.try_with(Cell::take) {
+            drop(queue);
+            let _ = PLACE.try_with(|p| p.replace(place));
+        }
     }
 
     /// Only stores, which are safe in a child of a process with several
     /// threads, where little else is. The lock goes with the pool and is not
-    /// released.
+    /// released, and the place goes with the team.
     unsafe extern "C" fn in_child() {
         let _ = HELD.try_with(|held| std::mem::forget(held.take()));
         POOL.store(std::ptr::null_mut(), Ordering::Release);
+        super::FORKED.store(true, Ordering::Relaxed);
     }
 
     pub(super) fn forget_the_pool_in_a_child() {

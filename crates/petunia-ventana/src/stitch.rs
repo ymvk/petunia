@@ -50,6 +50,8 @@
 //! neighbour's rows, which is the correct adjacent content, so every output
 //! pixel maps to a stored pixel at every level.
 
+use std::collections::HashSet;
+
 use petunia_core::schedule::{self, copy_rect, Canvas, Job, Paste};
 use petunia_core::{Array, ChannelStorage, LevelInfo, LevelRect, Result};
 use petunia_tiff::InnerLevel;
@@ -362,6 +364,25 @@ impl petunia_core::LevelBackend for StitchLevel {
         }
         petunia_core::backend::fill_from(out, self.decode(rect, sel, layout)?.as_slice())
     }
+
+    fn prefetch(&self, tiles: &[(u32, u32)], _sel: petunia_core::Selection) {
+        // Finding the frames under a tile is work, and for a local file there
+        // is nothing to do with them.
+        if self.inner.is_local() {
+            return;
+        }
+        // A tile here is a frame's slot, whose pixels are in the stored tiles
+        // under its window of the raster. Neighbours share some.
+        let stored = (self.inner.info.tile_width, self.inner.info.tile_height);
+        let mut seen = HashSet::new();
+        let under: Vec<(u32, u32)> = tiles
+            .iter()
+            .flat_map(|&(col, row)| self.slot_jobs(petunia_core::tile_rect(&self.info, col, row)))
+            .flat_map(|job| schedule::grid_jobs(job.src, stored).map(|job| job.unit))
+            .filter(|&tile| seen.insert(tile))
+            .collect();
+        self.inner.prefetch_tiles(&under);
+    }
 }
 
 impl StitchLevel {
@@ -374,6 +395,7 @@ impl StitchLevel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     /// The corpus slide has 116 x 75 frames of 1024 x 1360, with mean non-zero
     /// overlaps of 112.7997 and 108.7957.
@@ -475,5 +497,77 @@ mod tests {
         let src_y = 198u32.min(raster_h.saturating_sub(want_h));
         assert_eq!(src_y, 197);
         assert!(src_y + want_h <= raster_h);
+    }
+
+    /// A source that is not local, and keeps the ranges it is told of.
+    struct Far {
+        bytes: Vec<u8>,
+        told: std::sync::Mutex<Vec<std::ops::Range<u64>>>,
+    }
+
+    impl petunia_core::Source for Far {
+        fn len(&self) -> u64 {
+            self.bytes.len() as u64
+        }
+
+        fn range(&self, offset: u64, len: usize) -> Result<std::borrow::Cow<'_, [u8]>> {
+            Ok(self.bytes[offset as usize..][..len].into())
+        }
+
+        fn is_local(&self) -> bool {
+            false
+        }
+
+        fn prefetch(&self, ranges: &[std::ops::Range<u64>]) {
+            self.told.lock().unwrap().extend_from_slice(ranges);
+        }
+    }
+
+    /// `n` pages of 8 x 8 grey pixels in four tiles, those of page `p` from
+    /// [`tile`]`(p, 0)` on.
+    fn pages(n: u32) -> (Arc<Far>, Vec<InnerLevel>) {
+        let mut bytes = b"II*\0\x08\0\0\0".to_vec();
+        for p in 0..n {
+            let at = 8 + 512 * p;
+            let entries = [(256, 1, 8), (257, 1, 8), (258, 1, 8), (262, 1, 1), (322, 1, 4), (323, 1, 4), (324, 4, at + 128), (325, 4, at + 144)];
+            bytes.extend(8u16.to_le_bytes());
+            for (tag, count, value) in entries {
+                bytes.extend([u16::to_le_bytes(tag), 4u16.to_le_bytes()].concat());
+                bytes.extend([u32::to_le_bytes(count), value.to_le_bytes()].concat());
+            }
+            bytes.extend(if p + 1 < n { at + 512 } else { 0 }.to_le_bytes());
+            bytes.resize(at as usize + 128, 0);
+            bytes.extend((0..4).flat_map(|i| (tile(p, i).start as u32).to_le_bytes()));
+            bytes.extend([16u32; 4].iter().flat_map(|v| v.to_le_bytes()));
+            bytes.resize(at as usize + 512, 0);
+        }
+        let far = Arc::new(Far { bytes, told: Default::default() });
+        let source: Arc<dyn petunia_core::Source> = Arc::clone(&far) as _;
+        let (reader, ifds) = petunia_tiff::TiffReader::from_source(Arc::clone(&source)).unwrap();
+        let levels = ifds.iter().map(|ifd| InnerLevel::from_ifd(Arc::clone(&source), &reader, ifd).unwrap()).collect();
+        (far, levels)
+    }
+
+    /// Where tile `i` of page `p` is.
+    fn tile(p: u32, i: u32) -> std::ops::Range<u64> {
+        let at = u64::from(8 + 512 * p + 192 + 16 * i);
+        at..at + 16
+    }
+
+    /// A walk over a slide that is far away says which stored tiles hold the
+    /// frames it will read, each once.
+    #[test]
+    fn a_walk_says_which_stored_tiles_come_next() {
+        use petunia_core::LevelBackend;
+        // Four frames of 4 x 4, one stored tile each, that overlap by a pixel.
+        let (far, mut stored) = pages(1);
+        let grid = Grid { cols: 2, rows: 2, advance_x: 3.0, advance_y: 3.0 };
+        let level = StitchLevel::new(stored.remove(0), grid, 7, 7);
+        assert_eq!((level.info.tile_width, level.info.tile_height), (3, 3));
+        for (tiles, on) in [(vec![(0, 0)], vec![0]), (vec![(1, 0), (2, 0), (0, 1)], vec![1, 2]), (vec![(2, 2)], vec![3])] {
+            level.prefetch(&tiles, petunia_core::Selection::all(1));
+            let want: Vec<_> = on.iter().map(|&i| tile(0, i)).collect();
+            assert_eq!(std::mem::take(&mut *far.told.lock().unwrap()), want, "{tiles:?}");
+        }
     }
 }

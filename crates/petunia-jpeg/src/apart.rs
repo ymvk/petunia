@@ -26,7 +26,7 @@
 
 use petunia_kernels::pool::{Grain, for_range_into};
 
-use crate::decode::{BlockPlace, Convert, Geometry, Planes, Sink, component, places};
+use crate::decode::{BlockPlace, Convert, Geometry, Planes, Room, Sink, component, places};
 use crate::huffman::HuffTable;
 use crate::markers::{Frame, Scan, State};
 use crate::simd::{LOWER_ROWS, Quantiser, RIGHT_COLUMNS};
@@ -450,7 +450,15 @@ impl<'a> Layout<'a> {
             // Run on, in the next part's data, until a block starts where one of
             // that part's does.
             let next = &parts[i + 1];
-            let mut cur = ReadHead::at(&next.bytes, part.end - 8 * part.len);
+            // A round starts in a part of the one before, and its first part is
+            // cut by the bytes as coded. Where most of them are stuffed, it can
+            // hold fewer bits than the round starts at, and even the next part
+            // can end before that.
+            let past = part.end - 8 * part.len;
+            if past >= 8 * next.len {
+                return None;
+            }
+            let mut cur = ReadHead::at(&next.bytes, past);
             let mut between = Part::default();
             let mut sums = [0i32; PLACES];
             from = 0;
@@ -573,7 +581,8 @@ impl Output<'_> {
         // another, and their fills.
         let mut rows: Vec<(Vec<[i16; 64]>, Vec<u64>)> =
             g.factors.iter().map(|&(h, v)| (vec![[0; 64]; h * v * g.mcux], vec![0; h * v * g.mcux])).collect();
-        let mut coef = [0i32; 64];
+        let mut coef_room = Room::new();
+        let coef = coef_room.block::<64>();
         let mut fits = true;
         for my in first..last {
             // An MCU row outside the band gives it only what is smoothed down
@@ -620,7 +629,7 @@ impl Output<'_> {
                 for by in 0..v {
                     let row = by * h * g.mcux..(by + 1) * h * g.mcux;
                     let (blocks, fills) = &rows[c];
-                    planes.transform_row_coded(c, my, by, &blocks[row.clone()], &fills[row], &self.quant[c], &mut coef);
+                    planes.transform_row_coded(c, my, by, &blocks[row.clone()], &fills[row], &self.quant[c], coef);
                 }
             }
             planes.finish_mcu_row(my, sink);
@@ -657,6 +666,84 @@ mod tests {
 
     fn below(r: &mut Rng, n: u32) -> u32 {
         r.below(n as usize) as u32
+    }
+
+    /// Coded bits, a 0 byte stuffed after each of 0xFF.
+    #[derive(Default)]
+    struct Bits {
+        bytes: Vec<u8>,
+        held: u8,
+        n: u32,
+    }
+
+    impl Bits {
+        fn put(&mut self, bits: u32, n: u32) {
+            for i in (0..n).rev() {
+                self.held = self.held << 1 | (bits >> i & 1) as u8;
+                self.n += 1;
+                if self.n.is_multiple_of(8) {
+                    self.bytes.push(self.held);
+                    if self.held == 0xFF {
+                        self.bytes.push(0);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Rows whose coded bytes are mostly 0xFF, each with a stuffed one after
+    /// it, and then blank rows. The second round starts so far into its first
+    /// part, as decoded, that neither that part nor the next reaches the place.
+    #[test]
+    fn a_round_that_starts_past_its_first_two_parts_is_left_to_the_plain_decode() {
+        const ROW: usize = 2;
+        let (threads, by) = (8, Cut { bytes: 1 << 10, blocks: 1 << 10, rows: 3 });
+        let mut coded = Bits::default();
+        let mut blocks = 0;
+        while coded.bytes.len() < 160_000 || blocks % ROW != 0 {
+            // A DC difference of 0, and 63 coefficients of 1023, whose codes and
+            // magnitudes hold one 0 bit in 26.
+            coded.put(0, 1);
+            for _ in 0..63 {
+                coded.put(0xFFFE, 16);
+                coded.put(0x3FF, 10);
+            }
+            blocks += 1;
+        }
+        let all = (threads * by.blocks * 31 / 30).next_multiple_of(ROW);
+        for _ in blocks..all {
+            coded.put(0, 2);
+        }
+        while !coded.n.is_multiple_of(8) {
+            coded.put(1, 1);
+        }
+        let (width, height) = ((ROW * 8) as u16, (all / ROW * 8) as u16);
+        let mut data = vec![0xFF, 0xD8, 0xFF, 0xDB, 0, 67, 0];
+        data.extend([1; 64]);
+        data.extend([0xFF, 0xC0, 0, 11, 8]);
+        data.extend(height.to_be_bytes());
+        data.extend(width.to_be_bytes());
+        data.extend([1, 1, 0x11, 0]);
+        // One DC code, of one bit. An AC code of each length, one bit for the
+        // end of a block and sixteen for the coefficients above. Those between
+        // are not used, and take a guessed decode that meets one out of step.
+        data.extend([0xFF, 0xC4, 0, 20, 0, 1]);
+        data.extend([0; 16]);
+        data.extend([0xFF, 0xC4, 0, 35, 0x10]);
+        data.extend([1; 16]);
+        data.push(0);
+        data.extend((1..15).map(|run| run << 4 | 1));
+        data.push(0x0A);
+        data.extend([0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0]);
+        data.extend(coded.bytes);
+        data.extend([0xFF, 0xD9]);
+
+        let win = Window { x0: 0, y0: 0, x1: width.into(), y1: height.into() };
+        assert_eq!(apart(&data, win, 0, Convert::Gray, threads, by), None, "the rounds have to meet the case");
+        let opts = Options { color: Color::Luma, ..Options::default() };
+        let one = decode(&data, &opts).unwrap();
+        let many = Decoder::new(&data).with_threads(threads).decode(&opts).unwrap();
+        assert!(one == many);
     }
 
     /// Whether frames of drawn blocks decode to the plain decode's pixels in

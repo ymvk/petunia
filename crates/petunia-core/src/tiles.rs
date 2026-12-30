@@ -417,7 +417,8 @@ struct ChunkWalk {
     /// one, and counting tiles by it ends the walk early and drops edge
     /// tiles.
     slot: u64,
-    /// Tiles yielded so far, which is what `size_hint` must speak in.
+    /// Tiles yielded so far, or lost with a chunk that failed, which is what
+    /// `size_hint` must speak in.
     emitted: u64,
     /// The chunk in hand.
     held: Option<Held>,
@@ -572,8 +573,10 @@ fn next_chunked(plan: &TilePlan, walk: &mut ChunkWalk) -> Option<Result<Tile>> {
                 Err(e) => {
                     // The chunk is lost whole. The walk moves past it, so a
                     // caller that goes on after an error meets the next chunk
-                    // and not this one again, without end.
+                    // and not this one again, without end. Its tiles are never
+                    // yielded, so they are not left to come either.
                     walk.slot += per_chunk - within;
+                    walk.emitted += u64::from(crect.width().div_ceil(tw)) * u64::from(crect.height().div_ceil(th));
                     return Some(Err(e));
                 }
             },
@@ -582,11 +585,11 @@ fn next_chunked(plan: &TilePlan, walk: &mut ChunkWalk) -> Option<Result<Tile>> {
         let h = (crect.y1 - y).min(th);
         let sub = crop(&held.pixels, x - crect.x0, y - crect.y0, w, h);
         walk.slot += 1;
+        walk.emitted += 1;
         let sub = match sub {
             Ok(a) => a,
             Err(e) => return Some(Err(e)),
         };
-        walk.emitted += 1;
         return Some(Ok(plan.tile_from(x / tw, y / th, LevelRect { x0: x, y0: y, x1: x + w, y1: y + h }, sub)));
     }
     None
@@ -948,11 +951,15 @@ mod tests {
         plan.backend = Arc::new(OneBadChunk { info, bad: (1, 0) });
         let mut errors = 0;
         let mut tiles = 0;
-        for t in TileIter::new(plan.clone()).take(1000) {
+        let mut walk = TileIter::new(plan.clone());
+        assert_eq!(walk.len(), 16);
+        while let Some(t) = walk.next() {
             match t {
                 Ok(_) => tiles += 1,
                 Err(_) => errors += 1,
             }
+            assert_eq!(walk.len(), 16 - tiles - 4 * errors, "the failed chunk's tiles are not left to come");
+            assert!(tiles + errors <= 16, "the walk goes on without end");
         }
         assert_eq!(errors, 1, "the failed chunk is reported once");
         assert_eq!(tiles, 12, "the tiles of the three other chunks");

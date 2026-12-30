@@ -17,9 +17,20 @@
 //!
 //! Anonymous access is a first-class case. Public research buckets are a large
 //! share of real remote slides, and signing a request to one fails. With no
-//! credentials configured, S3 and GCS fall back to anonymous access and disable
-//! the instance-metadata probe, which on a host outside the cloud otherwise
-//! stalls the first request for seconds before timing out.
+//! credentials configured, S3 and GCS fall back to anonymous access. S3 then
+//! asks no instance-metadata service, which on a host outside the cloud stalls
+//! the first request for seconds before timing out, and GCS asks once in a
+//! process whether there is one. Azure has no anonymous access here, so a
+//! public container needs a SAS token too.
+//!
+//! # Where an S3 credential comes from
+//!
+//! From [`S3Options::access_key_id`] and the fields beside it, else from
+//! `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`. Other
+//! places, such as `~/.aws`, a profile named by `AWS_PROFILE` or the role of
+//! the instance, are searched only when [`S3Options::credential_chain`] is set.
+//! A public bucket is not read with a user's own credential that way, which the
+//! bucket may refuse.
 
 use std::time::Duration;
 
@@ -130,6 +141,15 @@ pub struct S3Options {
     /// Force anonymous access even when credentials are present in the
     /// environment, for reading a public bucket from a configured host.
     pub force_anonymous: bool,
+    /// Look for a credential in every place AWS tools do, for a private
+    /// bucket. After the keys above and the environment these are the files in
+    /// `~/.aws` with the profile `AWS_PROFILE` names, single sign-on, web
+    /// identity, and the role of the container or instance.
+    ///
+    /// Off by default, and an open that finds none then is an error rather
+    /// than anonymous. The region is not taken from a profile. Has no effect
+    /// with [`S3Options::force_anonymous`].
+    pub credential_chain: bool,
 }
 
 /// Redacts the keys and the session token.
@@ -142,6 +162,7 @@ impl std::fmt::Debug for S3Options {
             .field("region", &self.region)
             .field("endpoint", &self.endpoint)
             .field("force_anonymous", &self.force_anonymous)
+            .field("credential_chain", &self.credential_chain)
             .finish()
     }
 }
@@ -153,9 +174,12 @@ pub struct GcsOptions {
     pub credential: Option<String>,
     /// Path to a service-account JSON file.
     ///
-    /// Falls back to Application Default Credentials.
+    /// Falls back to Application Default Credentials, which are the file
+    /// `GOOGLE_APPLICATION_CREDENTIALS` names, the one `gcloud` keeps, and the
+    /// account of the Google Cloud machine this runs on. With none of these
+    /// the access is anonymous.
     pub credential_path: Option<String>,
-    /// Force anonymous access, for public buckets.
+    /// Force anonymous access even when a credential is given or found.
     pub force_anonymous: bool,
 }
 
@@ -171,6 +195,11 @@ impl std::fmt::Debug for GcsOptions {
 }
 
 /// Azure Blob Storage settings.
+///
+/// With neither a key nor a token here, the credential comes from the
+/// `AZURE_*` environment variables, the `az` command's login or the identity
+/// of the Azure machine this runs on. An open that finds none is an error, as
+/// anonymous access is not supported.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct AzureOptions {
     /// Shared-key account key.

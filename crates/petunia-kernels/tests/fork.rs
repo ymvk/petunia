@@ -13,10 +13,10 @@
 
 #![cfg(all(unix, not(miri)))]
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use petunia_kernels::pool::for_units;
+use petunia_kernels::pool::{for_units, forked, team};
 
 unsafe extern "C" {
     fn fork() -> i32;
@@ -81,6 +81,8 @@ fn a_forked_child_gets_a_pool_of_its_own() {
     assert!(two_at_once());
     std::thread::sleep(Duration::from_millis(20));
     assert_eq!(in_a_child(), 0, "a child of an idle process");
+    assert_eq!(in_a_child_that(forked, Duration::from_secs(20)), 0, "a child that knows it is one");
+    assert!(!forked());
 
     // Right after calls that start threads, some of them not yet at work.
     for threads in 3..12 {
@@ -102,6 +104,25 @@ fn a_forked_child_gets_a_pool_of_its_own() {
         };
         assert_eq!(in_a_child_that(first_call_then_fork, Duration::from_secs(60)), 0, "a child of a process at its first call");
     }
+
+    // From inside a piece, with a thread at every seat of its team. The child
+    // has none of those threads, so its own calls have the team's room.
+    let (here, ended) = (AtomicUsize::new(0), AtomicBool::new(false));
+    let child = AtomicI32::new(-1);
+    team(4, || {
+        for_units(4, 4, |_| {
+            let last = here.fetch_add(1, Ordering::SeqCst) == 3;
+            if last {
+                child.store(in_a_child(), Ordering::SeqCst);
+                ended.store(true, Ordering::SeqCst);
+            }
+            while !ended.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+            assert!(!last || two_at_once(), "the parent's team is as it was");
+        });
+    });
+    assert_eq!(child.into_inner(), 0, "a child made inside a call");
 
     // While other threads keep the queue locked.
     let (stop, calls) = (AtomicBool::new(false), AtomicUsize::new(0));

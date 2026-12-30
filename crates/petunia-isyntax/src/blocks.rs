@@ -257,10 +257,7 @@ impl BlockIndex {
     ) -> Result<BlockIndex> {
         let count = blocks.len();
         let top_scale = blocks.iter().map(|b| b.scale).max().unwrap_or(0);
-        // A size is divided by a power of two one past it.
-        if top_scale > 30 {
-            return Err(Error::InvalidFormat(format!("iSyntax: a codeblock of scale {top_scale}")));
-        }
+        check_scale(top_scale)?;
         let mut bands: BTreeMap<(u32, u32, bool), Band> = BTreeMap::new();
         for b in blocks {
             let too_large = |what: &str| {
@@ -747,6 +744,15 @@ fn v2_blocks(
     Ok(out)
 }
 
+/// Refuse a scale that a size cannot be halved by, which is a power of two one
+/// past it.
+fn check_scale(top: u32) -> Result<()> {
+    if top > 30 {
+        return Err(Error::InvalidFormat(format!("iSyntax: a codeblock of scale {top}")));
+    }
+    Ok(())
+}
+
 /// Read a v1 block table, where `(301D,200E)` gives five coordinates and
 /// `(301D,2012)` a template id, each looked up in the `(301D,2015)` slot
 /// sequence that begins the pixel data.
@@ -792,6 +798,9 @@ fn v1_blocks(
 
     let extent = |axis: usize| ranges.get(axes.pos(axis)).map(|r| range_count(r) as u64).unwrap_or(1);
     let top = entries.iter().map(|(c, _)| c[AXIS_SCALE] as u32).max().unwrap_or(0);
+    // The layout shifts by the scale, so it is checked before that and not only
+    // once the blocks are placed.
+    check_scale(top)?;
     let components = ranges.get(axes.pos(AXIS_COMPONENT)).map(|r| range_count(r)).unwrap_or(1);
     let layout = SlotLayout::new(extent(AXIS_X), extent(AXIS_Y), top, components);
     if layout.total() != slots.len() {
@@ -949,6 +958,36 @@ mod tests {
                 &Nothing, &index, geom, BandOrder::default(), 255, &BlockCache::default(), level, 0, 0, 4, 4, (0, 3), layout, &mut out,
             );
             assert!(matches!(got, Err(Error::InvalidFormat(_))), "level {level}: {got:?}");
+        }
+    }
+
+    /// A v1 table states each block's scale as a `u32`, and one no slide has is
+    /// refused before the slide's grids are laid out by it.
+    #[test]
+    fn a_v1_block_past_the_largest_scale_is_refused() {
+        use base64::Engine as _;
+
+        let field = |tag: (u16, u16), value: &[u8]| {
+            let mut out = [tag.0.to_le_bytes(), tag.1.to_le_bytes()].concat();
+            out.extend((value.len() as u32).to_le_bytes());
+            out.extend(value);
+            out
+        };
+        let slot = field(ITEM, &[field((0x301D, 0x2010), &9u64.to_le_bytes()), field((0x301D, 0x2011), &1u64.to_le_bytes())].concat());
+        let bytes = field((0x301D, 0x2015), &slot);
+        let ranges = [vec![0, 1, 255], vec![0, 1, 255], vec![0, 1, 2], vec![0, 1, 6], vec![0, 1, 3]];
+        for scale in [31u32, 62, 63, 64, u32::MAX] {
+            let coords: Vec<u8> = [0, 0, 0, scale, 0].iter().flat_map(|v: &u32| v.to_le_bytes()).collect();
+            let entry = field(ITEM, &[field((0x301D, 0x200E), &coords), field((0x301D, 0x2012), &[0; 4])].concat());
+            let table = [&(entry.len() as u32).to_le_bytes()[..], &entry].concat();
+            let doc = format!(
+                r#"<DataObject ObjectType="DPScannedImage"><Attribute Name="UFS_IMAGE_BLOCK_HEADER_TABLE" PMSVR="IString">{}</Attribute></DataObject>"#,
+                base64::engine::general_purpose::STANDARD.encode(table)
+            );
+            let wsi = xml::parse(doc.as_bytes()).unwrap();
+            let got = v1_blocks(&wsi, doc.as_bytes(), &[], (&ranges, AxisMap::CANONICAL), &bytes, 0);
+            let why = got.expect_err("no such scale").to_string();
+            assert!(why.contains(&format!("scale {scale}")), "{why}");
         }
     }
 

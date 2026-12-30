@@ -368,6 +368,7 @@ class Scan:
         anonymous: bool = False,
         s3_endpoint: Optional[str] = None,
         s3_region: Optional[str] = None,
+        s3_credential_chain: bool = False,
         chunk_cache: Optional[int] = None,
     ) -> Scan: ...
     def release(self) -> None: ...

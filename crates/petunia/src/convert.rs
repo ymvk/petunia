@@ -142,7 +142,8 @@ pub struct ConvertOptions {
     /// A source store's own masks do not arrive here on their own, because
     /// [`petunia_core::Scan`] has no label concept. An OME-Zarr source's
     /// `labels/` reach a conversion through
-    /// [`crate::ome_zarr::Scan::label_specs`].
+    /// [`crate::ome_zarr::Scan::label_specs`], and from a URL through
+    /// `open_remote_labelled`.
     pub labels: Vec<LabelSpec>,
     /// The threads the conversion may use. `None` is the ambient budget.
     pub threads: Option<usize>,
