@@ -26,21 +26,32 @@
 //! `file`, `http`, `https`, `s3`, `gs`, `azure`, `webdav`, `webdavs`, `ftp` and
 //! `ftps`. S3 reads its region from `AWS_REGION`, defaulting to `us-east-1`, an
 //! endpoint override from `AWS_ENDPOINT_URL`, and falls back to anonymous
-//! access when `AWS_ACCESS_KEY_ID` is unset, unless
+//! access when `AWS_ACCESS_KEY_ID` is unset or empty, unless
 //! [`S3Options::credential_chain`](crate::options::S3Options::credential_chain)
 //! asks for the other places a credential may be. GCS falls back to it when it
 //! finds no credential, and Azure always needs one.
+//!
+//! The query of an `http`, `https`, `webdav` or `webdavs` URL goes out with
+//! every request, so a link that carries its own signature or token reads as
+//! any other. The other schemes have no use for a query, and a URL of theirs
+//! with one is an error.
+//!
+//! Errors show a URL without the password of its user and without the values
+//! of its query. See [`shown`].
 
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::Duration;
 
-use opendal::{Operator, blocking};
+use opendal::raw::{HttpBody, HttpClient, HttpFetch};
+use opendal::{Buffer, Operator, blocking};
 use petunia_core::{Error, Result};
-use reqwest::header::HeaderValue;
+use reqwest::header::{self, HeaderValue};
+use reqwest::{Method, StatusCode};
 use tokio::runtime::Runtime;
 use url::Url;
 
-use crate::options::RemoteOptions;
-use crate::process::PerProcess;
+use crate::options::{RemoteOptions, S3Options};
+use crate::process::{PerProcess, waiting};
 
 static RT: PerProcess<Runtime> = PerProcess::new();
 
@@ -96,8 +107,11 @@ pub struct ObjectAccess {
 ///
 /// # Errors
 ///
-/// [`Error::InvalidFormat`] for an unparseable URL or one whose path has no
-/// final segment, and [`Error::UnsupportedFormat`] for an unknown scheme.
+/// [`Error::InvalidFormat`] for an unparseable URL, one whose path has no
+/// final segment or one with a query its scheme has no use for,
+/// [`Error::UnsupportedFormat`] for an unknown scheme, and
+/// [`Error::InvalidOperation`] for an S3 access key without its secret key, or
+/// on macOS for an encrypted scheme in a forked process.
 pub fn object_operator(url: &str) -> Result<ObjectAccess> {
     object_operator_with(url, &RemoteOptions::default())
 }
@@ -116,10 +130,14 @@ pub fn object_operator_with(url: &str, opts: &RemoteOptions) -> Result<ObjectAcc
         Some((_, name)) if !name.is_empty() => name.to_string(),
         _ => {
             return Err(Error::InvalidFormat(format!(
-                "URL {url:?} does not name an object (no final path segment)"
+                "URL {:?} does not name an object (no final path segment)",
+                shown(url)
             )));
         }
     };
+    // Before the runtime, which a process that may not open the URL would
+    // start for nothing.
+    reachable(&parsed, opts)?;
     let rt = shared_runtime();
     let _enter = rt.enter();
     let asynchronous = build(&parsed, Root::Parent, opts)?;
@@ -145,8 +163,9 @@ pub fn runtime_handle() -> tokio::runtime::Handle {
 ///
 /// # Errors
 ///
-/// [`Error::InvalidFormat`] for an unparseable URL, and
-/// [`Error::UnsupportedFormat`] for an unknown scheme.
+/// [`Error::InvalidFormat`] for an unparseable URL or one with a query its
+/// scheme has no use for, [`Error::UnsupportedFormat`] for an unknown scheme,
+/// and [`Error::InvalidOperation`] as [`object_operator`] has it.
 pub fn directory_operator(url: &str) -> Result<blocking::Operator> {
     directory_operator_with(url, &RemoteOptions::default())
 }
@@ -162,10 +181,77 @@ pub fn directory_operator_with(url: &str, opts: &RemoteOptions) -> Result<blocki
 }
 
 fn parse(url: &str) -> Result<Url> {
-    Url::parse(url).map_err(|e| Error::InvalidFormat(format!("invalid URL {url:?}: {e}")))
+    Url::parse(url).map_err(|e| Error::InvalidFormat(format!("invalid URL {:?}: {e}", shown(url))))
+}
+
+/// What stands in an error for a part of a URL that is not shown.
+const HIDDEN: &str = "<redacted>";
+
+/// `url` as an error or a log may show it. The host and the path stay. The
+/// password of its user and the values of its query do not, as either may be
+/// all it takes to read the object.
+///
+/// ```
+/// use petunia_remote::operator::shown;
+///
+/// assert_eq!(shown("ftp://ada:secret@example.org/slides/a.svs"), "ftp://ada:<redacted>@example.org/slides/a.svs");
+/// assert_eq!(shown("https://example.org/a.svs?expires=9&sig=k"), "https://example.org/a.svs?expires=<redacted>&sig=<redacted>");
+/// assert_eq!(shown("s3://bucket/slides/a.svs"), "s3://bucket/slides/a.svs");
+/// ```
+pub fn shown(url: &str) -> String {
+    let mut out = String::with_capacity(url.len() + 2 * HIDDEN.len());
+    let mut rest = url;
+    if let Some((scheme, after)) = url.split_once("://") {
+        // The user and password end at the last `@` before the host ends.
+        // In a URL that does not parse, the password may be the reason, with
+        // a `?` or a `#` of its own, so only a `/` is taken to end the host.
+        let ends: &[char] = if Url::parse(url).is_ok() { &['/', '\\', '?', '#'] } else { &['/', '\\'] };
+        let host = &after[..after.find(ends).unwrap_or(after.len())];
+        out.push_str(scheme);
+        out.push_str("://");
+        rest = after;
+        if let Some((user, _)) = host.rsplit_once('@') {
+            match user.split_once(':') {
+                Some((name, _)) => {
+                    out.push_str(name);
+                    out.push(':');
+                    out.push_str(HIDDEN);
+                }
+                None => out.push_str(user),
+            }
+            rest = &after[user.len()..];
+        }
+    }
+    let (rest, fragment) = match rest.split_once('#') {
+        Some((rest, fragment)) => (rest, Some(fragment)),
+        None => (rest, None),
+    };
+    match rest.split_once('?') {
+        Some((plain, query)) => {
+            out.push_str(plain);
+            out.push('?');
+            out.push_str(&hidden_query(query));
+        }
+        None => out.push_str(rest),
+    }
+    if let Some(fragment) = fragment {
+        out.push('#');
+        out.push_str(fragment);
+    }
+    out
+}
+
+/// `query` with the names of its pairs and none of their values.
+fn hidden_query(query: &str) -> String {
+    let pairs = query.split('&').map(|pair| match pair.split_once('=') {
+        Some((name, _)) => format!("{name}={HIDDEN}"),
+        None => pair.to_string(),
+    });
+    pairs.collect::<Vec<_>>().join("&")
 }
 
 fn blocking_operator(url: &Url, root: Root, opts: &RemoteOptions) -> Result<blocking::Operator> {
+    reachable(url, opts)?;
     // Build under a runtime guard: `blocking::Operator::new()` calls
     // `Handle::try_current()`, and the per-request blocking path needs that
     // same handle alive for the process.
@@ -179,31 +265,82 @@ fn blocking_operator(url: &Url, root: Root, opts: &RemoteOptions) -> Result<bloc
 /// Whether requests to `url` are encrypted, and the server's certificate thus
 /// checked.
 fn checks_certificates(url: &Url, opts: &RemoteOptions) -> bool {
-    let endpoint = match url.scheme() {
-        "file" | "http" | "webdav" | "ftp" => return false,
-        "s3" => opts.s3.endpoint.clone().or_else(|| std::env::var("AWS_ENDPOINT_URL").ok()),
-        "azure" => opts.azure.endpoint.clone(),
-        _ => None,
-    };
-    !endpoint.is_some_and(|at| at.starts_with("http://"))
+    match url.scheme() {
+        "file" | "http" | "webdav" | "ftp" => false,
+        // The storage layer takes an S3 endpoint as it is only when it begins
+        // with these letters in lower case, and puts `https://` before any
+        // other.
+        "s3" => {
+            let endpoint = opts.s3.endpoint.clone().or_else(|| std::env::var("AWS_ENDPOINT_URL").ok());
+            !endpoint.is_some_and(|at| at.starts_with("http://"))
+        }
+        // An Azure endpoint is a URL, whose scheme is the same in either case.
+        "azure" => !opts.azure.endpoint.as_deref().is_some_and(|at| {
+            at.split_once("://").is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("http"))
+        }),
+        _ => true,
+    }
+}
+
+/// Whether this process cannot check a server's certificate. On macOS that is
+/// a process forked from one that has read a slide on several threads or from
+/// a URL, as the system checks certificates through services that a forked
+/// process cannot use.
+fn without_certificates() -> bool {
+    cfg!(target_os = "macos") && (RT.inherited() || petunia_core::concurrency::forked())
+}
+
+/// Why an encrypted address is refused where [`without_certificates`] holds.
+const OUT_OF_REACH: &str = "out of reach in a process forked from one that has read a slide, as macOS checks certificates \
+                            through services that a forked process cannot use; start the process another way, such as `spawn` in Python";
+
+/// Refuse a URL this process cannot open, before anything is made for it.
+fn reachable(url: &Url, opts: &RemoteOptions) -> Result<()> {
+    if without_certificates() && checks_certificates(url, opts) {
+        return Err(Error::InvalidOperation { operation: "open", reason: format!("{}:// is {OUT_OF_REACH}", url.scheme()) });
+    }
+    Ok(())
+}
+
+/// Whether a process follows a server that sends it on to an address of
+/// `scheme`. One that cannot check certificates follows to an address that
+/// is not encrypted and to no other, or a server could send it where the
+/// address it was given could not.
+fn follows(scheme: &str, without_certificates: bool) -> bool {
+    !without_certificates || scheme == "http"
+}
+
+/// What a request does when the server sends it on to another address,
+/// which is what the HTTP client does by default wherever [`follows`] allows
+/// it.
+fn redirected(attempt: reqwest::redirect::Attempt<'_>) -> reqwest::redirect::Action {
+    let scheme = attempt.url().scheme();
+    if !follows(scheme, without_certificates()) {
+        let reason = format!("the server sends on to {scheme}://, which is {OUT_OF_REACH}");
+        return attempt.error(std::io::Error::other(reason));
+    }
+    reqwest::redirect::Policy::default().redirect(attempt)
 }
 
 /// Scheme dispatch. The caller is responsible for holding a runtime guard when
-/// the result will be wrapped in a `blocking::Operator`.
+/// the result will be wrapped in a `blocking::Operator`, and for asking
+/// [`reachable`] first.
 fn build(url: &Url, root: Root, opts: &RemoteOptions) -> Result<Operator> {
-    if cfg!(target_os = "macos") && (RT.inherited() || petunia_core::concurrency::forked()) && checks_certificates(url, opts) {
-        return Err(Error::InvalidOperation {
-            operation: "open",
-            reason: format!(
-                "{}:// is out of reach in a process forked from one that has read a slide, as macOS checks certificates \
-                 through services that a forked process cannot use; start the process another way, such as `spawn` in Python",
-                url.scheme()
-            ),
-        });
-    }
     // Before a service, as building one waits for a client of the storage
     // layer's own that this makes sure is there. See `PerProcess` on waiting.
-    let client = http_client();
+    let client = clients()?.1.clone();
+    let client = match url.query().filter(|query| !query.is_empty()) {
+        None => client,
+        Some(query) => match url.scheme() {
+            "http" | "https" | "webdav" | "webdavs" => HttpClient::with(WithQuery { client, query: query.to_string() }),
+            scheme => {
+                return Err(Error::InvalidFormat(format!(
+                    "URL {} has a query, for which {scheme}:// has no use; a key or a token goes in the options of the open",
+                    shown(url.as_str())
+                )));
+            }
+        },
+    };
     let async_op = match url.scheme() {
         "file" => build_fs(url, root)?,
         "http" | "https" => build_http(url, root)?,
@@ -228,20 +365,118 @@ fn build(url: &Url, root: Root, opts: &RemoteOptions) -> Result<Operator> {
 /// like a permissions problem rather than a missing header.
 const USER_AGENT: &str = concat!("petunia/", env!("CARGO_PKG_VERSION"), " (+https://github.com/ymvk/petunia)");
 
-/// The client every operator sends through, built once in a process so that
-/// every open there shares one connection pool. It is the storage layer's default client with
-/// [`USER_AGENT`] set, and the default itself if that cannot be built.
-fn http_client() -> opendal::raw::HttpClient {
-    static CLIENT: PerProcess<opendal::raw::HttpClient> = PerProcess::new();
-    CLIENT
-        .get_or_init(|| {
-            let default = opendal::raw::HttpClient::default();
-            match reqwest::Client::builder().user_agent(USER_AGENT).build() {
-                Ok(client) => opendal::raw::HttpClient::with(client),
-                Err(_) => default,
+/// The client every request of this process goes through, and the storage
+/// layer's handle to it. It is built once in a process, so that every open
+/// there shares one connection pool, and sends [`USER_AGENT`] and follows
+/// redirects as [`redirected`] says.
+///
+/// # Errors
+///
+/// [`Error::Io`] when the client cannot be built. The storage layer's own
+/// default is no substitute, as a forked process has its parent's, whose
+/// connections belong to a runtime that does not run there.
+fn clients() -> Result<&'static (reqwest::Client, HttpClient)> {
+    static CLIENT: PerProcess<(reqwest::Client, HttpClient)> = PerProcess::new();
+    CLIENT.get_or_try_init(|| {
+        // Every service asks for the storage layer's default client as it is
+        // built, though none sends through it. Asking here, where one thread
+        // at a time is, keeps threads from waiting for it in the standard
+        // library. See `PerProcess` on waiting.
+        drop(HttpClient::default());
+        let client = reqwest::Client::builder()
+            .user_agent(USER_AGENT)
+            .redirect(reqwest::redirect::Policy::custom(redirected))
+            .build()
+            .map_err(|e| io_err(format!("cannot build an HTTP client: {e}")))?;
+        Ok((client.clone(), HttpClient::with(client)))
+    })
+}
+
+/// A client that sends every request with the query of the URL that was
+/// opened, as a link that is signed, or carries a token, needs.
+struct WithQuery {
+    client: HttpClient,
+    /// As the URL has it, escapes and all, and never empty.
+    query: String,
+}
+
+impl WithQuery {
+    /// `plain`, the address the storage layer asks for, with the query.
+    fn asked(&self, plain: &http::Uri) -> opendal::Result<http::Uri> {
+        let joint = if plain.query().is_some() { '&' } else { '?' };
+        format!("{plain}{joint}{}", self.query)
+            .parse()
+            .map_err(|e| opendal::Error::new(opendal::ErrorKind::Unexpected, format!("the query of the URL is not one a request can carry: {e}")))
+    }
+
+    /// `error` without the address it names, which has the query in it.
+    fn hide(&self, error: opendal::Error) -> opendal::Error {
+        let reason = match root_cause(&error) {
+            Some(cause) => format!("{}: {cause}", error.message()),
+            None => error.message().to_string(),
+        };
+        opendal::Error::new(error.kind(), reason.replace(&self.query, HIDDEN)).with_temporary(error.is_temporary())
+    }
+
+    /// The answer to a request for the size of the object, from a request
+    /// for its first byte. A signed link is signed for one method, which for
+    /// a link that reads is the one that fetches bytes, and a server refuses
+    /// the request for the size that the storage layer opens with.
+    ///
+    /// `None` when that answer does not give the size either.
+    async fn size_by_reading(&self, asked: &http::request::Parts) -> Option<http::response::Parts> {
+        let mut first = asked.clone();
+        first.method = Method::GET;
+        first.headers.insert(header::RANGE, HeaderValue::from_static("bytes=0-0"));
+        let answer = self.client.fetch(http::Request::from_parts(first, Buffer::new())).await.ok()?;
+        // The byte itself is not read, and the connection goes with it.
+        let (mut parts, _) = answer.into_parts();
+        let size = match parts.status {
+            // `bytes 0-0/SIZE`
+            StatusCode::PARTIAL_CONTENT => {
+                let range = parts.headers.get(header::CONTENT_RANGE)?.to_str().ok()?;
+                range.rsplit_once('/')?.1.trim().parse::<u64>().ok()?
             }
-        })
-        .clone()
+            // A server that sends the whole object whatever is asked for.
+            StatusCode::OK => parts.headers.get(header::CONTENT_LENGTH)?.to_str().ok()?.trim().parse::<u64>().ok()?,
+            _ => return None,
+        };
+        parts.status = StatusCode::OK;
+        parts.headers.remove(header::CONTENT_RANGE);
+        parts.headers.insert(header::CONTENT_LENGTH, HeaderValue::from(size));
+        Some(parts)
+    }
+}
+
+impl HttpFetch for WithQuery {
+    async fn fetch(&self, request: http::Request<Buffer>) -> opendal::Result<http::Response<HttpBody>> {
+        let (mut parts, body) = request.into_parts();
+        let plain = parts.uri.clone();
+        parts.uri = self.asked(&plain)?;
+        let sizes = parts.method == Method::HEAD;
+        let asked = sizes.then(|| parts.clone());
+        let mut answer = self.client.fetch(http::Request::from_parts(parts, body)).await.map_err(|e| self.hide(e))?;
+        if let Some(asked) = asked
+            && matches!(answer.status(), StatusCode::FORBIDDEN | StatusCode::METHOD_NOT_ALLOWED)
+            && let Some(sized) = self.size_by_reading(&asked).await
+        {
+            // The first answer had no body, as the answer to this one has
+            // none.
+            answer = http::Response::from_parts(sized, answer.into_body());
+        }
+        // The storage layer names this address in its errors.
+        answer.extensions_mut().insert(plain);
+        Ok(answer)
+    }
+}
+
+/// What `error` came from in the end, when it came from another error.
+pub(crate) fn root_cause(error: &(dyn std::error::Error + 'static)) -> Option<String> {
+    let mut cause = error.source()?;
+    while let Some(deeper) = cause.source() {
+        cause = deeper;
+    }
+    Some(cause.to_string())
 }
 
 /// Name petunia as the client, and wrap the operator in the resilience layers
@@ -255,7 +490,7 @@ fn http_client() -> opendal::raw::HttpClient {
 ///
 /// The request limit sits between the two, so a request waiting for a slot is
 /// not timed, and one backing off before its retry holds no slot.
-fn with_layers(op: Operator, client: opendal::raw::HttpClient, opts: &RemoteOptions) -> Operator {
+fn with_layers(op: Operator, client: HttpClient, opts: &RemoteOptions) -> Operator {
     let mut op = op.layer(opendal::layers::HttpClientLayer::new(client));
     if let Some(t) = opts.timeout {
         op = op.layer(
@@ -334,7 +569,7 @@ fn build_fs(url: &Url, root: Root) -> Result<Operator> {
     // `C:\slides\a.svs` on Windows, where the first is no directory at all.
     // `to_file_path` gives the native form, escapes decoded.
     let path = url.to_file_path().map_err(|()| {
-        Error::InvalidFormat(format!("URL {url} names no path on this machine"))
+        Error::InvalidFormat(format!("URL {} names no path on this machine", shown(url.as_str())))
     })?;
     let dir = match root {
         Root::Dir => path.as_path(),
@@ -347,7 +582,7 @@ fn build_fs(url: &Url, root: Root) -> Result<Operator> {
 fn endpoint_of(url: &Url, scheme: &str) -> Result<String> {
     let host = url
         .host_str()
-        .ok_or_else(|| Error::InvalidFormat(format!("URL {url} has no host")))?;
+        .ok_or_else(|| Error::InvalidFormat(format!("URL {} has no host", shown(url.as_str()))))?;
     let port = url.port().map(|p| format!(":{p}")).unwrap_or_default();
     Ok(format!("{scheme}://{host}{port}"))
 }
@@ -369,7 +604,7 @@ fn build_s3(url: &Url, root: Root, opts: &RemoteOptions) -> Result<Operator> {
     // `AWS_ENDPOINT_URL` + (optionally) `AWS_REGION`.
     let bucket = url
         .host_str()
-        .ok_or_else(|| Error::InvalidFormat(format!("S3 URL {url} missing bucket")))?;
+        .ok_or_else(|| Error::InvalidFormat(format!("S3 URL {} missing bucket", shown(url.as_str()))))?;
     let cfg = &opts.s3;
     let region = cfg
         .region
@@ -387,35 +622,98 @@ fn build_s3(url: &Url, root: Root, opts: &RemoteOptions) -> Result<Operator> {
     {
         builder = builder.endpoint(&endpoint);
     }
-    if let Some(k) = &cfg.access_key_id {
-        builder = builder.access_key_id(k);
-    }
-    if let Some(k) = &cfg.secret_access_key {
-        builder = builder.secret_access_key(k);
-    }
-    if let Some(t) = &cfg.session_token {
-        builder = builder.session_token(t);
-    }
-    let named = cfg.access_key_id.is_some() || std::env::var("AWS_ACCESS_KEY_ID").is_ok();
-    let anonymous = cfg.force_anonymous || !(named || cfg.credential_chain);
-    if anonymous {
+    builder = match s3_credential(cfg, |name| std::env::var(name).ok())? {
         // No keys -> public bucket. `allow_anonymous` lets OpenDAL skip
         // signing, but the credential chain still probes the EC2 instance
         // metadata service by default; on a non-EC2 host that stalls the first
         // request for seconds before timing out. Disable the IMDS +
         // config-file loaders explicitly so anonymous mode is predictable.
-        builder = builder
-            .allow_anonymous()
-            .disable_ec2_metadata()
-            .disable_config_load();
-    }
+        S3Credential::Anonymous => builder.allow_anonymous().disable_ec2_metadata().disable_config_load(),
+        // Keys handed over are the first place the storage layer looks in,
+        // and it looks no further once it has them. Left to find them in the
+        // environment itself, it would go on to the files in `~/.aws` and to
+        // the instance when one of the two is not there.
+        S3Credential::Keys { id, secret, token } => {
+            let keyed = builder.access_key_id(&id).secret_access_key(&secret).disable_ec2_metadata();
+            match token {
+                Some(token) => keyed.session_token(&token),
+                None => keyed,
+            }
+        }
+        S3Credential::Chain => {
+            if let Some(k) = &cfg.access_key_id {
+                builder = builder.access_key_id(k);
+            }
+            if let Some(k) = &cfg.secret_access_key {
+                builder = builder.secret_access_key(k);
+            }
+            if let Some(t) = &cfg.session_token {
+                builder = builder.session_token(t);
+            }
+            builder
+        }
+    };
     Ok(Operator::new(builder).map_err(opendal_err)?.finish())
+}
+
+/// What an S3 open signs its requests with.
+#[derive(Debug, PartialEq, Eq)]
+enum S3Credential {
+    /// Nothing, as a public bucket is read.
+    Anonymous,
+    /// These keys, and nothing found elsewhere.
+    Keys { id: String, secret: String, token: Option<String> },
+    /// The keys of the options, and after them whatever is found in the
+    /// places [`S3Options::credential_chain`] names.
+    Chain,
+}
+
+/// Where the options and the environment, read through `env`, have an S3 open
+/// take its credential from.
+///
+/// The keys of the options come first, then `AWS_ACCESS_KEY_ID`,
+/// `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`. One that is empty counts
+/// as not set, as a variable often is that a script fills from nothing.
+/// Without an access key the open is anonymous.
+///
+/// # Errors
+///
+/// [`Error::InvalidOperation`] for an access key without its secret key.
+/// Reading on without a signature would be refused by a private bucket for a
+/// reason the answer does not give.
+fn s3_credential(cfg: &S3Options, env: impl Fn(&str) -> Option<String>) -> Result<S3Credential> {
+    if cfg.force_anonymous {
+        return Ok(S3Credential::Anonymous);
+    }
+    if cfg.credential_chain {
+        return Ok(S3Credential::Chain);
+    }
+    let given = |value: &Option<String>| value.clone().filter(|v| !v.is_empty());
+    let named = |name: &str| env(name).filter(|v| !v.is_empty());
+    let (id, secret, token, place) = match given(&cfg.access_key_id) {
+        Some(id) => (id, given(&cfg.secret_access_key), given(&cfg.session_token), "the options have an S3 access key and no secret key"),
+        None => match named("AWS_ACCESS_KEY_ID") {
+            Some(id) => {
+                (id, named("AWS_SECRET_ACCESS_KEY"), named("AWS_SESSION_TOKEN"), "AWS_ACCESS_KEY_ID is set and AWS_SECRET_ACCESS_KEY is not")
+            }
+            None => return Ok(S3Credential::Anonymous),
+        },
+    };
+    match secret {
+        Some(secret) => Ok(S3Credential::Keys { id, secret, token }),
+        None => Err(Error::InvalidOperation {
+            operation: "open",
+            reason: format!(
+                "{place}; give both, or neither to read a public bucket, or set `credential_chain` to look for a credential in the other places"
+            ),
+        }),
+    }
 }
 
 fn build_gcs(url: &Url, root: Root, opts: &RemoteOptions) -> Result<Operator> {
     let bucket = url
         .host_str()
-        .ok_or_else(|| Error::InvalidFormat(format!("GCS URL {url} missing bucket")))?;
+        .ok_or_else(|| Error::InvalidFormat(format!("GCS URL {} missing bucket", shown(url.as_str()))))?;
     let mut builder = opendal::services::Gcs::default()
         .bucket(bucket)
         .root(&root_of(&decoded_path(url), root));
@@ -454,31 +752,55 @@ fn build_gcs(url: &Url, root: Root, opts: &RemoteOptions) -> Result<Operator> {
 /// away from Google's machines that is a failed lookup a request, or a wait
 /// where the network drops it.
 fn on_google_cloud() -> bool {
-    static ANSWER: PerProcess<bool> = PerProcess::new();
-    *ANSWER.get_or_init(|| {
+    *ON_GOOGLE_CLOUD.get_or_init(|| {
+        // The storage layer asks for a credential at the host this variable
+        // names, taken as it is, so the question goes to the same address.
         let host = std::env::var("GCE_METADATA_HOST").unwrap_or_else(|_| "metadata.google.internal".to_string());
-        let answer = Arc::new((Mutex::new(None), Condvar::new()));
-        let asker = Arc::clone(&answer);
-        shared_runtime().spawn(async move {
-            let asked = reqwest::Client::new().get(format!("http://{host}/")).header("Metadata-Flavor", "Google").send().await;
-            // A proxy or a captive network may answer for a host that is not
-            // there. The service signs its answers with this header.
-            let flavor = asked.ok().and_then(|a| a.headers().get("Metadata-Flavor").cloned());
-            let (found, told) = &*asker;
-            *found.lock().unwrap_or_else(PoisonError::into_inner) = Some(flavor == Some(HeaderValue::from_static("Google")));
-            told.notify_all();
-        });
-        let (found, told) = &*answer;
-        let found = found.lock().unwrap_or_else(PoisonError::into_inner);
-        let (found, _) =
-            told.wait_timeout_while(found, METADATA_WAIT, |found| found.is_none()).unwrap_or_else(PoisonError::into_inner);
-        found.unwrap_or(false)
+        metadata_answers(&host, METADATA_WAIT)
     })
+}
+
+/// The answer [`on_google_cloud`] keeps for the process.
+static ON_GOOGLE_CLOUD: PerProcess<bool> = PerProcess::new();
+
+/// Whether Google's metadata service answers at `host` within `wait`.
+///
+/// The question goes through the client the storage layer asks for the
+/// credential with, and so by the same route, which is through a proxy where
+/// the environment names one that takes this host. An answer that came
+/// another way would say nothing of whether the credential can be had.
+fn metadata_answers(host: &str, wait: Duration) -> bool {
+    // The variable is to name a host, with a port if need be. One that is
+    // empty or has more in it, such as a scheme, makes an address of another
+    // host or of none, where no credential would be had either.
+    if host.is_empty() || host.contains(['/', '@', '?', '#']) {
+        return false;
+    }
+    let Ok((client, _)) = clients() else { return false };
+    // The request ends with the wait, or it would hold its connection for as
+    // long as the system lets one go unanswered, and that is minutes.
+    let request = client.get(format!("http://{host}/")).header("Metadata-Flavor", "Google").timeout(wait);
+    let answer = Arc::new((Mutex::new(None), Condvar::new()));
+    let asker = Arc::clone(&answer);
+    shared_runtime().spawn(async move {
+        let asked = request.send().await;
+        // A proxy or a captive network may answer for a host that is not
+        // there. The service signs its answers with this header.
+        let flavor = asked.ok().and_then(|a| a.headers().get("Metadata-Flavor").cloned());
+        let (found, told) = &*asker;
+        *found.lock().unwrap_or_else(PoisonError::into_inner) = Some(flavor == Some(HeaderValue::from_static("Google")));
+        told.notify_all();
+    });
+    let (found, told) = &*answer;
+    let found = found.lock().unwrap_or_else(PoisonError::into_inner);
+    let (found, _) =
+        waiting(|| told.wait_timeout_while(found, wait, |found| found.is_none())).unwrap_or_else(PoisonError::into_inner);
+    found.unwrap_or(false)
 }
 
 /// The longest an open waits for Google's metadata service to answer. On a
 /// machine that has it, it is a hop away.
-const METADATA_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+const METADATA_WAIT: Duration = Duration::from_secs(3);
 
 fn build_azure(url: &Url, root: Root, opts: &RemoteOptions) -> Result<Operator> {
     // `azure://account/container/key/path` - account is the host, the first
@@ -486,7 +808,7 @@ fn build_azure(url: &Url, root: Root, opts: &RemoteOptions) -> Result<Operator> 
     // operator roots inside.
     let account = url
         .host_str()
-        .ok_or_else(|| Error::InvalidFormat(format!("Azure URL {url} missing account")))?;
+        .ok_or_else(|| Error::InvalidFormat(format!("Azure URL {} missing account", shown(url.as_str()))))?;
     let decoded = decoded_path(url);
     let path = decoded.trim_start_matches('/');
     let (container, rest) = match path.split_once('/') {
@@ -495,7 +817,16 @@ fn build_azure(url: &Url, root: Root, opts: &RemoteOptions) -> Result<Operator> 
     };
     if container.is_empty() {
         return Err(Error::InvalidFormat(format!(
-            "Azure URL {url} missing container (azure://account/container/...)"
+            "Azure URL {} missing container (azure://account/container/...)",
+            shown(url.as_str())
+        )));
+    }
+    // The first segment is the container, so a URL that ends with it names
+    // no object in it.
+    if root == Root::Parent && rest.is_empty() {
+        return Err(Error::InvalidFormat(format!(
+            "Azure URL {} names a container and no object in it (azure://account/container/object)",
+            shown(url.as_str())
         )));
     }
     // OpenDAL's Azblob builder has no default endpoint and fails to build
@@ -571,6 +902,7 @@ fn build_ftp(url: &Url, root: Root, opts: &RemoteOptions) -> Result<Operator> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{Answer, Server, alone, wait_for};
 
     #[test]
     fn only_an_encrypted_endpoint_checks_certificates() {
@@ -587,6 +919,342 @@ mod tests {
         opts.s3.endpoint = Some("http://127.0.0.1:9000".into());
         opts.azure.endpoint = Some("http://127.0.0.1:10000".into());
         assert!(!checks("s3://b/a.svs", &opts) && !checks("azure://a/c/a.svs", &opts));
+        // The scheme of a URL is the same in either case. An S3 endpoint is
+        // taken as it is only in lower case, and is encrypted otherwise.
+        opts.s3.endpoint = Some("HTTP://127.0.0.1:9000".into());
+        opts.azure.endpoint = Some("HTTP://127.0.0.1:10000".into());
+        assert!(checks("s3://b/a.svs", &opts) && !checks("azure://a/c/a.svs", &opts));
+        opts.azure.endpoint = Some("HTTPS://account.example".into());
+        assert!(checks("azure://a/c/a.svs", &opts));
+    }
+
+    /// A process that cannot check certificates is sent on to an address
+    /// that is not encrypted, and to no other.
+    #[test]
+    fn a_redirect_is_followed_where_the_process_may_go() {
+        assert!(follows("http", false) && follows("https", false));
+        assert!(follows("http", true));
+        assert!(!follows("https", true) && !follows("ftp", true));
+    }
+
+    /// The name of a test of this module, for [`alone`].
+    fn test(name: &str) -> String {
+        format!("operator::tests::{name}")
+    }
+
+    /// Become what a forked child of this process would be, a process whose
+    /// parent started the runtime. For a test that runs [`alone`].
+    fn become_forked() {
+        shared_runtime();
+        RT.fork();
+        assert!(RT.inherited() && RT.get().is_none());
+    }
+
+    /// An open that is refused for what the process is makes nothing first.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn an_open_refused_in_a_forked_process_starts_no_runtime() {
+        const CHILD: &str = "PETUNIA_REMOTE_TEST_REFUSED";
+        if std::env::var_os(CHILD).is_none() {
+            assert!(alone(&test("an_open_refused_in_a_forked_process_starts_no_runtime"), &[(CHILD, "1".into())]));
+            return;
+        }
+        become_forked();
+        for url in ["https://example.org/slides/a.svs", "s3://bucket/slides/a.svs", "gs://bucket/slides/a.svs"] {
+            assert!(matches!(object_operator(url), Err(Error::InvalidOperation { .. })), "{url}");
+            assert!(matches!(directory_operator(url), Err(Error::InvalidOperation { .. })), "{url}");
+        }
+        assert!(RT.get().is_none(), "a refused open started a runtime");
+        assert!(object_operator("http://example.org/slides/a.svs").is_ok());
+        assert!(RT.get().is_some(), "an open that goes ahead has one");
+    }
+
+    /// A server may answer an address that is not encrypted with one that
+    /// is. A forked process on macOS does not go there, where it would be
+    /// asked to check a certificate. Any other process does.
+    #[test]
+    fn a_forked_process_is_not_sent_on_to_an_encrypted_address() {
+        const CHILD: &str = "PETUNIA_REMOTE_TEST_SENT_ON";
+        if let Ok(url) = std::env::var(CHILD) {
+            become_forked();
+            let refused = crate::HttpRangeSource::open(&url).expect_err("nothing is served there").to_string();
+            assert_eq!(refused.contains("forked"), cfg!(target_os = "macos"), "{refused}");
+            return;
+        }
+        // Stands for the encrypted address, and counts who comes.
+        let Some(encrypted) = Server::start(|_| Answer::status(404)) else { return };
+        let to = format!("https://127.0.0.1:{}/slide.bin", encrypted.port);
+        let Some(plain) = Server::start(move |_| Answer::status(302).with("location", to.clone())) else { return };
+        let url = plain.url("/slide.bin");
+
+        assert!(crate::HttpRangeSource::open(&url).is_err(), "nothing is served there");
+        let came = encrypted.connections();
+        assert!(came > 0, "a process that was not forked follows the server");
+
+        assert!(alone(&test("a_forked_process_is_not_sent_on_to_an_encrypted_address"), &[(CHILD, url)]));
+        assert_eq!(encrypted.connections() == came, cfg!(target_os = "macos"), "a forked process goes on only where it can");
+    }
+
+    /// An S3 open signs with both keys or with nothing, and looks nowhere
+    /// else for a credential unless it is asked to.
+    #[test]
+    fn s3_keys_come_whole_or_not_at_all() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| pairs.iter().find(|(n, _)| *n == name).map(|(_, v)| v.to_string())
+        };
+        let keys = |id: &str, secret: &str, token: Option<&str>| S3Credential::Keys {
+            id: id.into(),
+            secret: secret.into(),
+            token: token.map(str::to_string),
+        };
+        let cfg = S3Options::default();
+        let credential = |cfg: &S3Options, pairs| s3_credential(cfg, env(pairs));
+
+        assert_eq!(credential(&cfg, &[]).unwrap(), S3Credential::Anonymous);
+        // A variable set to nothing is one that is not set.
+        assert_eq!(credential(&cfg, &[("AWS_ACCESS_KEY_ID", "")]).unwrap(), S3Credential::Anonymous);
+        assert_eq!(
+            credential(&cfg, &[("AWS_ACCESS_KEY_ID", ""), ("AWS_SECRET_ACCESS_KEY", "s")]).unwrap(),
+            S3Credential::Anonymous
+        );
+        assert_eq!(credential(&cfg, &[("AWS_SECRET_ACCESS_KEY", "s")]).unwrap(), S3Credential::Anonymous);
+        assert_eq!(
+            credential(&cfg, &[("AWS_ACCESS_KEY_ID", "k"), ("AWS_SECRET_ACCESS_KEY", "s")]).unwrap(),
+            keys("k", "s", None)
+        );
+        assert_eq!(
+            credential(&cfg, &[("AWS_ACCESS_KEY_ID", "k"), ("AWS_SECRET_ACCESS_KEY", "s"), ("AWS_SESSION_TOKEN", "t")]).unwrap(),
+            keys("k", "s", Some("t"))
+        );
+        assert_eq!(
+            credential(&cfg, &[("AWS_ACCESS_KEY_ID", "k"), ("AWS_SECRET_ACCESS_KEY", "s"), ("AWS_SESSION_TOKEN", "")]).unwrap(),
+            keys("k", "s", None)
+        );
+        // Half a pair is a mistake, and is not read around.
+        for half in [&[("AWS_ACCESS_KEY_ID", "k")][..], &[("AWS_ACCESS_KEY_ID", "k"), ("AWS_SECRET_ACCESS_KEY", "")]] {
+            let refused = credential(&cfg, half).expect_err("half a pair");
+            assert!(matches!(refused, Error::InvalidOperation { .. }) && refused.to_string().contains("AWS_SECRET_ACCESS_KEY"), "{refused}");
+        }
+
+        // The options come before the environment, whole.
+        let both = S3Options { access_key_id: Some("ok".into()), secret_access_key: Some("os".into()), ..Default::default() };
+        assert_eq!(
+            credential(&both, &[("AWS_ACCESS_KEY_ID", "k"), ("AWS_SECRET_ACCESS_KEY", "s"), ("AWS_SESSION_TOKEN", "t")]).unwrap(),
+            keys("ok", "os", None)
+        );
+        let half = S3Options { access_key_id: Some("ok".into()), ..Default::default() };
+        assert!(credential(&half, &[("AWS_ACCESS_KEY_ID", "k"), ("AWS_SECRET_ACCESS_KEY", "s")]).is_err());
+        let empty = S3Options { access_key_id: Some(String::new()), secret_access_key: Some(String::new()), ..Default::default() };
+        assert_eq!(credential(&empty, &[]).unwrap(), S3Credential::Anonymous);
+        assert_eq!(
+            credential(&empty, &[("AWS_ACCESS_KEY_ID", "k"), ("AWS_SECRET_ACCESS_KEY", "s")]).unwrap(),
+            keys("k", "s", None)
+        );
+
+        // The two switches decide before any key is looked at.
+        let anonymous = S3Options { force_anonymous: true, credential_chain: true, ..both.clone() };
+        assert_eq!(credential(&anonymous, &[("AWS_ACCESS_KEY_ID", "k")]).unwrap(), S3Credential::Anonymous);
+        let chain = S3Options { credential_chain: true, ..half.clone() };
+        assert_eq!(credential(&chain, &[("AWS_ACCESS_KEY_ID", "")]).unwrap(), S3Credential::Chain);
+
+        // And an operator is built, or not, as that says.
+        assert!(object_operator_with("s3://bucket/slides/a.svs", &RemoteOptions { s3: both, ..Default::default() }).is_ok());
+        let refused = object_operator_with("s3://bucket/slides/a.svs", &RemoteOptions { s3: half, ..Default::default() });
+        assert!(matches!(refused, Err(Error::InvalidOperation { .. })));
+    }
+
+    /// What a URL may be read with is not what an error or a log shows.
+    #[test]
+    fn a_shown_url_keeps_its_secrets() {
+        for (url, expected) in [
+            ("ftp://ada:hunter2@example.org/slides/a.svs", "ftp://ada:<redacted>@example.org/slides/a.svs"),
+            ("ftp://ada@example.org:2121/slides/a.svs", "ftp://ada@example.org:2121/slides/a.svs"),
+            ("webdavs://ada:p%40ss@example.org/a.svs", "webdavs://ada:<redacted>@example.org/a.svs"),
+            ("https://example.org:8443/slides/a.svs", "https://example.org:8443/slides/a.svs"),
+            (
+                "https://example.org/a.svs?X-Signature=abc123&X-Expires=600",
+                "https://example.org/a.svs?X-Signature=<redacted>&X-Expires=<redacted>",
+            ),
+            ("https://example.org/a.svs?flag&sig=abc#part", "https://example.org/a.svs?flag&sig=<redacted>#part"),
+            // An `@` and a `:` after the host are not a user's.
+            ("https://example.org/a.svs?to=ada:x@example.net", "https://example.org/a.svs?to=<redacted>"),
+            ("https://example.org?to=ada:x@example.net/a", "https://example.org?to=<redacted>"),
+            ("s3://bucket/slides/a b.svs", "s3://bucket/slides/a b.svs"),
+            ("not a url", "not a url"),
+            // These do not parse, the first for a password that was not
+            // escaped, and the password is no less one.
+            ("ftp://ada:hun?ter2@example.org/a.svs", "ftp://ada:<redacted>@example.org/a.svs"),
+            ("ftp://ada:hun#ter2@example.org:x/a.svs?k=v", "ftp://ada:<redacted>@example.org:x/a.svs?k=<redacted>"),
+        ] {
+            assert_eq!(shown(url), expected);
+        }
+    }
+
+    /// No error of an open repeats a password or a signature.
+    #[test]
+    fn an_error_names_the_url_without_its_secrets() {
+        for url in [
+            "ftp://ada:hunter2@example.org/slides/",
+            "ftp://ada:hunter2@example.org:x/slides/a.svs",
+            "ftp://ada:hun?ter2@example.org/slides/a.svs",
+            "sftp://ada:hunter2@example.org/slides/a.svs",
+            "s3://bucket/slides/a.svs?sig=hunter2",
+            "https://example.org/slides/?sig=hunter2",
+            "azure://ada:hunter2@account/container",
+        ] {
+            for refused in [object_operator(url).map(drop), directory_operator(url).map(drop), crate::HttpRangeSource::open(url).map(drop)] {
+                if let Err(refused) = refused {
+                    let refused = refused.to_string();
+                    assert!(!refused.contains("ter2"), "{refused}");
+                }
+            }
+        }
+        let refused = object_operator("ftp://ada:hunter2@example.org/slides/").expect_err("no object").to_string();
+        assert!(refused.contains("ftp://ada:<redacted>@example.org/slides/"), "{refused}");
+    }
+
+    /// A URL that ends with the container names no object in it, though it
+    /// does name a place to open keys under.
+    #[test]
+    fn an_azure_url_without_an_object_is_a_container() {
+        for url in ["azure://account/container", "azure://account/container/"] {
+            let refused = object_operator(url).expect_err("no object");
+            assert!(matches!(refused, Error::InvalidFormat(_)), "{url}: {refused:?}");
+            assert!(directory_operator(url).is_ok(), "{url}");
+        }
+        assert_eq!(object_operator("azure://account/container/a.svs").expect("an object").key, "a.svs");
+        assert_eq!(object_operator("azure://account/container/slides/a.svs").expect("an object").key, "a.svs");
+    }
+
+    /// The query is sent where the URL is itself what a request asks for,
+    /// and is an error where it would be dropped.
+    #[test]
+    fn a_query_is_kept_or_refused() {
+        let with = WithQuery { client: HttpClient::with(reqwest::Client::new()), query: "sig=a%2Fb&x=1".into() };
+        let asked = |plain: &str| with.asked(&plain.parse().unwrap()).unwrap().to_string();
+        assert_eq!(asked("https://example.org/slides/a%20b.svs"), "https://example.org/slides/a%20b.svs?sig=a%2Fb&x=1");
+        assert_eq!(asked("https://example.org/a.svs?part=2"), "https://example.org/a.svs?part=2&sig=a%2Fb&x=1");
+
+        for url in ["https://example.org/a.svs?sig=k", "http://example.org/a.svs?sig=k", "webdavs://example.org/a.svs?sig=k"] {
+            assert!(object_operator(url).is_ok(), "{url}");
+            assert!(directory_operator(url).is_ok(), "{url}");
+        }
+        assert_eq!(object_operator("https://example.org/slides/a.svs?sig=k").unwrap().key, "a.svs");
+        for url in [
+            "s3://bucket/a.svs?versionId=3",
+            "gs://bucket/a.svs?generation=3",
+            "azure://account/container/a.svs?sig=k",
+            "ftp://example.org/a.svs?x=1",
+        ] {
+            assert!(matches!(object_operator(url), Err(Error::InvalidFormat(_))), "{url}");
+            assert!(matches!(directory_operator(url), Err(Error::InvalidFormat(_))), "{url}");
+        }
+        // An empty query is none.
+        assert!(object_operator("s3://bucket/a.svs?").is_ok());
+    }
+
+    /// The object behind a link that only its query opens. The server
+    /// answers a request with `query` and refuses one without, and when
+    /// `reads_only` it refuses to be asked for the size, as for a link signed
+    /// for reading.
+    fn signed(object: &'static [u8], query: &'static str, reads_only: bool) -> Option<Server> {
+        Server::start(move |asked| {
+            if asked.query() != query || !asked.target.starts_with("/slides/a.svs?") {
+                return Answer::status(404);
+            }
+            if reads_only && asked.method != "GET" {
+                return Answer::status(403);
+            }
+            Answer::of(object, asked)
+        })
+    }
+
+    /// A link with a signature or a token in its query opens and reads, also
+    /// one that is signed for reading alone.
+    #[test]
+    fn a_signed_link_reads() {
+        use petunia_core::Source;
+        let object: &'static [u8] = b"the bytes of a slide behind a signed link";
+        for reads_only in [false, true] {
+            let Some(server) = signed(object, "X-Signature=a%2Fb&X-Expires=600", reads_only) else { return };
+            let source = crate::HttpRangeSource::open(&server.url("/slides/a.svs?X-Signature=a%2Fb&X-Expires=600"))
+                .expect("the link opens")
+                .with_coalesce_block(0);
+            assert_eq!(source.len(), object.len() as u64);
+            assert_eq!(&*source.range(4, 5).expect("a range"), b"bytes");
+            assert!(server.asked().iter().all(|asked| asked.query() == "X-Signature=a%2Fb&X-Expires=600"));
+
+            // A container of keys behind one token reads the same way.
+            let keys = directory_operator(&server.url("/slides?X-Signature=a%2Fb&X-Expires=600")).expect("a container");
+            assert_eq!(keys.read("a.svs").expect("a key").to_vec(), object);
+        }
+    }
+
+    /// An error for such a link names the address and not what opens it.
+    #[test]
+    fn an_error_for_a_signed_link_keeps_the_signature() {
+        let Some(server) = signed(b"bytes", "sig=right", false) else { return };
+        let refused = crate::HttpRangeSource::open(&server.url("/slides/a.svs?sig=hunter2")).expect_err("the wrong signature");
+        let refused = refused.to_string();
+        assert!(!refused.contains("hunter2"), "{refused}");
+        assert!(refused.contains(&format!("127.0.0.1:{}/slides/a.svs", server.port)), "{refused}");
+
+        // Nothing listens here, so the request itself fails.
+        let Ok(free) = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()) else { return };
+        let refused = crate::HttpRangeSource::open(&format!("http://{free}/slides/a.svs?sig=hunter2")).expect_err("nobody there");
+        let refused = refused.to_string();
+        assert!(!refused.contains("hunter2"), "{refused}");
+        assert!(refused.contains(&format!("{free}/slides/a.svs")), "{refused}");
+    }
+
+    /// The metadata service is known by the header it signs its answers
+    /// with, and a host that says nothing is given up on, with the request
+    /// that asked it.
+    #[test]
+    fn a_metadata_service_is_one_that_answers_as_one() {
+        let Some(service) = Server::start(|_| Answer::status(200).with("metadata-flavor", "Google")) else { return };
+        let Some(other) = Server::start(|_| Answer::status(200)) else { return };
+        let Some(mute) = Server::start(|_| Answer::silent()) else { return };
+        let wait = Duration::from_secs(10);
+        assert!(metadata_answers(&format!("127.0.0.1:{}", service.port), wait));
+        assert_eq!(service.asked()[0].header("metadata-flavor"), Some("Google"));
+        assert!(!metadata_answers(&format!("127.0.0.1:{}", other.port), wait));
+        // What is more than a host is not asked, though a service is there.
+        let asked = service.asked().len();
+        assert!(!metadata_answers(&format!("127.0.0.1:{}/", service.port), wait));
+        assert!(!metadata_answers(&format!("ada@127.0.0.1:{}", service.port), wait));
+        assert_eq!(service.asked().len(), asked);
+
+        let wait = Duration::from_millis(300);
+        let asked = std::time::Instant::now();
+        assert!(!metadata_answers(&format!("127.0.0.1:{}", mute.port), wait));
+        assert!(asked.elapsed() >= wait && asked.elapsed() < wait * 10, "{:?}", asked.elapsed());
+        assert!(wait_for(wait * 10, || mute.let_go() == 1), "the request outlived the wait for its answer");
+    }
+
+    /// What is no host is not asked, as the storage layer would get no
+    /// credential from the address it makes of it either.
+    #[test]
+    fn a_value_that_names_no_host_has_no_metadata_service() {
+        for host in ["", "http://169.254.169.254", "metadata.google.internal/", "ada@metadata.google.internal"] {
+            let asked = std::time::Instant::now();
+            assert!(!metadata_answers(host, Duration::from_secs(30)), "{host}");
+            assert!(asked.elapsed() < Duration::from_secs(10), "{host} was asked");
+        }
+    }
+
+    /// The thread that waits for the service to answer says that it waits.
+    #[test]
+    fn a_thread_that_waits_for_the_metadata_service_says_so() {
+        use crate::process::WAITS;
+        // Made first, as a thread also says so when it waits for another
+        // test to make one of these.
+        clients().expect("a client");
+        shared_runtime();
+        let before = WAITS.with(std::cell::Cell::get);
+        // A port that takes no address, so that no request is sent.
+        assert!(!metadata_answers("127.0.0.1:0", Duration::from_secs(30)));
+        assert_eq!(WAITS.with(std::cell::Cell::get) - before, 1);
     }
 
     #[test]
@@ -685,11 +1353,6 @@ mod tests {
         ));
     }
 
-    /// Every scheme the error message advertises must build, or the message
-    /// names a scheme the crate cannot open.
-    ///
-    /// `file` is covered elsewhere, and the rest need no network to construct
-    /// an operator. `gs` asks for a metadata service, and builds without one.
     #[test]
     fn an_ftps_url_keeps_its_scheme() {
         let endpoint = |u: &str| ftp_endpoint(&Url::parse(u).unwrap()).unwrap();
@@ -698,10 +1361,15 @@ mod tests {
         assert_eq!(endpoint("ftp://example.org/a.svs"), "ftp://example.org");
     }
 
-    /// Every scheme the crate advertises builds
-    /// an operator.
+    /// Every scheme the error message advertises must build, or the message
+    /// names a scheme the crate cannot open.
+    ///
+    /// `file` is covered elsewhere, and the rest need no network to construct
+    /// an operator. `gs` would ask for a metadata service, so the test gives
+    /// the answer itself.
     #[test]
     fn every_advertised_scheme_builds_an_operator() {
+        ON_GOOGLE_CLOUD.get_or_init(|| false);
         for url in [
             "https://example.org/slides/a.svs",
             "http://example.org/slides/a.svs",

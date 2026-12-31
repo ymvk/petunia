@@ -214,7 +214,7 @@ impl LazyBand<'_> {
         let mut jobs: smallvec::SmallVec<[(usize, u32); 16]> = smallvec::SmallVec::new();
         for bx in 0..nbx {
             let bidx = (by * nbx + bx) as usize;
-            let included = self.state.blocks[bidx].state.first_layer_included.is_some();
+            let included = self.state.included(bidx);
             let (bw, bh) = precinct::codeblock_size_in_band(sb, cbw_exp, cbh_exp, bx, by);
             if !included && written {
                 stripe.zero_block(band_w, top, sb, cbw_exp, cbh_exp, bx, by);
@@ -405,7 +405,7 @@ fn band_blocks(band: &BandState, cbw_exp: u32, cbh_exp: u32) -> Vec<(usize, u32,
     for by in 0..band.nby_total {
         for bx in 0..band.nbx_total {
             let bidx = (by * band.nbx_total + bx) as usize;
-            if band.blocks[bidx].state.first_layer_included.is_none() {
+            if !band.included(bidx) {
                 continue;
             }
             let (bw, bh) = precinct::codeblock_size_in_band(band.sb_box, cbw_exp, cbh_exp, bx, by);
@@ -511,7 +511,7 @@ pub(crate) fn decode_tile_blocks(
         for by in 0..b.state.nby_total {
             for bx in 0..b.state.nbx_total {
                 let bidx = (by * b.state.nbx_total + bx) as usize;
-                if b.state.blocks[bidx].state.first_layer_included.is_none() {
+                if !b.state.included(bidx) {
                     zero_block(&mut outs[k], band_w, (0, 0), b.state.sb_box, b.cbw_exp, b.cbh_exp, bx, by);
                 }
             }

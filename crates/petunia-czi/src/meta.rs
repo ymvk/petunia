@@ -62,16 +62,47 @@ fn parse_argb(s: &str) -> Option<[u8; 3]> {
         6 => hex,
         _ => return None,
     };
+    // The radix parser also takes a sign, which is no digit of a colour.
+    if !rgb.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
     let byte = |i: usize| u8::from_str_radix(&rgb[i..i + 2], 16).ok();
     Some([byte(0)?, byte(2)?, byte(4)?])
 }
 
-/// The value of an XML attribute on the element `tag` opens.
-fn attribute(tag: &str, name: &str) -> Option<String> {
+/// The value of the XML attribute `name` on the element `tag` opens.
+///
+/// The name is matched whole, so `ShortName` does not answer for `Name`.
+fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     let anchor = format!("{name}=\"");
-    let i = tag.find(&anchor)? + anchor.len();
+    let whole = |&(i, _): &(usize, &str)| tag[..i].ends_with(|c: char| c.is_ascii_whitespace());
+    let i = tag.match_indices(anchor.as_str()).find(whole)?.0 + anchor.len();
     let j = tag[i..].find('"')? + i;
-    Some(tag[i..j].to_string())
+    Some(&tag[i..j])
+}
+
+/// The first element `name` in `xml`, as its opening tag, its content and the
+/// text after it.
+///
+/// A longer name that starts with `name` is passed over. An element closed in
+/// its own tag has no content, and one never closed runs to the end.
+fn next_element<'a>(xml: &'a str, name: &str) -> Option<(&'a str, &'a str, &'a str)> {
+    let open = format!("<{name}");
+    let at = xml.match_indices(open.as_str()).map(|(i, _)| i).find(|&i| {
+        let after = xml.as_bytes().get(i + open.len());
+        matches!(after, Some(b'>' | b'/')) || after.is_some_and(u8::is_ascii_whitespace)
+    })?;
+    let from = &xml[at..];
+    let tag_end = from.find('>').map_or(from.len(), |i| i + 1);
+    let (tag, rest) = from.split_at(tag_end);
+    if tag.ends_with("/>") {
+        return Some((tag, "", rest));
+    }
+    let close = format!("</{name}>");
+    match rest.find(close.as_str()) {
+        Some(end) => Some((tag, &rest[..end], &rest[end + close.len()..])),
+        None => Some((tag, rest, "")),
+    }
 }
 
 /// Every `<Channel>` block in `xml`, merged by the `Name` attribute.
@@ -112,10 +143,10 @@ fn parse_channels(xml: &str) -> Vec<CziChannel> {
         let block = &xml[start..block_end];
         let tag = &xml[start..tag_end];
 
-        let attr_name = attribute(tag, "Name");
+        let attr_name = attribute(tag, "Name").map(str::to_string);
         let key = attr_name
             .clone()
-            .or_else(|| attribute(tag, "Id"))
+            .or_else(|| attribute(tag, "Id").map(str::to_string))
             .unwrap_or_else(|| format!("#{}", out.len()));
         let slot = match keys.iter().position(|k| *k == key) {
             Some(i) => i,
@@ -177,14 +208,37 @@ fn sizes<const N: usize>(xml: &str, dims: [&str; N]) -> [u32; N] {
     })
 }
 
-/// `<Distance Id="X"> ... <Value>metres</Value>` -> micrometres per pixel, for
-/// each axis of `ids`.
+/// Micrometres per pixel for each axis of `ids`, from the metadata's
+/// `<Scaling>` block.
+///
+/// The block lists one `<Distance Id="X">` per axis, whose `<Value>` is in
+/// metres. Only that block is read, and a value counts only inside its own
+/// `<Distance>`. Other elements carry the same `Id` letters, such as a layer
+/// of graphics or a `<Pixel Id="Z">` that counts planes, and a `<Distance>`
+/// may hold no value. The first `<Distance>` of an axis is the one that
+/// counts. The search stays plain text, since the metadata can be megabytes
+/// and is read on every open.
 fn scaling_um<const N: usize>(xml: &str, ids: [&str; N]) -> [Option<f64>; N] {
-    first_of(xml, "Id=\"", ids, '"').map(|at| {
-        // The <Value> after this Distance element.
-        let meters: f64 = find_between(&xml[at?..], "<Value>", "</Value>")?.trim().parse().ok()?;
-        (meters.is_finite() && meters > 0.0).then_some(meters * 1e6)
-    })
+    let mut um = [None; N];
+    let Some((_, mut rest, _)) = next_element(xml, "Scaling") else {
+        return um;
+    };
+    let mut seen = [false; N];
+    while let Some((tag, body, after)) = next_element(rest, "Distance") {
+        rest = after;
+        let Some(k) = attribute(tag, "Id").and_then(|id| ids.iter().position(|axis| *axis == id)) else {
+            continue;
+        };
+        if std::mem::replace(&mut seen[k], true) {
+            continue;
+        }
+        let meters = find_between(body, "<Value>", "</Value>").and_then(|v| v.trim().parse::<f64>().ok());
+        um[k] = meters.filter(|m| m.is_finite() && *m > 0.0).map(|m| m * 1e6);
+        if seen.iter().all(|s| *s) {
+            break;
+        }
+    }
+    um
 }
 
 fn find_between<'a>(s: &'a str, start: &str, end: &str) -> Option<&'a str> {
@@ -222,12 +276,67 @@ mod tests {
     #[test]
     fn sizes_and_scaling_are_the_first_of_their_names() {
         let xml = r#"<SizeXY>9</SizeXY><Channel Id="Channel:0"/><SizeC> 3 </SizeC><SizeX>640</SizeX><SizeT>x</SizeT><SizeZ>0</SizeZ>
-            <SizeX>1</SizeX><Distance Id="Y"><Value>2.5E-07</Value></Distance><Distance Id="X"><Value>5e-7</Value></Distance>
-            <Distance Id="Y"><Value>1</Value></Distance><Distance Id="Z"><Value>-1</Value></Distance><SizeM>7"#;
+            <SizeX>1</SizeX><Scaling><Distance Id="Y"><Value>2.5E-07</Value></Distance><Distance Id="X"><Value>5e-7</Value></Distance>
+            <Distance Id="Y"><Value>1</Value></Distance><Distance Id="Z"><Value>-1</Value></Distance></Scaling><SizeM>7"#;
         let m = CziMeta::parse(xml);
         assert_eq!([m.size_x, m.size_y, m.size_z, m.size_c, m.size_t, m.size_s, m.size_m], [640, 1, 1, 3, 1, 1, 1]);
         assert_eq!((m.mpp_x, m.mpp_y, m.mpp_z), (Some(0.5), Some(0.25), None));
         assert_eq!(CziMeta::parse("").size_x, 1);
+    }
+
+    /// A pixel size is the value of a `<Distance>` inside `<Scaling>`. An `Id`
+    /// of the same letter on another element gives none, wherever it stands.
+    #[test]
+    fn a_pixel_size_comes_only_from_a_distance_inside_scaling() {
+        let xml = r#"<Layers><Layer Id="X"><Value>3</Value></Layer></Layers>
+            <Track Id="Y"/><Value>4</Value><Distance Id="Z"><Value>9</Value></Distance>
+            <ScalingMode>Fit</ScalingMode>
+            <Scaling><Items>
+              <Distance Id="X"><Value>5e-7</Value><DefaultUnitFormat>um</DefaultUnitFormat></Distance>
+              <Distance Id="Y"><Value>2.5e-7</Value></Distance>
+              <Pixel Id="Z"><Value>1</Value></Pixel>
+            </Items></Scaling>
+            <Distance Id="Z"><Value>7</Value></Distance>"#;
+        let m = CziMeta::parse(xml);
+        assert_eq!((m.mpp_x, m.mpp_y, m.mpp_z), (Some(0.5), Some(0.25), None));
+        // No scaling block, no pixel size.
+        let m = CziMeta::parse(r#"<Distance Id="X"><Value>5e-7</Value></Distance><Scaling/>"#);
+        assert_eq!((m.mpp_x, m.mpp_y, m.mpp_z), (None, None, None));
+    }
+
+    /// A `<Distance>` without a value has none, and does not take the value
+    /// of the element after it.
+    #[test]
+    fn a_distance_without_a_value_takes_none_from_the_next() {
+        let xml = r#"<Scaling><Items><Distance Id="X"/><Distance Id="Y"><Value>2.5e-7</Value></Distance>
+            <Distance Id="Z"><DefaultUnitFormat>um</DefaultUnitFormat></Distance>
+            <Angle Id="A"><Value>3</Value></Angle></Items></Scaling>"#;
+        let m = CziMeta::parse(xml);
+        assert_eq!((m.mpp_x, m.mpp_y, m.mpp_z), (None, Some(0.25), None));
+        let xml = r#"<Scaling><Items><Distance Id="Z"></Distance><Distance Id="X"><Value>1e-6</Value></Distance></Items></Scaling>"#;
+        let m = CziMeta::parse(xml);
+        assert_eq!((m.mpp_x, m.mpp_y, m.mpp_z), (Some(1.0), None, None));
+    }
+
+    /// An attribute is found by its whole name, so `ShortName` is not `Name`
+    /// and `UniqueId` is not `Id`.
+    #[test]
+    fn an_attribute_is_matched_by_its_whole_name() {
+        let tag = r#"<Channel UniqueId="u7" ShortName="AF" Id="Channel:0" Name="Alexa">"#;
+        assert_eq!(attribute(tag, "Name"), Some("Alexa"));
+        assert_eq!(attribute(tag, "Id"), Some("Channel:0"));
+        assert_eq!(attribute(tag, "ShortName"), Some("AF"));
+        assert_eq!(attribute(r#"<Channel ShortName="AF">"#, "Name"), None);
+        let channels = parse_channels(r#"<Channel ShortName="AF" Name="Alexa"><DyeName>d</DyeName></Channel>"#);
+        assert_eq!(channels[0].name.as_deref(), Some("Alexa"));
+    }
+
+    /// Each pair of a colour is two hexadecimal digits. A sign is not a digit.
+    #[test]
+    fn a_colour_with_a_sign_is_no_colour() {
+        for bad in ["#+A+B+C", "#FF+A+B+C", "#-1-2-3", "#0x1122"] {
+            assert_eq!(parse_argb(bad), None, "{bad:?}");
+        }
     }
 
     #[test]

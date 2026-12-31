@@ -25,7 +25,7 @@
 //! # Ok::<(), petunia_core::Error>(())
 //! ```
 //!
-//! Unlike [`petunia_core::MmapSource`], this source is not zero-copy. Every
+//! Unlike a memory-mapped file, this source is not zero-copy. Every
 //! [`Source::range`] is a request returning [`std::borrow::Cow::Owned`] bytes.
 //! The trait exists to hide that difference, since readers ask for the ranges
 //! they need and never learn where the bytes came from.
@@ -58,22 +58,32 @@
 //! read a slide on several threads or from a URL, and a program whose workers read over `https` there starts
 //! them another way, as Python does by default.
 //!
+//! A server may send a request on to another address. In such a child that
+//! is followed to an address that is not encrypted and to no other.
+//!
 //! # URL schemes
 //!
 //! `file`, `http`, `https`, `s3`, `gs`, `azure`, `webdav`, `webdavs`, `ftp` and
 //! `ftps`. [`operator`] owns the scheme dispatch for every remote consumer in
 //! the workspace, so there is one set of rules and one storage backend.
+//!
+//! A link that carries its own signature or token in its query, as a
+//! presigned one does, opens as any other `http` or `https` URL. Errors and
+//! `Debug` show a URL without the values of its query and without the
+//! password of its user.
 
 pub mod operator;
 pub mod options;
 pub mod process;
+#[cfg(test)]
+mod testing;
 mod throttle;
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::hash::BuildHasher;
 use std::ops::Range;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use petunia_core::concurrency::blocked;
@@ -201,6 +211,58 @@ impl Readahead {
     }
 }
 
+/// What a thread finds of the readahead, whatever a thread that panicked
+/// with it did. Nothing is done under the lock that a panic can leave half
+/// done.
+fn held(readahead: &Mutex<Readahead>) -> MutexGuard<'_, Readahead> {
+    readahead.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A fetch on its way, listed in the readahead until it lands or this is
+/// dropped. A fetch that panics, or whose task is dropped unrun, is thus not
+/// waited for by the reads that come after.
+struct OnItsWay {
+    readahead: Arc<(Mutex<Readahead>, Condvar)>,
+    range: Range<u64>,
+    landed: bool,
+}
+
+impl OnItsWay {
+    /// List `range` in `listed`, which the caller holds locked and which is
+    /// the readahead of `readahead`.
+    fn listed(listed: &mut Readahead, readahead: &Arc<(Mutex<Readahead>, Condvar)>, range: Range<u64>) -> Self {
+        listed.inflight.push(range.clone());
+        OnItsWay { readahead: Arc::clone(readahead), range, landed: false }
+    }
+
+    /// Take the fetch off the list, keep `bytes` if it brought them, and wake
+    /// the reads that waited for it.
+    fn land(mut self, bytes: Option<Arc<Vec<u8>>>, budget: usize) {
+        self.end(bytes, budget);
+    }
+
+    fn end(&mut self, bytes: Option<Arc<Vec<u8>>>, budget: usize) {
+        if std::mem::replace(&mut self.landed, true) {
+            return;
+        }
+        let (readahead, landed) = &*self.readahead;
+        {
+            let mut ra = held(readahead);
+            ra.landed(self.range.start, self.range.end);
+            if let Some(bytes) = bytes {
+                ra.insert(self.range.start, bytes, budget);
+            }
+        }
+        landed.notify_all();
+    }
+}
+
+impl Drop for OnItsWay {
+    fn drop(&mut self) {
+        self.end(None, 0);
+    }
+}
+
 /// A slide addressed by URL, read through ranged requests.
 ///
 /// `Send + Sync`, so the readers' `par_tiles` workers can fetch different
@@ -212,6 +274,8 @@ pub struct HttpRangeSource {
     /// Content length, resolved once at open so `len()` costs nothing.
     len: u64,
     url: String,
+    /// The URL as errors and `Debug` show it. See [`operator::shown`].
+    shown: String,
     readahead_budget: usize,
     coalesce_block: usize,
 }
@@ -275,8 +339,10 @@ impl HttpRangeSource {
     /// As [`HttpRangeSource::open`].
     pub fn open_with(url: &str, opts: &options::RemoteOptions) -> Result<Self> {
         let link = Link::new(url, opts)?;
-        let len = throttled(link.throttle.as_ref(), opts.retry, || link.op.stat(&link.key))
-            .map_err(|e| io_err(format!("cannot stat {url}: {e}")))?
+        let shown = operator::shown(url);
+        // The thread only waits for the answer here, as it does in a read.
+        let len = process::waiting(|| throttled(link.throttle.as_ref(), opts.retry, || link.op.stat(&link.key)))
+            .map_err(|e| io_err(format!("cannot stat {shown}: {}", told(&e))))?
             .content_length();
 
         Ok(HttpRangeSource {
@@ -284,6 +350,7 @@ impl HttpRangeSource {
             opts: opts.clone(),
             len,
             url: url.to_string(),
+            shown,
             readahead_budget: DEFAULT_READAHEAD_BYTES,
             coalesce_block: DEFAULT_COALESCE_BLOCK,
         })
@@ -294,7 +361,8 @@ impl HttpRangeSource {
         self.link.get_or_try_init(|| Link::new(&self.url, &self.opts))
     }
 
-    /// The URL this source was opened from.
+    /// The URL this source was opened from, as it was given, with any
+    /// password or signature in it.
     pub fn url(&self) -> &str {
         &self.url
     }
@@ -322,7 +390,7 @@ impl HttpRangeSource {
     /// Bytes currently held as completed readahead.
     pub fn readahead_bytes(&self) -> usize {
         let Some(link) = self.link.get() else { return 0 };
-        link.readahead.0.lock().expect("readahead poisoned").used_bytes
+        held(&link.readahead.0).used_bytes
     }
 
     /// The aligned block a read of `[offset, end)` fetches, or `None` when the
@@ -348,6 +416,14 @@ impl HttpRangeSource {
         (stop >= end && stop > start).then_some((start, stop))
     }
 
+    /// The block [`HttpRangeSource::coalesced`] gives a read of
+    /// `[offset, end)`, when the readahead can keep it. A block over the
+    /// budget would be fetched for one read and thrown away, and the next
+    /// read beside it would fetch it again.
+    fn kept_block(&self, offset: u64, end: u64) -> Option<(u64, u64)> {
+        self.coalesced(offset, end).filter(|(start, stop)| stop - start <= self.readahead_budget as u64)
+    }
+
     /// Fetch `[start, end)` synchronously, with no widening or buffering.
     fn fetch(&self, link: &Link, start: u64, end: u64) -> Result<Vec<u8>> {
         let opts = opendal::options::ReadOptions {
@@ -356,7 +432,7 @@ impl HttpRangeSource {
         };
         let request = || link.op.read_options(&link.key, opts.clone());
         let buf = blocked(|| throttled(link.throttle.as_ref(), self.opts.retry, request))
-            .map_err(|e| io_err(format!("range [{start}..{end}) of {}: {e}", self.url)))?;
+            .map_err(|e| io_err(format!("range [{start}..{end}) of {}: {}", self.shown, told(&e))))?;
         let bytes = buf.to_vec();
         let want = (end - start) as usize;
         if bytes.len() != want {
@@ -365,12 +441,23 @@ impl HttpRangeSource {
                 format!(
                     "range [{start}..{end}) of {} returned {} bytes, expected {want} \
                      (server may not honour Range requests)",
-                    self.url,
+                    self.shown,
                     bytes.len()
                 ),
             )));
         }
         Ok(bytes)
+    }
+}
+
+/// `error` in words, with what it came from in the end where its own words
+/// leave that out, as they do for a connection that was refused or a server
+/// that sent the request somewhere it may not go.
+fn told(error: &opendal::Error) -> String {
+    let text = error.to_string();
+    match operator::root_cause(error) {
+        Some(cause) if !text.contains(&cause) => format!("{text}: {cause}"),
+        _ => text,
     }
 }
 
@@ -424,7 +511,7 @@ fn backoff(policy: &RetryPolicy, attempt: usize) -> Duration {
 impl std::fmt::Debug for HttpRangeSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HttpRangeSource")
-            .field("url", &self.url)
+            .field("url", &self.shown)
             .field("len", &self.len)
             .finish_non_exhaustive()
     }
@@ -444,7 +531,7 @@ impl Source for HttpRangeSource {
                 std::io::ErrorKind::UnexpectedEof,
                 format!(
                     "read [{offset}..{end}) past end of {} (len {})",
-                    self.url, self.len
+                    self.shown, self.len
                 ),
             )));
         }
@@ -455,11 +542,11 @@ impl Source for HttpRangeSource {
         }
         // A small read is widened to an aligned block and kept, so the burst
         // of neighbouring small reads that always follows costs nothing.
-        let block = self.coalesced(offset, end).filter(|_| self.readahead_budget > 0);
+        let block = self.kept_block(offset, end);
         let link = self.link()?;
-        let (held, landed) = &*link.readahead;
-        {
-            let mut ra = held.lock().expect("readahead poisoned");
+        let (readahead, landed) = &*link.readahead;
+        let on_its_way = {
+            let mut ra = held(readahead);
             // Guarded so a source nobody hints to pays one branch, not a scan.
             if !ra.done.is_empty() || !ra.inflight.is_empty() {
                 // A fetch that will cover these bytes may be on its way, a
@@ -476,24 +563,15 @@ impl Source for HttpRangeSource {
                     if !ra.awaited(offset, end) || left.is_zero() {
                         break;
                     }
-                    ra = blocked(|| landed.wait_timeout(ra, left)).expect("readahead poisoned").0;
+                    ra = blocked(|| landed.wait_timeout(ra, left)).unwrap_or_else(PoisonError::into_inner).0;
                 }
             }
             // This read's own block is now on its way, for the next reader.
-            if let Some((start, stop)) = block {
-                ra.inflight.push(start..stop);
-            }
-        }
-        if let Some((start, stop)) = block {
+            block.map(|(start, stop)| OnItsWay::listed(&mut ra, &link.readahead, start..stop))
+        };
+        if let (Some((start, stop)), Some(on_its_way)) = (block, on_its_way) {
             let fetched = self.fetch(link, start, stop).map(Arc::new);
-            {
-                let mut ra = held.lock().expect("readahead poisoned");
-                ra.landed(start, stop);
-                if let Ok(bytes) = &fetched {
-                    ra.insert(start, Arc::clone(bytes), self.readahead_budget);
-                }
-            }
-            landed.notify_all();
+            on_its_way.land(fetched.as_ref().ok().map(Arc::clone), self.readahead_budget);
             let lo = (offset - start) as usize;
             return Ok(Cow::Owned(fetched?[lo..lo + len].to_vec()));
         }
@@ -534,8 +612,8 @@ impl Source for HttpRangeSource {
             if len > self.readahead_budget {
                 continue;
             }
-            let slot = {
-                let mut ra = link.readahead.0.lock().expect("readahead poisoned");
+            let (slot, on_its_way) = {
+                let mut ra = held(&link.readahead.0);
                 if ra.covers(start, len) || ra.awaited(start, end) {
                     continue;
                 }
@@ -548,14 +626,12 @@ impl Source for HttpRangeSource {
                     },
                     None => None,
                 };
-                ra.inflight.push(start..end);
-                slot
+                (slot, OnItsWay::listed(&mut ra, &link.readahead, start..end))
             };
 
             let op = link.async_op.clone();
             let key = link.key.clone();
             let permit = slot;
-            let slot = Arc::clone(&link.readahead);
             let budget = self.readahead_budget;
             handle.spawn(async move {
                 let opts = opendal::options::ReadOptions {
@@ -568,21 +644,12 @@ impl Source for HttpRangeSource {
                     (Some(permit), Err(e)) if e.is_temporary() => permit.refused(),
                     _ => {}
                 }
-                {
-                    let mut ra = slot.0.lock().expect("readahead poisoned");
-                    ra.landed(start, end);
-                    // A failed hint is dropped silently: the caller is required
-                    // to issue the real read regardless, and that read reports
-                    // the error with the context this task doesn't have.
-                    if let Ok(buf) = fetched {
-                        let bytes = buf.to_vec();
-                        if bytes.len() == (end - start) as usize {
-                            ra.insert(start, Arc::new(bytes), budget);
-                        }
-                    }
-                }
+                // A failed hint is dropped silently: the caller is required
+                // to issue the real read regardless, and that read reports
+                // the error with the context this task doesn't have.
+                let bytes = fetched.ok().map(|buf| buf.to_vec()).filter(|bytes| bytes.len() == (end - start) as usize);
                 // Landed or failed, a read waiting on this fetch goes on.
-                slot.1.notify_all();
+                on_its_way.land(bytes.map(Arc::new), budget);
             });
             started += 1;
         }
@@ -681,6 +748,22 @@ mod readahead_tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         false
+    }
+
+    /// The request for the size at open is a wait for the network, and the
+    /// thread says so as it does for a read.
+    #[test]
+    fn an_open_says_that_it_waits_for_the_size() {
+        use crate::process::WAITS;
+        let (path, url) = fixture("open-waits", &[7u8; 64]);
+        // The client and the runtime are made first: a thread also says so
+        // when it waits for another test to make them.
+        HttpRangeSource::open(&url).expect("open");
+        let before = WAITS.with(std::cell::Cell::get);
+        let src = HttpRangeSource::open(&url).expect("open");
+        assert_eq!(src.len(), 64);
+        assert_eq!(WAITS.with(std::cell::Cell::get) - before, 1);
+        std::fs::remove_file(path).ok();
     }
 
     /// A hinted range must land in the readahead buffer and then satisfy the
@@ -864,6 +947,116 @@ mod readahead_tests {
             drop(held);
             src.link.fork();
         }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A small read is widened to a block only when the block can be kept.
+    /// One over the budget would be fetched whole for every small read in
+    /// it, and thrown away each time.
+    #[test]
+    fn a_block_that_cannot_be_kept_is_not_fetched() {
+        let data: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        let (path, url) = fixture("budget", &data);
+        let open = |block, budget| HttpRangeSource::open(&url).expect("open").with_coalesce_block(block).with_readahead_budget(budget);
+        assert_eq!(open(1024, 1024).kept_block(100, 150), Some((0, 1024)));
+        assert_eq!(open(1024, 2048).kept_block(1000, 1100), Some((0, 2048)));
+        assert_eq!(open(1024, 1023).kept_block(100, 150), None);
+        assert_eq!(open(1024, 1024).kept_block(1000, 1100), None, "two blocks are over a budget of one");
+        assert_eq!(open(1024, 0).kept_block(100, 150), None);
+        assert_eq!(open(0, 1024).kept_block(100, 150), None);
+
+        let small = open(1024, 512);
+        for _ in 0..3 {
+            assert_eq!(&*small.range(100, 50).expect("range"), &data[100..150]);
+        }
+        assert_eq!(small.readahead_bytes(), 0);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The same over a server, which sees what is asked of it. That is the
+    /// bytes of the read and no more when the block cannot be kept, and the
+    /// block once when it can.
+    #[test]
+    fn a_read_asks_a_server_for_no_more_than_it_keeps() {
+        use crate::testing::{Answer, Server};
+        let data: &'static [u8] = Box::leak((0..4096u32).map(|i| (i % 251) as u8).collect::<Vec<u8>>().into_boxed_slice());
+        let Some(server) = Server::start(move |asked| Answer::of(data, asked)) else { return };
+        let ranges = |server: &Server| -> Vec<String> {
+            server.asked().iter().filter_map(|asked| asked.header("range").map(str::to_string)).collect()
+        };
+        let small = HttpRangeSource::open(&server.url("/slide.bin")).expect("open").with_coalesce_block(1024).with_readahead_budget(512);
+        assert_eq!(&*small.range(100, 50).expect("range"), &data[100..150]);
+        assert_eq!(&*small.range(200, 50).expect("range"), &data[200..250]);
+        assert_eq!(ranges(&server), ["bytes=100-149", "bytes=200-249"]);
+
+        let kept = HttpRangeSource::open(&server.url("/slide.bin")).expect("open").with_coalesce_block(1024).with_readahead_budget(1024);
+        assert_eq!(&*kept.range(1100, 50).expect("range"), &data[1100..1150]);
+        assert_eq!(&*kept.range(1200, 50).expect("range"), &data[1200..1250]);
+        assert_eq!(ranges(&server)[2..], ["bytes=1024-2047"]);
+    }
+
+    /// A source shows its URL, in `Debug` and in its errors, without the
+    /// password in it, and still opens what its forked children open by.
+    #[test]
+    fn a_source_shows_its_url_without_the_password() {
+        use crate::testing::{Answer, Server};
+        let Some(server) = Server::start(|asked| Answer::of(b"sixteen bytes it is", asked)) else { return };
+        let url = format!("http://ada:hunter2@127.0.0.1:{}/slides/a.svs", server.port);
+        let source = HttpRangeSource::open(&url).expect("open");
+        assert_eq!(source.url(), url);
+        let shown = format!("ada:<redacted>@127.0.0.1:{}/slides/a.svs", server.port);
+        let debug = format!("{source:?}");
+        assert!(debug.contains(&shown) && !debug.contains("hunter2"), "{debug}");
+        let past = source.range(10, 100).expect_err("past the end").to_string();
+        assert!(past.contains(&shown) && !past.contains("hunter2"), "{past}");
+
+        let missing = format!("http://ada:hunter2@127.0.0.1:{}/missing/", server.port);
+        let refused = HttpRangeSource::open(&missing).expect_err("no object").to_string();
+        assert!(!refused.contains("hunter2"), "{refused}");
+    }
+
+    /// A fetch that panics is taken off the list of those on their way, so
+    /// that the reads after it do not wait for bytes nobody is bringing.
+    #[test]
+    fn a_fetch_that_panics_is_not_waited_for() {
+        let data: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        let (path, url) = fixture("panic", &data);
+        let src = HttpRangeSource::open(&url).expect("open").with_coalesce_block(1024);
+        // A read from inside the runtime panics where it would have to
+        // block the thread that drives its own request.
+        let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            operator::runtime_handle().block_on(async { src.range(100, 50).map(|bytes| bytes.len()) })
+        }));
+        assert!(read.is_err(), "the read is expected to panic there, and gave {read:?}");
+        assert!(held(&src.link().unwrap().readahead.0).inflight.is_empty(), "the fetch is still listed");
+        let asked = std::time::Instant::now();
+        assert_eq!(&*src.range(100, 50).expect("range"), &data[100..150]);
+        assert!(asked.elapsed() < INFLIGHT_WAIT / 2, "the read waited for the fetch that panicked");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A thread that panics while it holds the readahead takes no later read
+    /// down with it.
+    #[test]
+    fn the_readahead_outlives_a_thread_that_panicked_with_it() {
+        let data: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        let (path, url) = fixture("poison", &data);
+        let src = Arc::new(HttpRangeSource::open(&url).expect("open").with_coalesce_block(1024));
+        assert_eq!(&*src.range(100, 50).expect("range"), &data[100..150]);
+        let panicked = {
+            let src = Arc::clone(&src);
+            std::thread::spawn(move || {
+                let _held = src.link().unwrap().readahead.0.lock().unwrap();
+                panic!("with the readahead locked");
+            })
+        };
+        assert!(panicked.join().is_err());
+        assert!(src.link().unwrap().readahead.0.is_poisoned());
+        assert_eq!(src.readahead_bytes(), 1024);
+        assert_eq!(&*src.range(120, 50).expect("a kept block"), &data[120..170]);
+        assert_eq!(&*src.range(2100, 50).expect("a new block"), &data[2100..2150]);
+        src.prefetch(&[3100..3200]);
+        assert!(wait_for(|| src.readahead_bytes() == 3072), "a hint lands");
         let _ = std::fs::remove_file(&path);
     }
 

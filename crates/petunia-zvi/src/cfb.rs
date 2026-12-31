@@ -247,6 +247,15 @@ impl Cfb {
         if difat.is_empty() {
             return Err(bad("no FAT sectors"));
         }
+        // The FAT's sectors are among the file's, so a longer list names
+        // some of them again, and the FAT read from it would be larger than
+        // the file.
+        if difat.len() > total_sectors {
+            return Err(bad(format!(
+                "{} FAT sectors listed in a file of {total_sectors} sectors",
+                difat.len()
+            )));
+        }
         let mut sectors = Vec::with_capacity(difat.len());
         for &fs in &difat {
             let at = (fs as u64 + 1)
@@ -659,6 +668,55 @@ mod tests {
         buf[30..32].copy_from_slice(&0u16.to_le_bytes()); // 2^0 byte sectors
         let src: Arc<dyn Source> = Arc::new(petunia_core::MemSource::new(buf));
         assert!(matches!(Cfb::open(src), Err(Error::InvalidFormat(_))));
+    }
+
+    /// A source that is not held in memory, and counts the bytes it serves.
+    struct Served(Vec<u8>, std::sync::atomic::AtomicUsize);
+
+    impl Source for Served {
+        fn len(&self) -> u64 {
+            self.0.len() as u64
+        }
+        fn range(&self, offset: u64, len: usize) -> Result<Cow<'_, [u8]>> {
+            self.1.fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+            let at = offset as usize;
+            self.0.get(at..at + len).map(|b| Cow::Owned(b.to_vec())).ok_or_else(|| bad("a read past the end"))
+        }
+    }
+
+    /// The FAT's sectors are sectors of the file, so a list of more of them
+    /// than the file has repeats itself. It is refused before the FAT is
+    /// read: a source that is not in memory holds the FAT whole, a sector's
+    /// worth for every entry of the list, and a list that names one sector
+    /// over and over made that many times the file.
+    #[test]
+    fn more_fat_sectors_than_the_file_has_are_refused() {
+        const SECTOR: usize = 512;
+        let mut file = vec![0u8; SECTOR * 5];
+        let put = |file: &mut [u8], at: usize, v: u32| file[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        file[..8].copy_from_slice(&MAGIC);
+        file[30..32].copy_from_slice(&9u16.to_le_bytes());
+        file[32..34].copy_from_slice(&6u16.to_le_bytes());
+        put(&mut file, 44, 1_000_000); // FAT sectors
+        put(&mut file, 48, ENDOFCHAIN); // directory
+        put(&mut file, 60, ENDOFCHAIN); // miniFAT
+        put(&mut file, 68, 0); // the first DIFAT sector
+        put(&mut file, 72, 1_000_000); // DIFAT sectors
+        // The header's list and the DIFAT sector name sector 1 in every
+        // entry, and the DIFAT sector names itself as the next.
+        for i in 0..DIFAT_IN_HEADER {
+            put(&mut file, 76 + i * 4, 1);
+        }
+        for i in 0..SECTOR / 4 - 1 {
+            put(&mut file, SECTOR + i * 4, 1);
+        }
+        put(&mut file, 2 * SECTOR - 4, 0);
+        let len = file.len();
+        let served = Arc::new(Served(file, 0.into()));
+        let e = Cfb::open(served.clone()).err().expect("a FAT of one sector listed 744 times").to_string();
+        assert!(e.contains("FAT sectors"), "{e}");
+        let read = served.1.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(read <= 2 * len, "{read} bytes read of a file of {len}");
     }
 
     /// Unallocated directory slots (`type == 0`) become empty placeholders

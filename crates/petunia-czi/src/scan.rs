@@ -736,8 +736,8 @@ fn build_scenes(czi: &Arc<Czi>, meta: &CziMeta) -> Result<Vec<Scene>> {
             for ec in ds_entries {
                 let (px, skip_x) = place(i64::from(ec.x) - i64::from(ox), ds);
                 let (py, skip_y) = place(i64::from(ec.y) - i64::from(oy), ds);
-                let sw = if ec.stored_x > 0 { ec.stored_x } else { ec.size_x } as u32;
-                let sh = if ec.stored_y > 0 { ec.stored_y } else { ec.size_y } as u32;
+                let sw = crate::segment::stored_extent(ec.stored_x, ec.size_x)?;
+                let sh = crate::segment::stored_extent(ec.stored_y, ec.size_y)?;
                 first_wh.get_or_insert((sw, sh));
                 grouped.entry((ec.c, ec.z, ec.t)).or_default().push(Tile {
                     entry: ec.entry,
@@ -861,6 +861,26 @@ fn channel_descs(meta: &CziMeta, eff_c: u32, inner: u32) -> Vec<ChannelDesc> {
 #[cfg(test)]
 mod tests {
     use super::place;
+
+    /// A directory entry's size is a signed number. A scene with a negative
+    /// one is refused when it opens, where it used to open with a subblock
+    /// four thousand million pixels wide over its other subblocks.
+    #[test]
+    fn a_scene_with_a_subblock_of_negative_size_does_not_open() {
+        use crate::segment::testing::{file, gray8};
+        let open = |blocks: &[crate::segment::testing::Block]| {
+            let source = petunia_core::source::MemSource::new(file("<x/>", blocks));
+            super::Scan::from_source(std::sync::Arc::new(source))
+        };
+        assert!(open(&[gray8(0, 0, 4, 3), gray8(4, 0, 4, 3)]).is_ok());
+        for axis in 0..2 {
+            let mut bad = gray8(4, 0, 4, 3);
+            bad.dims[axis].2 = -4;
+            bad.dims[axis].3 = 0;
+            let err = open(&[gray8(0, 0, 4, 3), bad]).err().expect("refused").to_string();
+            assert!(err.contains("-4"), "{err}");
+        }
+    }
 
     /// A subblock at or past the origin sits where its start falls; one that
     /// starts before it sits at 0 with its leading pixels skipped, instead of

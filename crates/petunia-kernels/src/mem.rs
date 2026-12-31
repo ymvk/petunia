@@ -128,7 +128,9 @@ fn paint<T: Copy + Send + Sync>(out: &mut [T], pixel: &[T], threads: usize) {
     if pixel.is_empty() {
         return;
     }
-    let step = RUN * pixel.len();
+    // One piece for a pixel so long that a run of them has no length, which
+    // only an address space of four gigabytes is small enough for.
+    let step = RUN.saturating_mul(pixel.len());
     let grain = Grain { align: 1, least: LEAST.div_ceil(step) };
     for_range_into(out, 0, step, grain, threads, |_, part| {
         if let &[one] = pixel {
@@ -196,8 +198,12 @@ mod imp {
     /// Ask for large pages under the `len` bytes from `start`, an allocation
     /// this thread holds.
     pub(super) fn ask_for_large_pages(start: usize, len: usize) {
-        let first = start.next_multiple_of(PAGE);
-        let end = (start + len) & !(PAGE - 1);
+        // An allocation ends inside the address space, so neither sum passes
+        // its end, and a range that is none asks for nothing.
+        let (Some(first), Some(end)) = (start.checked_next_multiple_of(PAGE), start.checked_add(len)) else {
+            return;
+        };
+        let end = end & !(PAGE - 1);
         if end > first {
             // SAFETY: `first..end` lies inside the allocation, which this
             // thread holds for the call. The advice changes how the kernel

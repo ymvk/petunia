@@ -232,8 +232,16 @@ pub fn parse(records: &Arc<Records>) -> Result<Vec<Level>> {
         let b = by_mag
             .entry(mag.to_bits())
             .or_insert_with(|| Building { width: 0, height: 0, pitch: (0, 0), members: Vec::new() });
-        b.width = b.width.max(t.x.saturating_add(t.width));
-        b.height = b.height.max(t.y.saturating_add(t.height));
+        // A tile's far corner is a position on its level like any other. One
+        // past what a position holds has no level to belong to.
+        let (Some(right), Some(bottom)) = (t.x.checked_add(t.width), t.y.checked_add(t.height)) else {
+            return Err(Error::InvalidFormat(format!(
+                "KFBio: tile index record {i} places a {}x{} tile at ({}, {}), past any level",
+                t.width, t.height, t.x, t.y
+            )));
+        };
+        b.width = b.width.max(right);
+        b.height = b.height.max(bottom);
         // Edge tiles are stored cropped, so the largest tile is the pitch.
         b.pitch = (b.pitch.0.max(t.width), b.pitch.1.max(t.height));
         b.members.push((t.x, t.y, i as u32));
@@ -331,6 +339,23 @@ mod tests {
     fn parse(b: &[u8], off: u64, n: usize) -> Result<Vec<Level>> {
         let source: Arc<dyn Source> = Arc::new(petunia_core::MemSource::new(b.to_vec()));
         super::parse(&Arc::new(Records::new(source, off, n)?))
+    }
+
+    /// A tile that ends past the largest position a level can state is refused:
+    /// its level would have no width to give, and a width cut to fit puts the
+    /// tile outside the grid built from it.
+    #[test]
+    fn a_tile_that_ends_past_any_level_is_refused() {
+        for (x, y, w, h) in [(u32::MAX, 0, u32::MAX, 1), (0, u32::MAX, 1, u32::MAX), (u32::MAX, 0, 1, 1), (0, 2, 1, u32::MAX - 1)] {
+            let (b, off) = index(&[record(x, y, w, h, 20.0, 1, 0)], 0);
+            let e = parse(&b, off, 1).err().unwrap_or_else(|| panic!("{w}x{h} at ({x}, {y}) opened"));
+            assert!(e.to_string().contains("past"), "{e}");
+        }
+        // The largest tile a level can hold still opens.
+        let (b, off) = index(&[record(0, 0, u32::MAX, 1, 20.0, 1, 0)], 0);
+        let levels = parse(&b, off, 1).unwrap();
+        assert_eq!((levels[0].width, levels[0].height), (u32::MAX, 1));
+        assert!(levels[0].tile(0, 0).is_some());
     }
 
     /// The stored offset is `real - index_offset` wrapped into a `u32`, which

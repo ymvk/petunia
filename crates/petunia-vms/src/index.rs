@@ -26,6 +26,7 @@
 //! tile's rows are found from the top.
 
 use std::ops::Range;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -114,6 +115,19 @@ enum Scan {
 
 /// The fewest bytes of rows a thread is asked in to scan.
 const SCAN_BYTES: u64 = 128 << 10;
+
+/// How much the end of one part of a scan weighs among the ends of the others,
+/// the heaviest being the end of the scan whichever part ends last. A read
+/// that failed is told before anything the bytes read say, and markers that
+/// do not fit the rows before a hint that is wrong, which they settle.
+fn weight(ended: &Result<Scan>) -> u8 {
+    match ended {
+        Ok(Scan::Found) => 0,
+        Ok(Scan::BadHint) => 1,
+        Ok(Scan::Misfit) => 2,
+        Err(_) => 3,
+    }
+}
 
 impl TileIndex {
     /// The index of a tile with header `info` and row hints `hints`, or `None`
@@ -210,32 +224,46 @@ impl TileIndex {
     /// another from the nearest row above that is known.
     fn scan(&mut self, source: &dyn Source, buf: &mut Vec<u8>, row: usize, stop: usize) -> Result<Scan> {
         let start = self.start_before(row);
+        // The rows are lent to the scan, and come back whatever becomes of it.
+        // After a scan that panicked they are all to find again, as the ones
+        // found may rest on a hint that nothing checked.
         let mut rows = std::mem::take(&mut self.rows);
+        let outcome = catch_unwind(AssertUnwindSafe(|| self.scan_into(source, buf, start, &mut rows, row, stop)));
+        if outcome.is_err() {
+            rows.iter_mut().for_each(|r| *r = None);
+        }
+        self.rows = rows;
+        outcome.unwrap_or_else(|panic| resume_unwind(panic))
+    }
+
+    /// [`TileIndex::scan`] into `rows`, the tile's own, from `start`.
+    fn scan_into(&self, source: &dyn Source, buf: &mut Vec<u8>, start: Start, rows: &mut [Option<Row>], row: usize, stop: usize) -> Result<Scan> {
         let threads = inner_parallelism();
         // Each hint is checked against the marker before it and the end of the
         // row above, whichever thread finds that.
-        let outcome = match (self.hints.get(row), self.hints.get(stop - 1)) {
+        match (self.hints.get(row), self.hints.get(stop - 1)) {
             (Some(&from), Some(&to)) if threads > 1 && to > from => {
                 let row_bytes = ((to - from) / (stop - 1 - row) as u64).max(1);
                 let least = SCAN_BYTES.div_ceil(row_bytes).min((stop - row) as u64) as usize;
-                let first_bad = Mutex::new(None);
+                let worst = Mutex::new(Ok(Scan::Found));
                 for_range_into(&mut rows[row..stop], 0, 1, Grain { align: 1, least }, threads, |piece, part| {
                     let r = row + piece.start;
                     let start = if r == 0 { self.start_before(0) } else { Start { row: r, at: self.hints[r], hinted: true } };
                     let ended = with_scratch(|buf| self.scan_rows(source, buf, start, part));
                     if !matches!(ended, Ok(Scan::Found)) {
-                        *first_bad.lock().unwrap_or_else(|p| p.into_inner()) = Some(ended);
+                        let mut worst = worst.lock().unwrap_or_else(|p| p.into_inner());
+                        if weight(&ended) > weight(&worst) {
+                            *worst = ended;
+                        }
                     }
                 });
-                first_bad.into_inner().unwrap_or_else(|p| p.into_inner()).unwrap_or(Ok(Scan::Found))
+                worst.into_inner().unwrap_or_else(|p| p.into_inner())
             }
             _ => {
                 let first = start.row;
                 self.scan_rows(source, buf, start, &mut rows[first..stop])
             }
-        };
-        self.rows = rows;
-        outcome
+        }
     }
 
     /// Scan for the rows from `start.row` on, one after another, into `rows`.
@@ -344,6 +372,7 @@ mod tests {
     use super::*;
     use petunia_core::concurrency::pin;
     use petunia_core::source::MemSource;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     /// Entropy data of `rows` rows of `rpr` intervals of unlike lengths, and
     /// where each row starts.
@@ -396,6 +425,78 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// A source whose reads can be made to panic, to fail once where they
+    /// meet `fails`, and to take their time where they meet `slow`.
+    struct Fickle {
+        data: MemSource,
+        panics: AtomicBool,
+        failing: AtomicBool,
+        fails: Range<u64>,
+        slow: Range<u64>,
+    }
+
+    impl Source for Fickle {
+        fn len(&self) -> u64 {
+            self.data.len()
+        }
+
+        fn range(&self, offset: u64, len: usize) -> Result<std::borrow::Cow<'_, [u8]>> {
+            let meets = |part: &Range<u64>| offset < part.end && part.start < offset + len as u64;
+            assert!(!self.panics.load(Ordering::Relaxed), "a read that panics");
+            if meets(&self.fails) && self.failing.swap(false, Ordering::Relaxed) {
+                return Err(crate::error::Error::Io(std::io::Error::other("a read that fails")));
+            }
+            if meets(&self.slow) {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            self.data.range(offset, len)
+        }
+    }
+
+    fn fickle(data: Vec<u8>, fails: Range<u64>, slow: Range<u64>) -> Fickle {
+        Fickle { data: MemSource::new(data), panics: AtomicBool::new(false), failing: AtomicBool::new(false), fails, slow }
+    }
+
+    /// A scan that panics leaves the tile as it was before any scan, so the
+    /// next read finds its rows.
+    #[test]
+    fn a_scan_that_panicked_leaves_the_rows_to_find_again() {
+        let (rows, rpr) = (90, 6);
+        let (data, starts) = tile(rows, rpr);
+        let plain = index(rows, rpr, Vec::new()).span(&MemSource::new(data.clone()), &mut Vec::new(), 10..80).unwrap().map(|s| (s.starts, s.ends));
+        let source = fickle(data, 0..0, 0..0);
+        for (threads, hints) in [(1, Vec::new()), (1, starts.clone()), (8, starts)] {
+            let mut index = index(rows, rpr, hints);
+            source.panics.store(true, Ordering::Relaxed);
+            let scanned = catch_unwind(AssertUnwindSafe(|| pin(threads, || index.span(&source, &mut Vec::new(), 0..rows).map(|_| ()))));
+            assert!(scanned.is_err(), "the scan reads, and the read panics");
+            source.panics.store(false, Ordering::Relaxed);
+            let found = pin(threads, || index.span(&source, &mut Vec::new(), 10..80)).unwrap().map(|s| (s.starts, s.ends));
+            assert_eq!(found, plain, "on {threads}");
+        }
+    }
+
+    /// A read that fails in one part of a scan fails the scan, though another
+    /// part ends later at a wrong hint.
+    #[test]
+    fn a_read_that_fails_ends_a_scan_before_a_wrong_hint_does() {
+        let (rows, rpr) = (90, 6);
+        let (data, starts) = tile(rows, rpr);
+        let mut wrong = starts.clone();
+        wrong[50] += 2;
+        // The part that scans row 49 finds the hint wrong, and takes longer
+        // over it than the part whose read of row 85 fails.
+        let source = fickle(data, starts[85]..starts[86], starts[49]..starts[50]);
+        for threads in [1, 8] {
+            source.failing.store(true, Ordering::Relaxed);
+            let mut index = index(rows, rpr, wrong.clone());
+            let scanned = pin(threads, || index.span(&source, &mut Vec::new(), 0..rows));
+            assert!(matches!(scanned, Err(crate::error::Error::Io(_))), "on {threads}");
+            // The read fails once, so the rows are there for the next scan.
+            assert!(pin(threads, || index.span(&source, &mut Vec::new(), 0..rows)).unwrap().is_some());
         }
     }
 

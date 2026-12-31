@@ -416,6 +416,7 @@ impl BlockHeader {
                 "iSyntax: {types} coefficient types; a block holds 1 (LL) or 3 (HL/LH/HH)"
             )));
         }
+        check_block_bound(w, h)?;
         let mut r = BitReader::new(data);
         let (bitmasks, serialized_len) = match version {
             // v1 states the message length outright and defaults every plane
@@ -703,6 +704,7 @@ pub(crate) fn decode_block_flat(
     w: usize,
     h: usize,
 ) -> Result<FlatCoefficients> {
+    check_block_bound(w, h)?;
     let plane_sz = w * h;
     if is_empty_block(data, version) {
         return Ok(FlatCoefficients {
@@ -873,10 +875,21 @@ pub(crate) fn decode_block_flat(
     })
 }
 
-/// Whether a v1 message covers as many coefficient types as the index claims.
+/// A codeblock is no larger than the format's, [`BLOCK_DIM`] a side.
 ///
-/// `serialized_len = planes * (w * h / 8) + 2 * types`, so the length modulo one
-/// bitplane is `2 * types` and names the count outright.
+/// A block's planes are set aside by the size its template states, and the
+/// bytes of the block say nothing of that size: an empty block is six or eight
+/// bytes, and one zero run covers a bitplane of any length. The size is also
+/// what bounds the buffers a thread keeps between blocks, which only grow.
+pub(crate) fn check_block_bound(w: usize, h: usize) -> Result<()> {
+    if w > BLOCK_DIM || h > BLOCK_DIM {
+        return Err(Error::InvalidFormat(format!(
+            "iSyntax: a codeblock of {w} x {h} coefficients, where the format's are {BLOCK_DIM} x {BLOCK_DIM}"
+        )));
+    }
+    Ok(())
+}
+
 /// A codeblock is whole 4 x 4 tiles, and at least one: its bitplanes are cut
 /// in 4 x 2 areas, and the serialisation order steps tile by tile.
 fn check_block_size(w: usize, h: usize) -> Result<()> {
@@ -886,6 +899,10 @@ fn check_block_size(w: usize, h: usize) -> Result<()> {
     Ok(())
 }
 
+/// Whether a v1 message covers as many coefficient types as the index claims.
+///
+/// `serialized_len = planes * (w * h / 8) + 2 * types`, so the length modulo one
+/// bitplane is `2 * types` and names the count outright.
 fn v1_check_types(data: &[u8], types: usize, w: usize, h: usize) -> Result<()> {
     if data.len() < 4 {
         return Err(Error::InvalidFormat("iSyntax: a v1 codeblock shorter than its length".into()));
@@ -1022,6 +1039,71 @@ mod tests {
                 assert!(matches!(decode_block(&data, 1, version, w, h), Err(Error::InvalidFormat(_))), "{w} x {h}");
             }
         }
+    }
+
+    /// An empty block is a few bytes whatever size its template states, so a
+    /// size past the format's is refused before the planes are set aside by it.
+    #[test]
+    fn a_block_past_the_formats_size_is_refused_before_its_planes_are_set_aside() {
+        let sizes = [(132, 128), (128, 256), (1024, 1024), (65536, 65536), (1 << 40, 1 << 40), (usize::MAX, 4)];
+        for (w, h) in sizes {
+            for (version, empty) in [(Compressor::V1, &[0u8; 8][..]), (Compressor::V2, &[0u8; 6][..])] {
+                for types in [1, 3] {
+                    let got = decode_block_flat(empty, types, version, w, h).map(|c| c.data.len());
+                    assert!(matches!(got, Err(Error::InvalidFormat(_))), "{w} x {h}: {got:?}");
+                }
+            }
+            assert!(BlockHeader::parse(&[0xA5; 64], 3, Compressor::V2, w, h).is_err(), "{w} x {h}");
+        }
+        // A smaller block than the format's is still a block.
+        assert_eq!(decode_block_flat(&[0; 6], 3, Compressor::V2, 64, 128).unwrap().data.len(), 3 * 64 * 128);
+    }
+
+    /// The bytes of buffers the thread keeps between blocks.
+    fn kept_bytes() -> usize {
+        SCRATCH.with(|s| {
+            let s = s.borrow();
+            s.message.capacity() + s.raw.iter().map(|r| 2 * r.capacity()).sum::<usize>()
+        })
+    }
+
+    /// A block whose every bitplane is one zero run is a few bytes as well,
+    /// and the thread keeps the buffers it decodes through. One of a size
+    /// past the format's leaves them as they were.
+    #[test]
+    fn a_refused_block_does_not_grow_the_buffers_a_thread_keeps() {
+        let block = |w: usize, h: usize| {
+            let mut bits = Vec::new();
+            for _ in 0..3 {
+                push(&mut bits, 0xFFFF, 16);
+            }
+            push(&mut bits, 0xFF, 8); // zero-run symbol
+            push(&mut bits, 24, 8); // counter depth
+            // Three types share sixteen planes, so fifteen seektable pointers.
+            let message = 48 * (w * h / 8);
+            for _ in 0..15 {
+                push(&mut bits, 0, seektable_pointer_bits(message));
+            }
+            // Tree: 0 (1 0x0F) (1 0xFF).
+            push(&mut bits, 0, 1);
+            push(&mut bits, 1, 1);
+            push(&mut bits, 0x0F, 8);
+            push(&mut bits, 1, 1);
+            push(&mut bits, 0xFF, 8);
+            // One run over the whole message.
+            push(&mut bits, 1, 1);
+            push(&mut bits, (message - 1) as u32, 24);
+            pack(&bits)
+        };
+        let whole = decode_block_flat(&block(128, 128), 3, Compressor::V2, 128, 128).unwrap();
+        assert!(whole.data.iter().all(|&v| v == 0));
+        let kept = kept_bytes();
+        // What a block of the format's size decodes through.
+        assert!(kept <= 2 * 3 * (COEFF_BITS as usize + 1) * BLOCK_DIM * BLOCK_DIM / 8 + 2 * 3 * 2 * BLOCK_DIM * BLOCK_DIM, "{kept} bytes");
+        let data = block(1024, 1024);
+        assert!(data.len() < 128, "{} bytes", data.len());
+        assert!(decode_block_flat(&data, 3, Compressor::V2, 1024, 1024).is_err());
+        assert_eq!(kept_bytes(), kept);
     }
 
     /// Pack bits least-significant-first, the way the format does.

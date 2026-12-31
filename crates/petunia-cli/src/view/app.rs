@@ -113,11 +113,20 @@ pub fn run(
         font,
         logo,
         running: None,
+        startup_error: None,
     };
     event_loop
         .run_app(&mut app)
         .map_err(|e| format!("event loop: {e}"))?;
-    Ok(())
+    app.outcome()
+}
+
+/// A cache budget in bytes from one in MiB, never under [`MIN_CACHE_BYTES`].
+///
+/// A count of MiB too large to state in bytes, which on a 32-bit target is
+/// 4096 or more, means the largest budget there is.
+fn cache_budget_bytes(mib: usize) -> usize {
+    mib.saturating_mul(1024 * 1024).max(MIN_CACHE_BYTES)
 }
 
 struct App {
@@ -126,6 +135,39 @@ struct App {
     font: Option<PathBuf>,
     logo: Option<PathBuf>,
     running: Option<Running>,
+    /// Why the window, the GPU device or anything else the viewer needs could
+    /// not be set up.
+    ///
+    /// The event loop can only be asked to stop, and then returns as it does
+    /// when the window is closed, so the reason waits here for
+    /// [`App::outcome`] to turn it into the run's error.
+    startup_error: Option<String>,
+}
+
+impl App {
+    /// Take the result of setting the viewer up. `false` means there is
+    /// nothing to run, and the event loop should stop.
+    fn started(&mut self, result: Result<Running, Box<dyn std::error::Error>>) -> bool {
+        match result {
+            Ok(running) => {
+                self.running = Some(running);
+                true
+            }
+            Err(e) => {
+                self.startup_error = Some(e.to_string());
+                false
+            }
+        }
+    }
+
+    /// The result of the run once the event loop has returned, which is the
+    /// error that kept the viewer from starting, or success.
+    fn outcome(self) -> Result<(), Box<dyn std::error::Error>> {
+        match self.startup_error {
+            Some(reason) => Err(reason.into()),
+            None => Ok(()),
+        }
+    }
 }
 
 /// One opened slide plus its independent view state.
@@ -250,18 +292,15 @@ impl ApplicationHandler for App {
         if self.running.is_some() {
             return;
         }
-        match Running::new(
+        let result = Running::new(
             event_loop,
             &self.inputs,
             self.cache_mb,
             self.font.as_deref(),
             self.logo.as_deref(),
-        ) {
-            Ok(r) => self.running = Some(r),
-            Err(e) => {
-                crate::report::error(&format!("View failed: {e}"));
-                event_loop.exit();
-            }
+        );
+        if !self.started(result) {
+            event_loop.exit();
         }
     }
 
@@ -435,7 +474,7 @@ impl Running {
             tile_layout,
             sampler,
             channel_16bit,
-            cache_budget: (cache_mb * 1024 * 1024).max(MIN_CACHE_BYTES),
+            cache_budget: cache_budget_bytes(cache_mb),
             logo,
             warmup: STARTUP_REDRAWS,
             slides: Vec::new(),

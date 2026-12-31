@@ -632,7 +632,19 @@ impl Level {
         let plane = parse_optional_plane(py, plane.as_ref())?;
         let c = resolve_tile_c(py, &slf, c.as_ref())?;
         let b = slf.bind(py).borrow();
-        b.image.prefetch(b.level_idx, &tiles, petunia_core::Selection::new(plane, c));
+        let sel = petunia_core::Selection::new(plane, c);
+        // A forked process has yet to make its own connection to the slide's
+        // server, with the credentials that may take, and the first hint
+        // makes it. Everywhere else a hint starts requests and waits for
+        // none, and giving up the interpreter lock for it would cost more
+        // than the hint.
+        if petunia_core::concurrency::forked() {
+            let (image, level) = (b.image.clone(), b.level_idx);
+            drop(b);
+            py.detach(move || image.prefetch(level, &tiles, sel));
+        } else {
+            b.image.prefetch(b.level_idx, &tiles, sel);
+        }
         Ok(())
     }
 

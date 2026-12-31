@@ -37,10 +37,39 @@ env:
   # format). `remote` lets petunia.Scan open http(s), s3, gs, azure and webdav URLs. The sdist
   # builds without them, so a wheel pip builds from it reads local files only.
   FEATURES: "remote"
+  # The licence files every wheel must carry in its .dist-info/licenses/: the project's, those of
+  # the crate with code under other terms, and the list the `licences` job writes.
+  LICENCES: >-
+    LICENSE.md THIRDPARTY.yml petunia-jpeg/NOTICE petunia-jpeg/LICENSE-APACHE
+    petunia-jpeg/LICENSE-MIT petunia-jpeg/LICENSE-ZLIB
+  # Fails when an installed petunia lacks one of the licence files named as its arguments.
+  HAS_LICENCES: >-
+    import importlib.metadata, sys;
+    held = {f.as_posix().partition('.dist-info/licenses/')[2] for f in importlib.metadata.files('petunia')};
+    lacks = sorted(set(sys.argv[1:]) - held);
+    sys.exit('the wheel lacks the licence files ' + ', '.join(lacks) if lacks else 0)
 
 jobs:
+  # The licences of the crates compiled into a wheel, as the command-line archives carry them. The
+  # jobs below put the file beside pyproject.toml, whose license-files names it.
+  licences:
+    name: licences of the compiled-in crates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: List them
+        run: |
+          cargo install cargo-bundle-licenses --version 5.0.0 --locked
+          cargo bundle-licenses --format yaml --output THIRDPARTY.yml
+      - uses: actions/upload-artifact@v7
+        with:
+          name: thirdparty
+          path: THIRDPARTY.yml
+          if-no-files-found: error
+
   wheels:
     name: ${{ matrix.os }} ${{ matrix.target }}
+    needs: licences
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -53,6 +82,10 @@ jobs:
           - { os: windows, runner: windows-latest, target: x64 }
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: thirdparty
+          path: crates/petunia-python
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -74,6 +107,9 @@ jobs:
           version=$(basename "$wheel" | cut -d- -f2)
           python -m pip install --no-index --no-deps "$wheel"
           python -m pip install numpy
+          # LICENCES is a list of words.
+          # shellcheck disable=SC2086
+          python -c "$HAS_LICENCES" $LICENCES
           cd "$RUNNER_TEMP" && python "$GITHUB_WORKSPACE/.github/scripts/check_wheel.py" "$version" "$FEATURES"
       - uses: actions/upload-artifact@v7
         with:
@@ -81,9 +117,14 @@ jobs:
           path: dist
 
   sdist:
+    needs: licences
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: thirdparty
+          path: crates/petunia-python
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -99,6 +140,9 @@ jobs:
           version=$(basename "$sdist" .tar.gz | cut -d- -f2)
           python -m pip install numpy
           python -m pip install --no-deps -v "$sdist"
+          # LICENCES is a list of words.
+          # shellcheck disable=SC2086
+          python -c "$HAS_LICENCES" $LICENCES
           cd "$RUNNER_TEMP" && python "$GITHUB_WORKSPACE/.github/scripts/check_wheel.py" "$version"
       - uses: actions/upload-artifact@v7
         with:

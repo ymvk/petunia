@@ -11,6 +11,12 @@ readme = "README.md"
 requires-python = ">=3.8"
 dependencies = ["numpy>=1.22"]
 license = "MPL-2.0"
+# The licence texts a wheel carries, in its `.dist-info/licenses/`. The paths are relative to this
+# file and may not leave its folder, so the folder holds copies: LICENSE.md is the workspace's, and
+# petunia-jpeg/ holds the notice and the licences of the one crate with code under other terms.
+# THIRDPARTY.yml lists the licences of every crate compiled in. It is written by the workflow that
+# builds the wheels, and a build without it carries the other files.
+license-files = ["LICENSE.md", "petunia-jpeg/*", "THIRDPARTY.yml"]
 authors = [{ name = "ymvk" }]
 keywords = ["histology", "pathology", "microscopy", "whole-slide", "imaging"]
 classifiers = [
@@ -31,5 +37,8 @@ manifest-path = "Cargo.toml"
 module-name = "petunia"
 # The type stub petunia.pyi, named after the module, is found by maturin itself: the wheel holds a
 # `petunia` package with the extension, the stub as `__init__.pyi`, and a `py.typed` marker.
+# A source distribution puts this file at its top and leaves the stub in the crate's folder, where
+# a build from it would not look. So the stub is also packed beside this file.
+include = [{ path = "petunia.pyi", format = "sdist" }]
 # stable-ABI wheel: one artefact for every CPython >= 3.8
 features = ["pyo3/extension-module"]

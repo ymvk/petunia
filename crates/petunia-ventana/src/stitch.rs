@@ -53,7 +53,7 @@
 use std::collections::HashSet;
 
 use petunia_core::schedule::{self, copy_rect, Canvas, Job, Paste};
-use petunia_core::{Array, ChannelStorage, LevelInfo, LevelRect, Result};
+use petunia_core::{Array, ChannelStorage, Error, LevelInfo, LevelRect, Result};
 use petunia_tiff::InnerLevel;
 
 
@@ -75,6 +75,29 @@ const CACHE_BYTES: usize = 64 * 1024 * 1024;
 /// level read in 0.6 to 0.9 of the time.
 const PARALLEL_COPY_BYTES: usize = 8 * 1024 * 1024;
 
+/// Whether the pixels of `rect`, each of `bpp` bytes, are few enough to decode
+/// as one box.
+fn holds(rect: LevelRect, bpp: usize) -> bool {
+    let pixels = u64::from(rect.width()) * u64::from(rect.height());
+    pixels.checked_mul(bpp as u64).is_some_and(|bytes| bytes <= CACHE_BYTES as u64)
+}
+
+/// The bytes of the pixels of `rect`, each of `bpp`.
+///
+/// # Errors
+///
+/// [`Error::InvalidOperation`] when they are more than a buffer holds.
+fn region_bytes(rect: LevelRect, bpp: usize) -> Result<usize> {
+    (rect.width() as usize)
+        .checked_mul(rect.height() as usize)
+        .and_then(|pixels| pixels.checked_mul(bpp))
+        .filter(|&bytes| isize::try_from(bytes).is_ok())
+        .ok_or_else(|| Error::InvalidOperation {
+            operation: "read",
+            reason: format!("a region of {} x {} pixels of {bpp} bytes is more than a buffer holds", rect.width(), rect.height()),
+        })
+}
+
 /// Frame-grid geometry shared by every level of one area of interest.
 #[derive(Debug, Clone, Copy)]
 pub struct Grid {
@@ -90,7 +113,7 @@ impl Grid {
     pub fn base_size(&self, frame_w: u32, frame_h: u32) -> (u32, u32) {
         let span = |n: u32, adv: f64, size: u32| {
             let last = ((f64::from(n.saturating_sub(1)) * adv).round()).max(0.0) as u32;
-            last + size
+            last.saturating_add(size)
         };
         (
             span(self.cols, self.advance_x, frame_w),
@@ -124,7 +147,11 @@ pub struct StitchLevel {
 
 impl StitchLevel {
     /// Build a level from its stored raster and the output size it must fill.
+    ///
+    /// A grid of no columns or no rows is read as one of them, the raster as
+    /// one frame.
     pub fn new(inner: InnerLevel, grid: Grid, out_w: u32, out_h: u32) -> Self {
+        let grid = Grid { cols: grid.cols.max(1), rows: grid.rows.max(1), ..grid };
         let (sw, sh) = (inner.info.width, inner.info.height);
         // Proportional partition of the stored raster into frames. Integer math
         // in u64 so a 128000-wide level times 125 cannot overflow, and so the
@@ -156,8 +183,8 @@ impl StitchLevel {
         // The tile the iterators should ask for is a frame's *slot*, not the
         // stored TIFF tile: that is the unit this level can serve without
         // touching two frames.
-        info.tile_width = (dx.get(1).copied().unwrap_or(out_w)).max(1).min(out_w);
-        info.tile_height = (dy.get(1).copied().unwrap_or(out_h)).max(1).min(out_h);
+        info.tile_width = (dx.get(1).copied().unwrap_or(out_w)).min(out_w).max(1);
+        info.tile_height = (dy.get(1).copied().unwrap_or(out_h)).min(out_h).max(1);
         let identity = (out_w, out_h) == (sw, sh)
             && dx[..] == sx[..grid.cols.max(1) as usize]
             && dy[..] == sy[..grid.rows.max(1) as usize];
@@ -242,7 +269,7 @@ impl StitchLevel {
         let nch = self.info.axes.c.size.max(1);
         let bpp = st.bytes() * nch as usize;
         let rect = LevelRect::new(x0, y0, x1, y1);
-        let mut out = petunia_core::array::zeroed_for((x1 - x0) as usize * (y1 - y0) as usize * bpp, self.info.tiles_under(rect));
+        let mut out = petunia_core::array::zeroed_for(region_bytes(rect, bpp)?, self.info.tiles_under(rect));
         self.paste_region(rect, &mut out)?;
         Array::from_raw(out, [1, 1, y1 - y0, x1 - x0, nch], ChannelStorage::Interleaved, st)
     }
@@ -264,6 +291,7 @@ impl StitchLevel {
         }
         let bpp = self.info.sample_type.bytes() * self.info.axes.c.size.max(1) as usize;
         let (ow, oh) = (rect.width(), rect.height());
+        let whole = out.len();
         let jobs = self.slot_jobs(rect);
         let filled: u64 = jobs.iter().map(|job| job.dst.width() as u64 * job.dst.height() as u64).sum();
         if filled < ow as u64 * oh as u64 {
@@ -281,7 +309,7 @@ impl StitchLevel {
             LevelRect::new(a.x0.min(b.x0), a.y0.min(b.y0), a.x1.max(b.x1), a.y1.max(b.y1))
         });
         let cached = match bbox {
-            Some(b) if b.width() as usize * b.height() as usize * bpp <= CACHE_BYTES => {
+            Some(b) if holds(b, bpp) => {
                 self.inner.decode_region(b.y0, b.y1, b.x0, b.x1).ok().map(|img| (img, b.x0, b.y0))
             }
             _ => None,
@@ -295,7 +323,7 @@ impl StitchLevel {
             // band on this thread.
             Some((img, bx0, by0)) => {
                 let (unit, in_stride) = (img.as_slice(), img.width() as usize * bpp);
-                let least = if ow as usize * oh as usize * bpp >= PARALLEL_COPY_BYTES { 1 } else { oh };
+                let least = if whole >= PARALLEL_COPY_BYTES { 1 } else { oh };
                 schedule::run_bands(Canvas::new(out, ow, oh, bpp)?, 0, 1, least, |rows, dst| {
                     let (r0, r1) = (rows.start, rows.end);
                     let part = dst.as_mut_slices();
@@ -569,5 +597,36 @@ mod tests {
             let want: Vec<_> = on.iter().map(|&i| tile(0, i)).collect();
             assert_eq!(std::mem::take(&mut *far.told.lock().unwrap()), want, "{tiles:?}");
         }
+    }
+
+    /// A grid of no frames is the raster as one frame, and a level of no
+    /// size still has tiles of a size.
+    #[test]
+    fn a_grid_of_no_frames_is_one_frame() {
+        for (cols, rows) in [(0, 0), (0, 2), (2, 0)] {
+            let (_, mut levels) = pages(1);
+            let grid = Grid { cols, rows, advance_x: 4.0, advance_y: 4.0 };
+            let level = StitchLevel::new(levels.remove(0), grid, 8, 8);
+            let got = level.read_region(0, 8, 0, 8).unwrap();
+            assert_eq!((got.width(), got.height(), got.as_slice().len()), (8, 8, 64), "{cols} x {rows}");
+        }
+        let (_, mut levels) = pages(1);
+        let level = StitchLevel::new(levels.remove(0), Grid { cols: 2, rows: 2, advance_x: 4.0, advance_y: 4.0 }, 0, 0);
+        assert!(level.info.tile_width > 0 && level.info.tile_height > 0);
+    }
+
+    /// Sizes that no count holds do not wrap around. A grid whose frames
+    /// reach past the largest size ends there, and a box of more bytes than
+    /// can be counted is not one to decode whole.
+    #[test]
+    fn sizes_past_what_can_be_counted_do_not_wrap() {
+        let grid = Grid { cols: 3, rows: 3, advance_x: 2e9, advance_y: f64::MAX };
+        assert_eq!(grid.base_size(u32::MAX, 1024), (u32::MAX, u32::MAX));
+        assert!(holds(LevelRect::new(0, 0, 4096, 4096), 3));
+        assert!(!holds(LevelRect::new(0, 0, 8192, 4096), 3));
+        assert!(!holds(LevelRect::new(0, 0, u32::MAX, u32::MAX), 3));
+        assert!(!holds(LevelRect::new(0, 0, 1 << 31, 1 << 31), 4));
+        assert!(region_bytes(LevelRect::new(0, 0, 1 << 31, 1 << 31), 4).is_err());
+        assert_eq!(region_bytes(LevelRect::new(2, 1, 9, 5), 3).unwrap(), 84);
     }
 }

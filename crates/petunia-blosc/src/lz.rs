@@ -12,7 +12,11 @@
 /// Copy `len` bytes to `dst[at..]` from `dist` bytes back, where the copy may
 /// overlap its own output and so repeat a pattern `dist` bytes long. The
 /// caller has checked that `dist` is in `1..=at` and the copy fits.
-#[inline]
+///
+/// It is the body of every match of the three decoders and goes into each of
+/// them. Left to the compiler, it became a call of its own in two of them
+/// after a change elsewhere in the crate.
+#[inline(always)]
 pub(crate) fn copy_match(dst: &mut [u8], at: usize, dist: usize, len: usize) {
     if dist >= len {
         let (done, ahead) = dst.split_at_mut(at);

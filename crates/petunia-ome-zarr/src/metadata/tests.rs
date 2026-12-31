@@ -473,3 +473,52 @@ mod v06_tests {
         assert_eq!(names, vec!["y", "x"]);
     }
 }
+
+mod containment_tests {
+    use super::super::load_from_store;
+    use serde_json::json;
+    use std::path::Path;
+
+    fn put(at: &Path, doc: serde_json::Value) {
+        std::fs::create_dir_all(at).unwrap();
+        std::fs::write(at.join("zarr.json"), doc.to_string()).unwrap();
+    }
+
+    fn image() -> serde_json::Value {
+        let axis = |name: &str| json!({"name": name, "type": "space"});
+        let level = json!({"path": "0", "coordinateTransformations": [{"type": "scale", "scale": [1, 1]}]});
+        json!({"zarr_format": 3, "node_type": "group", "attributes": {"ome": {
+            "version": "0.5", "multiscales": [{"axes": [axis("y"), axis("x")], "datasets": [level]}],
+        }}})
+    }
+
+    /// A store's documents name its series and its labels by path, and a
+    /// path that leads out of the store is not followed. A label there is
+    /// left out, and a collection whose series are all there has no image.
+    #[test]
+    fn a_path_out_of_the_store_is_not_read() {
+        let dir = std::env::temp_dir().join(format!("petunia-loader-escape-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        put(&dir.join("outside"), image());
+
+        let labelled = dir.join("labelled.ome.zarr");
+        put(&labelled, image());
+        let listed = json!(["../../outside", "nuclei"]);
+        put(&labelled.join("labels"), json!({"zarr_format": 3, "node_type": "group", "attributes": {"ome": {"version": "0.5", "labels": listed}}}));
+        put(&labelled.join("labels/nuclei"), image());
+        let held = load_from_store(&labelled).unwrap();
+
+        let series = dir.join("series.ome.zarr");
+        put(&series, json!({"zarr_format": 3, "node_type": "group", "attributes": {"ome": {"version": "0.5", "bioformats2raw.layout": 3}}}));
+        for names in [json!(["../outside"]), json!([""]), json!([dir.join("outside").to_string_lossy()])] {
+            put(&series.join("OME"), json!({"zarr_format": 3, "node_type": "group", "attributes": {"ome": {"version": "0.5", "series": names}}}));
+            let found = load_from_store(&series);
+            assert!(found.is_err(), "{names}: {:?}", found.map(|c| c.images.len()));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let paths: Vec<&str> = held.labels.iter().map(|l| l.path.as_str()).collect();
+        assert_eq!(paths, ["labels/nuclei"]);
+        assert_eq!(held.labels_left_out, ["labels/../../outside"]);
+    }
+}

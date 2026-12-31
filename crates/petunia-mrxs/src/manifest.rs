@@ -802,6 +802,17 @@ IMAGE_FORMAT = JPEG
         assert_eq!(m.data_files.get(&1).unwrap(), "Data0001.dat");
     }
 
+    /// The data files are the ones `FILE_COUNT` counts, each of which has to
+    /// be named, so a number in a `FILE_` key sets nothing aside by itself.
+    #[test]
+    fn only_the_counted_data_files_are_read() {
+        let with = |files: &str| parse(&TEST_001_INI.replace("FILE_COUNT = 2\nFILE_0 = Data0000.dat\nFILE_1 = Data0001.dat\n", files));
+        let m = with("FILE_COUNT = 1\nFILE_0 = Data0000.dat\nFILE_1000000000 = Data0001.dat\n").expect("parse");
+        assert_eq!(m.data_files.keys().copied().collect::<Vec<_>>(), [0]);
+        let why = with("FILE_COUNT = 1000000000\nFILE_0 = Data0000.dat\nFILE_999999999 = Data0001.dat\n").unwrap_err().to_string();
+        assert!(why.contains("missing FILE_1"), "{why}");
+    }
+
     #[test]
     fn parses_layer_level_sections() {
         let m = parse(TEST_001_INI).expect("parse");

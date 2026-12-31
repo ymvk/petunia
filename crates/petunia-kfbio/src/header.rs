@@ -292,9 +292,34 @@ pub fn tags(bytes: &[u8], limit: usize) -> Vec<Tag> {
     tags_from_pieces(|at, len| slice(bytes, at, len)).unwrap_or_default()
 }
 
-/// [`tags`] of `source`, a tag at a time.
+/// Bytes of the file one read for the metadata block asks for. The block is
+/// 129 bytes in the files seen, so one read holds it many times over.
+const TAG_WINDOW: usize = 4096;
+
+/// [`tags`] of `source`.
+///
+/// A source that is not in memory is read a window at a time, and the tags
+/// are cut from the window: a read per tag is a round trip per tag where the
+/// source is far away, and a block may state a thousand of them. A value
+/// larger than the window is one read of its own.
 pub(crate) fn read_tags(source: &dyn Source) -> Result<Vec<Tag>> {
-    tags_from_pieces(|at, len| piece(source, at, len))
+    if let Some(bytes) = source.as_contiguous() {
+        return tags_from_pieces(|at, len| slice(bytes, at, len));
+    }
+    // Where the bytes last read start, and the bytes.
+    let held = std::cell::RefCell::new((0u64, Vec::new()));
+    tags_from_pieces(|at, len| {
+        let mut held = held.borrow_mut();
+        if at < held.0 || at - held.0 + len as u64 > held.1.len() as u64 {
+            if at.checked_add(len as u64).is_none_or(|end| end > source.len()) {
+                return Ok(None);
+            }
+            let window = (source.len() - at).min(TAG_WINDOW.max(len) as u64) as usize;
+            *held = (at, source.range(at, window)?.into_owned());
+        }
+        let from = (at - held.0) as usize;
+        Ok(held.1.get(from..from + len).map(|piece| Cow::Owned(piece.to_vec())))
+    })
 }
 
 fn tags_from_pieces<'a>(get: impl Fn(u64, usize) -> Piece<'a>) -> Result<Vec<Tag>> {
@@ -400,5 +425,67 @@ mod tests {
         let h = Header::parse(&b).unwrap();
         let msg = h.check_codec().unwrap_err().to_string();
         assert!(msg.contains("HEVC"), "{msg}");
+    }
+
+    /// A source that is not held in memory, and counts the reads it serves.
+    struct Counting(Vec<u8>, std::sync::atomic::AtomicUsize);
+
+    impl Source for Counting {
+        fn len(&self) -> u64 {
+            self.0.len() as u64
+        }
+        fn range(&self, offset: u64, len: usize) -> Result<Cow<'_, [u8]>> {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let at = offset as usize;
+            self.0.get(at..at + len).map(|b| Cow::Owned(b.to_vec())).ok_or_else(|| Error::InvalidFormat("past the end".into()))
+        }
+    }
+
+    /// A file of a header and the metadata block of `values`, one tag each.
+    fn tagged(values: &[Vec<u8>]) -> Vec<u8> {
+        let mut b = head()[..HEADER_LEN - 4].to_vec();
+        b.extend_from_slice(&((KIND_HEADER << 8) | 0xFF).to_le_bytes());
+        b.extend_from_slice(&MARKER.to_le_bytes());
+        b.extend_from_slice(&(values.len() as u32).to_le_bytes());
+        for (id, v) in values.iter().enumerate() {
+            b.extend_from_slice(&(id as u32).to_le_bytes());
+            b.extend_from_slice(&(v.len() as u32).to_le_bytes());
+            b.extend_from_slice(v);
+        }
+        b
+    }
+
+    /// The metadata block is read from the source at once, where a read per
+    /// tag is a round trip per tag on a source that is far away. A block
+    /// longer than that one read is still walked to its end.
+    #[test]
+    fn the_metadata_block_is_one_read_of_the_source() {
+        let reads = |values: &[Vec<u8>]| {
+            let bytes = tagged(values);
+            let source = Counting(bytes.clone(), 0.into());
+            let got = read_tags(&source).unwrap();
+            let want = tags(&bytes, bytes.len());
+            assert_eq!(got.len(), values.len());
+            for ((g, w), v) in got.iter().zip(&want).zip(values) {
+                assert_eq!((g.id, &g.bytes), (w.id, &w.bytes));
+                assert_eq!(&g.bytes, v);
+            }
+            source.1.into_inner()
+        };
+        // The shape of the block in the files seen: nine tags of 4 or 17 bytes.
+        let small: Vec<Vec<u8>> = (0..9u8).map(|i| vec![i; if i == 3 { 17 } else { 4 }]).collect();
+        assert_eq!(reads(&small), 1);
+        // No block at all, and one cut short by the end of the file.
+        assert_eq!(reads(&[]), 1);
+        let mut cut = tagged(&small);
+        cut.truncate(cut.len() - 2);
+        let source = Counting(cut, 0.into());
+        assert_eq!(read_tags(&source).unwrap().len(), 8);
+        // Tags that run past the first read are fetched as they are met.
+        let long: Vec<Vec<u8>> = (0..40u8).map(|i| vec![i; 1000]).collect();
+        assert!(reads(&long) <= 14, "{}", reads(&long));
+        assert!(reads(&vec![Vec::new(); 1024]) <= 3);
+        assert_eq!(reads(&[vec![7; 1 << 20], vec![8; 3]]), 3);
+        assert_eq!(read_tags(&Counting(head()[..40].to_vec(), 0.into())).unwrap().len(), 0);
     }
 }

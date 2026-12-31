@@ -3838,6 +3838,7 @@ dependencies = [
 name = "petunia-remote"
 version = "0.1.3"
 dependencies = [
+ "http",
  "opendal",
  "percent-encoding",
  "petunia-core",

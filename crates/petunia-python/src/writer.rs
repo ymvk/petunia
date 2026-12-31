@@ -345,7 +345,7 @@ pub fn write(
     }
     let mut image = InMemoryImage { metadata: meta, ..InMemoryImage::new(pixels) };
     if let Some(names) = channel_names {
-        if names.len() as u32 != image.array.channels() {
+        if u32::try_from(names.len()).ok() != Some(image.array.channels()) {
             return Err(crate::PetuniaError::new_err(format!(
                 "write: {} channel names for {} channels",
                 names.len(),
@@ -386,8 +386,8 @@ pub fn write(
 /// with `Scan.with_mpp` and the other `with_` methods is written with the
 /// pixels. An OME-Zarr source's own `labels/` are carried into the output
 /// beside any named in `labels`. What the target cannot hold, such as the extra
-/// images and label groups a bare `.zarr` drops, is reported as a
-/// `PetuniaWarning`.
+/// images and label groups a bare `.zarr` drops and the label groups of the
+/// source that an OME-TIFF drops, is reported as a `PetuniaWarning`.
 ///
 /// Parameters
 /// ----------
@@ -497,14 +497,20 @@ pub fn convert(
     labels: Option<Bound<'_, PyAny>>,
     ngff_version: &str,
 ) -> PyResult<()> {
-    // The source store's own masks first, then the caller's, so a conversion
-    // that names none still keeps what the input carried.
-    let mut label_specs = slide.labels.clone();
-    label_specs.extend(parse_labels(labels.as_ref())?);
-
     // The format wins over the extension. An output neither names is left for
     // the library to refuse, which says what it expects.
     let format = parse_format(format.as_deref())?.or_else(|| ::petunia::convert::OutputFormat::infer_from_path(&path));
+    let to_ome_tiff = format == Some(::petunia::convert::OutputFormat::OmeTiff);
+
+    // The source store's own masks first, then the caller's, so a conversion
+    // that names none still keeps what the input carried. An OME-TIFF has no
+    // place for masks. The library refuses the ones the caller names, and
+    // those the source carries, which the caller did not ask for, are left
+    // out with a warning.
+    let asked = parse_labels(labels.as_ref())?;
+    let left_out = if to_ome_tiff && asked.is_empty() { slide.labels.len() } else { 0 };
+    let mut label_specs = if left_out > 0 { Vec::new() } else { slide.labels.clone() };
+    label_specs.extend(asked);
     let mut opts = ::petunia::convert::ConvertOptions {
         format,
         levels: parse_levels(levels.as_ref())?,
@@ -519,10 +525,18 @@ pub fn convert(
     opts.write.inner_chunk_shape = parse_chunk_shape("shard", shard.as_ref())?;
     opts.write.checksum = checksum;
     let chunk = parse_chunk_shape("chunk", chunk.as_ref())?;
-    if format == Some(::petunia::convert::OutputFormat::OmeTiff) {
+    if to_ome_tiff {
         opts.tiff.compression = parse_tiff_codec(codec)?;
         if let Some(&[height, width]) = chunk.as_deref() {
-            opts.tiff.tile = (width as u32, height as u32);
+            // A TIFF tile's sides are 32-bit numbers.
+            let side = |n: u64| {
+                u32::try_from(n).map_err(|_| {
+                    pyo3::exceptions::PyValueError::new_err(format!(
+                        "convert: chunk ({width}, {height}) is larger than an OME-TIFF tile can be"
+                    ))
+                })
+            };
+            opts.tiff.tile = (side(width)?, side(height)?);
         }
         if let Some(level) = clevel {
             opts.tiff.level = level.min(9);
@@ -535,8 +549,18 @@ pub fn convert(
     // The scan already carries any `with_mpp` / `with_property` overlay - it is
     // the metadata bag on the handle, not a wrapper around a container.
     let scan = slide.inner.clone();
-    let report = py
+    let mut report = py
         .detach(move || ::petunia::convert::convert(&scan, &path, &opts))
         .map_err(to_pyerr)?;
+    if left_out > 0 {
+        let groups = if left_out == 1 { "label group" } else { "label groups" };
+        report.notes.insert(
+            0,
+            petunia_core::Note::material(format!(
+                "Dropping {left_out} {groups} of the source: an OME-TIFF has no `labels/` group; write \
+                 `.ome.zarr` or `.ozx` to keep them"
+            )),
+        );
+    }
     crate::notes::warn_all(py, &report.notes)
 }

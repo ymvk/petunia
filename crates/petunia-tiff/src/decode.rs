@@ -77,6 +77,9 @@ pub struct InnerLevel {
     /// are needed.
     offsets: OffsetTable,
     byte_counts: OffsetTable,
+    /// Why the tables of a page of strips could not be read, when they could
+    /// not. They are then empty, and every read of the page is this error.
+    unreadable: Option<Arc<str>>,
     compression: u16,
     predictor: Predictor,
     samples_per_pixel: u8,
@@ -104,6 +107,7 @@ pub struct InnerLevel {
 }
 
 /// What a palette page's units decode through.
+#[derive(Clone)]
 struct Palette {
     indices: InnerLevel,
     colours: Arc<ColorMap>,
@@ -128,7 +132,17 @@ impl InnerLevel {
     ///
     /// Off by default; dialect readers opt in (Philips -> white).
     pub fn set_background(&mut self, fill: Option<u8>) {
-        self.background = fill;
+        self.set(|level| level.background = fill);
+    }
+
+    /// Make a change to this level and, where it is a palette page, to the
+    /// page of indices its units decode through, so that the two stay one
+    /// page.
+    fn set(&mut self, change: impl Fn(&mut InnerLevel)) {
+        change(self);
+        if let Some(palette) = &mut self.palette {
+            change(&mut Arc::make_mut(palette).indices);
+        }
     }
 
     /// Read the three components of a JPEG tile as red, green and blue as
@@ -137,7 +151,7 @@ impl InnerLevel {
     /// Off by default. For a dialect whose tags say so where the stream does
     /// not.
     pub fn set_jpeg_unconverted(&mut self, unconverted: bool) {
-        self.jpeg_unconverted = unconverted;
+        self.set(|level| level.jpeg_unconverted = unconverted);
     }
 
     /// Read a JPEG tile of another size than its cell, up to the longer side
@@ -146,7 +160,7 @@ impl InnerLevel {
     ///
     /// Off by default.
     pub fn set_jpeg_any_size(&mut self, any: bool) {
-        self.jpeg_any_size = any;
+        self.set(|level| level.jpeg_any_size = any);
     }
 
     /// Convert 8-bit JPEG 2000 tiles from YCbCr to RGB after their decode, for
@@ -154,7 +168,7 @@ impl InnerLevel {
     ///
     /// Off by default, as such a tile reads as the components it holds.
     pub fn set_jpeg2000_ycc(&mut self, ycc: bool) {
-        self.jpeg2000_ycc = ycc;
+        self.set(|level| level.jpeg2000_ycc = ycc);
     }
 
     /// The page's `Compression` tag, 7 for JPEG and 1 for samples stored as
@@ -169,13 +183,12 @@ impl InnerLevel {
     /// dimensions come from a metadata dialect, and the tile grid is unchanged
     /// (the last tile just crops).
     pub fn set_dimensions(&mut self, width: u32, height: u32) {
-        self.info.width = width;
-        self.info.height = height;
+        self.set(|level| (level.info.width, level.info.height) = (width, height));
     }
 
     /// Set the level's downsample relative to the pyramid base.
     pub fn set_downsample(&mut self, downsample: f64) {
-        self.info.downsample = downsample;
+        self.set(|level| level.info.downsample = downsample);
     }
 
     /// The decoder of `ifd`. A palette page reads as 8-bit RGB, each index as
@@ -202,70 +215,57 @@ impl InnerLevel {
         Self::build(source, reader, ifd, PaletteAs::Indices)
     }
 
+    /// What [`InnerLevel::from_ifd_unmapped`] says of the pixels of `ifd`,
+    /// from the page's own tags.
+    ///
+    /// The tables of its tiles, its JPEG tables and its colour map are not
+    /// looked at, so a page this describes may still have no decoder. It is
+    /// for a level that is described when its slide opens and decoded when it
+    /// is read.
+    ///
+    /// # Errors
+    ///
+    /// As [`InnerLevel::from_ifd`], for what the tags alone show.
+    pub fn describe(reader: &TiffReader, ifd: &Ifd) -> Result<LevelInfo> {
+        let page = Page::read(reader, ifd)?;
+        let (tile_width, tile_height, stored) = grid(reader, ifd, page.width, page.height)?;
+        if tile_width == 0 || tile_height == 0 {
+            return Err(Error::InvalidFormat(format!("tiff: {stored:?} of {tile_width}x{tile_height}")));
+        }
+        Ok(LevelInfo {
+            width: page.width,
+            height: page.height,
+            tile_width,
+            tile_height,
+            downsample: 1.0,
+            sample_type: page.sample_type,
+            channel_storage: page.channel_storage,
+            photometric: page.photo,
+            axes: page.axes,
+        })
+    }
+
     /// The decoder of `ifd`, a palette page reading as `palette` says.
     fn build(source: Arc<dyn Source>, reader: &TiffReader, ifd: &Ifd, palette: PaletteAs) -> Result<Self> {
-        let width = reader.entry_scalar_u32(require(ifd, tags::IMAGE_WIDTH)?)?;
-        let height = reader.entry_scalar_u32(require(ifd, tags::IMAGE_LENGTH)?)?;
-        let compression = optional_scalar(reader, ifd, tags::COMPRESSION, 1)? as u16;
-        let samples = optional_scalar(reader, ifd, tags::SAMPLES_PER_PIXEL, 1)?;
-        let samples = u8::try_from(samples)
-            .map_err(|_| Error::UnsupportedFormat(format!("TIFF SamplesPerPixel = {samples}, and at most 255 are read")))?;
-        // One width and one format for every sample. The whole tile is keyed
-        // on one dtype, so mixed widths such as 8, 8 and 16 would mis-stride.
-        let bits = uniform(reader, ifd, tags::BITS_PER_SAMPLE, 8)? as u8;
-        let sample_format = uniform(reader, ifd, tags::SAMPLE_FORMAT, 1)? as u16;
-        let photometric_default = if samples >= 3 {
-            tags::PHOTO_RGB
-        } else {
-            tags::PHOTO_MINISBLACK
-        };
-        let photometric = optional_scalar(reader, ifd, tags::PHOTOMETRIC, photometric_default as u32)? as u16;
-        let planar_config = optional_scalar(reader, ifd, tags::PLANAR_CONFIG, 1)? as u16;
-        let predictor = Predictor::from_tag(optional_scalar(
-            reader,
-            ifd,
-            tags::PREDICTOR,
-            tags::PRED_NONE,
-        )?)?;
+        let Page { width, height, compression, samples, bits, photometric, planar_config, predictor, sample_type, photo, invert, channel_storage, axes } =
+            Page::read(reader, ifd)?;
         let big_endian = reader.byte_order() == ByteOrder::Big;
 
-        let (sample_type, channels) = layout::sample_layout(sample_format, bits, samples)?;
-        let rgb_codec = matches!(
-            compression,
-            tags::COMP_JPEG | tags::COMP_WEBP | tags::COMP_JPEG_2000 | tags::COMP_JPEG_2000_RGB | tags::COMP_JPEG_2000_STANDARD
-        );
-        let (photo, invert) = layout::derive_photometric(photometric, channels, rgb_codec);
-        // A level stores its channels apart when each sample is its own plane
-        // (`PlanarConfiguration` 2), and that is the layout it serves without
-        // a transpose. Planar colour is the exception: an RGB or YCbCr image
-        // is read as pixels, as every other colour image is.
-        let colour = matches!(photometric, tags::PHOTO_RGB | tags::PHOTO_YCBCR);
-        let channel_storage = if planar_config == 2 && samples > 1 && !colour {
-            ChannelStorage::Planar
+        let mut unreadable: Option<Arc<str>> = None;
+        let (tile_width, tile_height, stored) = grid(reader, ifd, width, height)?;
+        let (offsets, byte_counts) = if stored == Stored::Tiles {
+            (reader.entry_table(require(ifd, tags::TILE_OFFSETS)?)?, reader.entry_table(require(ifd, tags::TILE_BYTE_COUNTS)?)?)
         } else {
-            ChannelStorage::Interleaved
-        };
-        let axes = Axes {
-            z: AxisExtent::ABSENT,
-            c: petunia_core::AxisExtent::of(channels),
-            t: AxisExtent::ABSENT,
-            dimension_order: DimensionOrder::default(),
-        };
-
-        // A strip is a tile the level's width across, so a level of strips
-        // gives that as its tile size.
-        let (tile_width, tile_height, offsets, byte_counts, stored) = if ifd.get(tags::TILE_WIDTH).is_some() {
-            let tw = reader.entry_scalar_u32(require(ifd, tags::TILE_WIDTH)?)?;
-            let th = reader.entry_scalar_u32(require(ifd, tags::TILE_LENGTH)?)?;
-            let offs = reader.entry_table(require(ifd, tags::TILE_OFFSETS)?)?;
-            let cts = reader.entry_table(require(ifd, tags::TILE_BYTE_COUNTS)?)?;
-            (tw, th, offs, cts, Stored::Tiles)
-        } else {
-            let rows = optional_scalar(reader, ifd, tags::ROWS_PER_STRIP, height)?;
-            let none = || OffsetTable::held(Vec::new());
-            let offs = reader.entry_table(require(ifd, tags::STRIP_OFFSETS)?).unwrap_or_else(|_| none());
-            let cts = reader.entry_table(require(ifd, tags::STRIP_BYTE_COUNTS)?).unwrap_or_else(|_| none());
-            (width, rows, offs, cts, Stored::Strips { rows })
+            // A page of strips whose tables cannot be read still opens, as it
+            // may be a label beside a slide that is whole. Its reads fail, and
+            // say why.
+            let mut table = |tag| -> Result<OffsetTable> {
+                Ok(reader.entry_table(require(ifd, tag)?).unwrap_or_else(|e| {
+                    unreadable.get_or_insert_with(|| format!("tiff tag {tag} cannot be read: {e}").into());
+                    OffsetTable::held(Vec::new())
+                }))
+            };
+            (table(tags::STRIP_OFFSETS)?, table(tags::STRIP_BYTE_COUNTS)?)
         };
         // A grid of tiles or strips of no size would divide by zero.
         if tile_width == 0 || tile_height == 0 {
@@ -300,6 +300,7 @@ impl InnerLevel {
             stored,
             offsets,
             byte_counts,
+            unreadable,
             compression,
             predictor,
             samples_per_pixel: samples,
@@ -433,27 +434,22 @@ impl InnerLevel {
             return;
         }
         let planar = self.planar_config == 2 && self.samples_per_pixel > 1;
-        let per_plane = cols as usize * rows as usize;
-        let planes = if planar {
-            self.samples_per_pixel as usize
-        } else {
-            1
-        };
-        let mut ranges: Vec<std::ops::Range<u64>> = Vec::with_capacity(tiles.len() * planes);
+        let per_plane = u64::from(cols) * u64::from(rows);
+        let planes = if planar { u32::from(self.samples_per_pixel) } else { 1 };
+        let mut ranges: Vec<std::ops::Range<u64>> = Vec::with_capacity(tiles.len().saturating_mul(planes as usize));
         for (col, row) in tiles {
             if *col >= cols || *row >= rows {
                 continue;
             }
-            let base = *row as usize * cols as usize + *col as usize;
             for plane in 0..planes {
-                let idx = plane * per_plane + base;
+                let idx = plane_index(plane, per_plane, *col, *row, cols);
                 let (Some(offset), Some(count)) =
                     (self.offsets.get(idx), self.byte_counts.get(idx))
                 else {
                     continue;
                 };
                 if count > 0 {
-                    ranges.push(offset..offset + count);
+                    ranges.push(offset..offset.saturating_add(count));
                 }
             }
         }
@@ -464,15 +460,17 @@ impl InnerLevel {
 
     /// The file offset of stored unit `idx`.
     fn unit_offset(&self, idx: usize) -> Result<u64> {
-        self.offsets
-            .get(idx)
-            .ok_or_else(|| Error::InvalidFormat(format!("unit {idx} is past the {} stored offsets", self.offsets.len())))
+        self.offsets.get(idx).ok_or_else(|| match &self.unreadable {
+            Some(why) => Error::InvalidFormat(why.to_string()),
+            None => Error::InvalidFormat(format!("unit {idx} is past the {} stored offsets", self.offsets.len())),
+        })
     }
 
     /// The stored byte count of unit `idx`.
     fn unit_len(&self, idx: usize) -> Result<usize> {
-        let n = self.byte_counts.get(idx).ok_or_else(|| {
-            Error::InvalidFormat(format!("unit {idx} is past the {} stored byte counts", self.byte_counts.len()))
+        let n = self.byte_counts.get(idx).ok_or_else(|| match &self.unreadable {
+            Some(why) => Error::InvalidFormat(why.to_string()),
+            None => Error::InvalidFormat(format!("unit {idx} is past the {} stored byte counts", self.byte_counts.len())),
         })?;
         usize::try_from(n).map_err(|_| Error::InvalidFormat(format!("unit {idx} holds {n} bytes")))
     }
@@ -526,7 +524,7 @@ impl InnerLevel {
             return self.decode_tile_planar(col, row, cols, rows, tw, th);
         }
 
-        let idx = row as usize * cols as usize + col as usize;
+        let idx = unit_index(col, row, cols);
         // An omitted (sparse) tile has a zero byte-count. With a background
         // fill configured it decodes to a solid tile; otherwise it is an error.
         if self.unit_len(idx)? == 0 {
@@ -625,17 +623,27 @@ impl InnerLevel {
     /// planar-separate tile at `(col, row)`.
     fn plane_unit(&self, col: u32, row: u32, sample: u32) -> Result<(usize, u32, u32)> {
         let (cols, rows, tw, th) = self.unit_size(col, row)?;
-        let tiles_per_plane = cols as usize * rows as usize;
-        let chans = self.samples_per_pixel as usize;
-        if self.offsets.len() < tiles_per_plane * chans {
+        let per_plane = self.plane_units(cols, rows)?;
+        Ok((plane_index(sample, per_plane, col, row, cols), tw, th))
+    }
+
+    /// The units one sample plane of a planar-separate level of `cols` by
+    /// `rows` units has.
+    ///
+    /// # Errors
+    ///
+    /// When the level stores fewer offsets than its planes have units.
+    fn plane_units(&self, cols: u32, rows: u32) -> Result<u64> {
+        let per_plane = u64::from(cols) * u64::from(rows);
+        let all = per_plane.checked_mul(self.samples_per_pixel.into());
+        if all.is_none_or(|all| (self.offsets.len() as u64) < all) {
             return Err(Error::InvalidFormat(format!(
-                "planar=2 expects {} tile offsets, got {}",
-                tiles_per_plane * chans,
+                "planar=2 expects {per_plane} tile offsets for each of {} samples, got {}",
+                self.samples_per_pixel,
                 self.offsets.len()
             )));
         }
-        let idx = sample as usize * tiles_per_plane + row as usize * cols as usize + col as usize;
-        Ok((idx, tw, th))
+        Ok(per_plane)
     }
 
     /// Sample plane `sample` of the planar-separate tile at `(col, row)`, one
@@ -662,7 +670,7 @@ impl InnerLevel {
     /// samples, for a level that is not planar-separate.
     fn decode_tile_into(&self, col: u32, row: u32, out: &mut [u8]) -> Result<()> {
         let (cols, _, tw, th) = self.unit_size(col, row)?;
-        let idx = row as usize * cols as usize + col as usize;
+        let idx = unit_index(col, row, cols);
         if self.unit_len(idx)? == 0 {
             return self.fill_blank_into(self.samples_per_pixel, tw, th, out);
         }
@@ -682,14 +690,7 @@ impl InnerLevel {
         if chans == 0 {
             return Err(Error::InvalidFormat("planar=2 with samples=0".into()));
         }
-        let tiles_per_plane = cols as usize * rows as usize;
-        if self.offsets.len() < tiles_per_plane * chans {
-            return Err(Error::InvalidFormat(format!(
-                "planar=2 expects {} tile offsets, got {}",
-                tiles_per_plane * chans,
-                self.offsets.len()
-            )));
-        }
+        self.plane_units(cols, rows)?;
         let plane_byte_per_pixel = (self.bits_per_sample as usize / 8).max(1);
         self.planes_can_fill(col, row, 0..chans as u32, tw, th)?;
         let mut out = vec![0u8; unit_bytes(tw, th, chans, plane_byte_per_pixel)?];
@@ -742,6 +743,9 @@ impl InnerLevel {
     /// pixels. The size comes from the header alone, which in a damaged file
     /// may claim any, so both are refused before memory is set aside for it.
     pub fn decode_whole(&self) -> Result<Array> {
+        if let Some(why) = &self.unreadable {
+            return Err(Error::InvalidFormat(why.to_string()));
+        }
         let (w, h) = (self.info.width, self.info.height);
         unit_bytes(w, h, self.samples_per_pixel as usize, self.info.sample_type.bytes())?;
         let stored = self.palette.as_ref().map_or(self, |p| &p.indices);
@@ -788,14 +792,13 @@ impl InnerLevel {
         let st = self.info.sample_type;
         if self.pastes_as(c0, c1, layout) {
             let n = c1 - c0;
-            let mut out = petunia_core::array::zeroed_for(w as usize * h as usize * n as usize * st.bytes(), self.info.tiles_under(rect));
+            let mut out = petunia_core::array::zeroed_for(region_bytes(w, h, n, st.bytes())?, self.info.tiles_under(rect));
             self.paste_into(rect, (c0, c1), layout, &mut out)?;
             return Array::from_raw(out, [1, 1, h, w, n], layout, st);
         }
         // A chunky level asked for some of its samples, or for planes: stitch
         // every sample interleaved, then take what was asked.
-        let bpp = st.bytes() * spp as usize;
-        let mut out = petunia_core::array::zeroed_for(w as usize * h as usize * bpp, self.info.tiles_under(rect));
+        let mut out = petunia_core::array::zeroed_for(region_bytes(w, h, spp, st.bytes())?, self.info.tiles_under(rect));
         self.paste_into(rect, (0, spp), ChannelStorage::Interleaved, &mut out)?;
         Ok(Array::from_raw(out, [1, 1, h, w, spp], ChannelStorage::Interleaved, st)?
             .select_channels(c0, c1)?
@@ -910,33 +913,42 @@ impl InnerLevel {
     }
 
     /// Refuse a planar tile one of whose planes stores too few bytes to decode
-    /// to a whole plane.
-    ///
-    /// The plane would fail to decode anyway. Refusing it first keeps a damaged
-    /// file from having the whole tile set aside before any plane is read, as
-    /// its size comes from the header alone. A plane that stores nothing is a
-    /// blank one and passes.
+    /// to a whole plane ([`InnerLevel::can_fill`]).
     fn planes_can_fill(&self, col: u32, row: u32, planes: std::ops::Range<u32>, tw: u32, th: u32) -> Result<()> {
         let plane = unit_bytes(tw, th, 1, self.info.sample_type.bytes())?;
         for c in planes {
             let (idx, _, _) = self.plane_unit(col, row, c)?;
-            let stored = self.unit_len(idx)?;
-            if stored > 0 && self.most_decoded(stored) < plane {
-                return Err(Error::InvalidFormat(format!(
-                    "plane {c} of tile ({col}, {row}) stores {stored} bytes, too few to decode to {plane}"
-                )));
-            }
+            self.can_fill(idx, plane).map_err(|e| within_plane(e, c, col, row))?;
+        }
+        Ok(())
+    }
+
+    /// Refuse stored unit `idx` when it holds too few bytes to decode to
+    /// `need`, or holds none and the level has no background to read it as.
+    ///
+    /// The unit would fail to decode anyway. Refusing it first keeps a damaged
+    /// file from having a whole tile of several planes set aside before any of
+    /// them is read, as the tile's size comes from the header alone. A unit
+    /// that stores nothing is a blank one, and passes where the level has a
+    /// background.
+    fn can_fill(&self, idx: usize, need: usize) -> Result<()> {
+        let stored = self.unit_len(idx)?;
+        if stored == 0 {
+            return self.sparse_fill().map(|_| ());
+        }
+        if self.most_decoded(stored) < need {
+            return Err(Error::InvalidFormat(format!("it stores {stored} bytes, too few to decode to {need}")));
         }
         Ok(())
     }
 
     /// The most bytes `stored` bytes of this level's compression decode to.
     ///
-    /// Exact for the codecs whose expansion is bounded by construction. An
-    /// uncompressed unit is its own size, an LZW code of at least 9 bits stands
-    /// for at most 4096 bytes, DEFLATE expands at most 1032 times, and PackBits
-    /// at most 64 times. Any other compression gets 2^24 times, which no real
-    /// tile approaches.
+    /// A bound that no stream passes, for the codecs whose expansion is bounded
+    /// by construction. An uncompressed unit is its own size, an LZW code of at
+    /// least 9 bits stands for at most 4096 bytes, DEFLATE expands at most 1032
+    /// times, and PackBits at most 64 times. Any other compression gets 2^24
+    /// times, which no real tile approaches. Nothing stored decodes to nothing.
     fn most_decoded(&self, stored: usize) -> usize {
         let ratio = match self.compression {
             tags::COMP_NONE => 1,
@@ -945,7 +957,7 @@ impl InnerLevel {
             tags::COMP_PACKBITS => 64,
             _ => 1 << 24,
         };
-        stored.saturating_mul(ratio).saturating_add(4096)
+        stored.saturating_mul(ratio)
     }
 
     fn decode_compressed(&self, spec: UnitSpec, bytes: &[u8], tw: u32, th: u32) -> Result<Array> {
@@ -1162,7 +1174,7 @@ impl InnerLevel {
     /// [`InnerLevel::jpeg_into`] accepts.
     fn fill_jpeg_tile(&self, col: u32, row: u32, src: LevelRect, dst: &mut DstRows) -> Result<()> {
         let (cols, _, tw, th) = self.unit_size(col, row)?;
-        let idx = row as usize * cols as usize + col as usize;
+        let idx = unit_index(col, row, cols);
         if self.unit_len(idx)? == 0 {
             return self.fill_blank_rows((tw, th), src, dst);
         }
@@ -1212,7 +1224,7 @@ impl InnerLevel {
     /// [`InnerLevel::holds_pixels`].
     fn copy_unit(&self, col: u32, row: u32, src: LevelRect, dst: &mut DstRows) -> Result<()> {
         let (cols, _, tw, th) = self.unit_size(col, row)?;
-        let idx = row as usize * cols as usize + col as usize;
+        let idx = unit_index(col, row, cols);
         let (len, stored) = (self.raw_tile_len(tw, th), self.unit_len(idx)?);
         if stored == 0 {
             return self.fill_blank_rows((tw, th), src, dst);
@@ -1331,6 +1343,19 @@ impl Unit<'_> {
             What::Stack(planes) => {
                 let first = planes[0].level;
                 let (_, _, tw, th) = first.unit_size(col, row)?;
+                // Each plane is checked before the stack is made for them all,
+                // as the planes of one page are.
+                let need = unit_bytes(tw, th, 1, first.info.sample_type.bytes())?;
+                for (c, plane) in (0u32..).zip(planes) {
+                    let idx = match plane.sample {
+                        Some(sample) => plane.level.plane_unit(col, row, sample)?.0,
+                        None => {
+                            let (cols, ..) = plane.level.unit_size(col, row)?;
+                            unit_index(col, row, cols)
+                        }
+                    };
+                    plane.level.can_fill(idx, need).map_err(|e| within_plane(e, c, col, row))?;
+                }
                 stack_tile(tw, th, first.info.sample_type, planes.len() as u32, |k, out| {
                     let plane = planes[k as usize];
                     match plane.sample {
@@ -1441,6 +1466,45 @@ fn unit_bytes(tw: u32, th: u32, n: usize, bytes: usize) -> Result<usize> {
             Error::InvalidFormat(format!(
                 "a {tw} x {th} unit of {n} samples is larger than the {MAX_UNIT_BYTES} bytes petunia decodes at once"
             ))
+        })
+}
+
+/// `e`, an error of plane `c` of the tile at `(col, row)`, saying so.
+fn within_plane(e: Error, c: u32, col: u32, row: u32) -> Error {
+    match e {
+        Error::InvalidFormat(why) => Error::InvalidFormat(format!("plane {c} of tile ({col}, {row}): {why}")),
+        e => e,
+    }
+}
+
+/// The place in a level's tables of the unit at `(col, row)` of a grid `cols`
+/// units across. A place too far to count is one past every table.
+fn unit_index(col: u32, row: u32, cols: u32) -> usize {
+    plane_index(0, 0, col, row, cols)
+}
+
+/// [`unit_index`] in sample plane `plane` of a planar-separate level whose
+/// planes hold `per_plane` units each.
+fn plane_index(plane: u32, per_plane: u64, col: u32, row: u32, cols: u32) -> usize {
+    // The place within a plane is under 2^64, as its three terms are 32 bits.
+    let within = u64::from(row) * u64::from(cols) + u64::from(col);
+    let place = u64::from(plane).checked_mul(per_plane).and_then(|before| before.checked_add(within));
+    place.and_then(|place| usize::try_from(place).ok()).unwrap_or(usize::MAX)
+}
+
+/// The bytes a read of `w x h` pixels of `n` samples, each `bytes` wide, takes.
+///
+/// An error where the product is more than a buffer holds, which the whole of
+/// a level whose header claims any size reaches, rather than a wrapped length.
+pub(crate) fn region_bytes(w: u32, h: u32, n: u32, bytes: usize) -> Result<usize> {
+    (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|p| p.checked_mul(n as usize))
+        .and_then(|p| p.checked_mul(bytes))
+        .filter(|&b| isize::try_from(b).is_ok())
+        .ok_or_else(|| Error::InvalidOperation {
+            operation: "read",
+            reason: format!("a region of {w} x {h} pixels of {n} samples is more bytes than a buffer holds"),
         })
 }
 
@@ -1683,6 +1747,100 @@ fn merge_row<const B: usize, const N: usize>(pixels: &mut [[u8; B]], rows: [&[[u
     }
 }
 
+/// What the tags of a page say of its pixels, before the tables of its tiles
+/// are looked at.
+struct Page {
+    width: u32,
+    height: u32,
+    compression: u16,
+    samples: u8,
+    bits: u8,
+    photometric: u16,
+    planar_config: u16,
+    predictor: Predictor,
+    sample_type: SampleType,
+    photo: petunia_core::Photometric,
+    invert: bool,
+    channel_storage: ChannelStorage,
+    axes: Axes,
+}
+
+impl Page {
+    fn read(reader: &TiffReader, ifd: &Ifd) -> Result<Page> {
+        let width = reader.entry_scalar_u32(require(ifd, tags::IMAGE_WIDTH)?)?;
+        let height = reader.entry_scalar_u32(require(ifd, tags::IMAGE_LENGTH)?)?;
+        // A page of no width or height has no pixels, and a pyramid scales
+        // its levels by their widths.
+        if width == 0 || height == 0 {
+            return Err(Error::InvalidFormat(format!("tiff: an image of {width}x{height}")));
+        }
+        let compression = optional_u16(reader, ifd, tags::COMPRESSION, 1)?;
+        let samples = optional_scalar(reader, ifd, tags::SAMPLES_PER_PIXEL, 1)?;
+        let samples = u8::try_from(samples)
+            .map_err(|_| Error::UnsupportedFormat(format!("TIFF SamplesPerPixel = {samples}, and at most 255 are read")))?;
+        // One width and one format for every sample. The whole tile is keyed
+        // on one dtype, so mixed widths such as 8, 8 and 16 would mis-stride.
+        let bits = uniform(reader, ifd, tags::BITS_PER_SAMPLE, 8)?;
+        let bits = u8::try_from(bits).map_err(|_| Error::UnsupportedFormat(format!("TIFF BitsPerSample = {bits} not supported")))?;
+        let sample_format = uniform(reader, ifd, tags::SAMPLE_FORMAT, 1)?;
+        let sample_format = narrow(tags::SAMPLE_FORMAT, sample_format)?;
+        let photometric_default = if samples >= 3 {
+            tags::PHOTO_RGB
+        } else {
+            tags::PHOTO_MINISBLACK
+        };
+        let photometric = optional_u16(reader, ifd, tags::PHOTOMETRIC, photometric_default)?;
+        let planar_config = optional_u16(reader, ifd, tags::PLANAR_CONFIG, 1)?;
+        let predictor = Predictor::from_tag(optional_scalar(
+            reader,
+            ifd,
+            tags::PREDICTOR,
+            tags::PRED_NONE,
+        )?)?;
+
+        let (sample_type, channels) = layout::sample_layout(sample_format, bits, samples)?;
+        let rgb_codec = matches!(
+            compression,
+            tags::COMP_JPEG | tags::COMP_WEBP | tags::COMP_JPEG_2000 | tags::COMP_JPEG_2000_RGB | tags::COMP_JPEG_2000_STANDARD
+        );
+        let (photo, invert) = layout::derive_photometric(photometric, channels, rgb_codec);
+        // A level stores its channels apart when each sample is its own plane
+        // (`PlanarConfiguration` 2), and that is the layout it serves without
+        // a transpose. Planar colour is the exception: an RGB or YCbCr image
+        // is read as pixels, as every other colour image is.
+        let colour = matches!(photometric, tags::PHOTO_RGB | tags::PHOTO_YCBCR);
+        let channel_storage = if planar_config == 2 && samples > 1 && !colour {
+            ChannelStorage::Planar
+        } else {
+            ChannelStorage::Interleaved
+        };
+        let axes = Axes {
+            z: AxisExtent::ABSENT,
+            c: petunia_core::AxisExtent::of(channels),
+            t: AxisExtent::ABSENT,
+            dimension_order: DimensionOrder::default(),
+        };
+        Ok(Page { width, height, compression, samples, bits, photometric, planar_config, predictor, sample_type, photo, invert, channel_storage, axes })
+    }
+}
+
+/// The size of the tiles of a page of `width x height`, and whether they are
+/// tiles or strips. A strip is a tile the page's width across, so a page of
+/// strips gives that as its tile size. A page may state more rows per strip
+/// than it has, which is how one strip for the whole page is written, and the
+/// tile is then as high as the page: a tile size is one a caller can size a
+/// buffer by.
+fn grid(reader: &TiffReader, ifd: &Ifd, width: u32, height: u32) -> Result<(u32, u32, Stored)> {
+    if ifd.get(tags::TILE_WIDTH).is_some() {
+        let tw = reader.entry_scalar_u32(require(ifd, tags::TILE_WIDTH)?)?;
+        let th = reader.entry_scalar_u32(require(ifd, tags::TILE_LENGTH)?)?;
+        Ok((tw, th, Stored::Tiles))
+    } else {
+        let rows = optional_scalar(reader, ifd, tags::ROWS_PER_STRIP, height)?;
+        Ok((width, rows.min(height), Stored::Strips { rows }))
+    }
+}
+
 fn require(ifd: &Ifd, tag: u16) -> Result<&Entry> {
     ifd.get(tag)
         .ok_or_else(|| Error::MissingField(format!("tiff tag {tag}")))
@@ -1693,6 +1851,17 @@ fn optional_scalar(reader: &TiffReader, ifd: &Ifd, tag: u16, default: u32) -> Re
         Some(e) => reader.entry_scalar_u32(e),
         None => Ok(default),
     }
+}
+
+/// [`optional_scalar`] for a tag whose values are 16 bits.
+fn optional_u16(reader: &TiffReader, ifd: &Ifd, tag: u16, default: u16) -> Result<u16> {
+    narrow(tag, optional_scalar(reader, ifd, tag, default.into())?)
+}
+
+/// `value` of `tag`, whose values are 16 bits. A larger one is no value of the
+/// tag, and is not read as the value its low bits spell.
+fn narrow(tag: u16, value: u32) -> Result<u16> {
+    u16::try_from(value).map_err(|_| Error::UnsupportedFormat(format!("TIFF tag {tag} = {value} not supported")))
 }
 
 /// The value every sample shares in a per-sample tag such as `BitsPerSample`
@@ -1915,6 +2084,370 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A plane that stores nothing is blank only where the level has a
+    /// background. Without one the tile is refused before its buffer is made,
+    /// as a plane that stores too few bytes is.
+    #[test]
+    fn a_blank_plane_without_a_background_is_refused_before_the_tile_is_set_aside() {
+        let mut level = planar(&[2]);
+        // Tiles of a gigabyte a plane, which the header alone would claim.
+        (level.info.tile_width, level.info.tile_height) = (1 << 15, 1 << 15);
+        (level.info.width, level.info.height) = (1 << 16, 1 << 15);
+        let e = level.planes_can_fill(0, 0, 0..3, 1 << 15, 1 << 15).unwrap_err().to_string();
+        assert!(e.contains("too few to decode"), "{e}");
+        let e = level.planes_can_fill(0, 0, 1..2, 1 << 15, 1 << 15).unwrap_err().to_string();
+        assert!(e.contains("no background"), "{e}");
+        level.set_background(Some(255));
+        level.planes_can_fill(0, 0, 1..2, 1 << 15, 1 << 15).unwrap();
+        // A plane that stores what it decodes to passes, blank neighbours or not.
+        let whole = planar(&[2]);
+        whole.planes_can_fill(1, 0, 0..3, 16, 16).unwrap();
+        whole.planes_can_fill(0, 0, 0..1, 16, 16).unwrap();
+    }
+
+    /// Nothing stored decodes to nothing, and bytes stored as they are decode
+    /// to as many, so strips of no bytes do not add up to an image.
+    #[test]
+    fn strips_that_store_nothing_do_not_add_up_to_an_image() {
+        let mut level = planar(&[]);
+        level.planar_config = 1;
+        for compression in [tags::COMP_NONE, tags::COMP_LZW, tags::COMP_DEFLATE, tags::COMP_PACKBITS, tags::COMP_JPEG] {
+            level.compression = compression;
+            assert_eq!(level.most_decoded(0), 0, "compression {compression}");
+        }
+        level.compression = tags::COMP_NONE;
+        assert_eq!((level.most_decoded(1), level.most_decoded(960)), (1, 960));
+        // 3000 strips of one row of 100 pixels, none of which stores a byte.
+        level.stored = Stored::Strips { rows: 1 };
+        (level.info.width, level.info.height) = (100, 3000);
+        (level.info.tile_width, level.info.tile_height) = (100, 1);
+        level.offsets = OffsetTable::held(vec![1000; 3000]);
+        level.byte_counts = OffsetTable::held(vec![0; 3000]);
+        let e = level.decode_whole().unwrap_err().to_string();
+        assert!(e.contains("stores too few bytes"), "{e}");
+        // With a background they are blank strips, and the image is that.
+        level.set_background(Some(7));
+        assert!(level.decode_whole().unwrap().as_slice().iter().all(|&b| b == 7));
+        // Strips that hold their rows decode as they did.
+        let mut level = planar(&[]);
+        (level.planar_config, level.stored) = (1, Stored::Strips { rows: 16 });
+        (level.info.tile_width, level.info.tile_height) = (20, 16);
+        level.offsets = OffsetTable::held(vec![1000]);
+        level.byte_counts = OffsetTable::held(vec![20 * 16 * 3]);
+        assert_eq!(level.decode_whole().unwrap().as_slice().len(), 20 * 16 * 3);
+    }
+
+    /// Data that compresses as far as its codec can still passes the check of
+    /// what its stored bytes can decode to.
+    #[test]
+    fn a_unit_compressed_as_far_as_its_codec_goes_can_fill_its_tile() {
+        let zeros = vec![0u8; 1 << 20];
+        let mut level = planar(&[]);
+        let deflated = petunia_codec::deflate::compress_zlib(&zeros, 9);
+        level.compression = tags::COMP_DEFLATE;
+        assert!(level.most_decoded(deflated.len()) >= zeros.len(), "{} bytes of Deflate", deflated.len());
+        // PackBits at its best is two bytes for each run of 128.
+        level.compression = tags::COMP_PACKBITS;
+        assert!(level.most_decoded(2 * (zeros.len() / 128)) >= zeros.len());
+        // LZW at its best stays under a code's longest string, 4094 bytes for
+        // each 12 bits.
+        level.compression = tags::COMP_LZW;
+        assert!(level.most_decoded(3) >= 2 * 4094);
+    }
+
+    /// Pages stacked as channels are checked as the planes of one page are. A
+    /// tile one of them cannot fill is refused before the stack is set aside.
+    #[test]
+    fn a_stacked_tile_one_page_cannot_fill_is_refused_before_it_is_set_aside() {
+        let page = |blank: bool| {
+            let mut level = planar(if blank { &[0] } else { &[] });
+            (level.planar_config, level.samples_per_pixel) = (1, 1);
+            level.info.axes.c = AxisExtent::of(1);
+            // A tile of 64 MiB, of which the file stores 256 bytes.
+            (level.info.tile_width, level.info.tile_height) = (1 << 13, 1 << 13);
+            (level.info.width, level.info.height) = (1 << 14, 1 << 13);
+            level
+        };
+        let refused = |pages: [&InnerLevel; 2]| {
+            let planes = pages.map(|page| TilePlane::new(page, None));
+            let jobs = stack_jobs(&planes, LevelRect::new(0, 0, 1 << 13, 1 << 13)).unwrap().unwrap();
+            jobs[0].unit.decode().unwrap_err().to_string()
+        };
+        let (short, blank) = (page(false), page(true));
+        let e = refused([&short, &short]);
+        assert!(e.contains("too few to decode"), "{e}");
+        let e = refused([&blank, &blank]);
+        assert!(e.contains("no background"), "{e}");
+    }
+
+    /// The page of a 2 by 1 image of one 8-bit sample in one strip, the bytes
+    /// 7 and 9, with each of `over` in place of the entry of its tag or added
+    /// to them. An entry is its tag, the count of its 32-bit values, and its
+    /// value or where its values are.
+    fn strip_page(over: &[(u16, u32, u32)], data: &[u8]) -> Result<InnerLevel> {
+        let source: Arc<dyn Source> = Arc::new(MemSource::new(strip_file(over, data)));
+        let (reader, ifds) = TiffReader::from_source(Arc::clone(&source))?;
+        InnerLevel::from_ifd(source, &reader, &ifds[0])
+    }
+
+    /// The file of [`strip_page`].
+    fn strip_file(over: &[(u16, u32, u32)], data: &[u8]) -> Vec<u8> {
+        let mut entries = vec![
+            (tags::IMAGE_WIDTH, 1, 2),
+            (tags::IMAGE_LENGTH, 1, 1),
+            (tags::BITS_PER_SAMPLE, 1, 8),
+            (tags::COMPRESSION, 1, 1),
+            (tags::PHOTOMETRIC, 1, tags::PHOTO_MINISBLACK.into()),
+            (tags::STRIP_OFFSETS, 1, 400),
+            (tags::SAMPLES_PER_PIXEL, 1, 1),
+            (tags::STRIP_BYTE_COUNTS, 1, data.len() as u32),
+        ];
+        for &entry in over {
+            entries.retain(|e| e.0 != entry.0);
+            entries.push(entry);
+        }
+        entries.sort_by_key(|e| e.0);
+        let mut file = b"II*\0\x08\0\0\0".to_vec();
+        file.extend((entries.len() as u16).to_le_bytes());
+        for (tag, count, value) in entries {
+            file.extend([&tag.to_le_bytes()[..], &[4, 0], &count.to_le_bytes(), &value.to_le_bytes()].concat());
+        }
+        file.resize(400, 0);
+        file.extend(data);
+        file
+    }
+
+    /// A page written as one strip may state more rows per strip than it has,
+    /// up to the largest number the tag holds. Its tile is then as high as
+    /// the page, and reads as the page does.
+    #[test]
+    fn a_strip_higher_than_its_page_is_a_tile_of_the_page() {
+        let data = [7, 9, 11, 13, 15, 17];
+        let size = [(tags::IMAGE_WIDTH, 1, 2), (tags::IMAGE_LENGTH, 1, 3)];
+        for rows in [3, 4, 1 << 20, u32::MAX] {
+            let level = strip_page(&[&size[..], &[(tags::ROWS_PER_STRIP, 1, rows)]].concat(), &data).unwrap();
+            assert_eq!((level.info.tile_width, level.info.tile_height), (2, 3), "{rows} rows a strip");
+            assert_eq!(level.decode_tile(0, 0).unwrap().as_slice(), data, "{rows} rows a strip");
+        }
+        // Strips shorter than the page keep their height.
+        let level = strip_page(&[&size[..], &[(tags::ROWS_PER_STRIP, 1, 2)]].concat(), &data).unwrap();
+        assert_eq!((level.info.tile_width, level.info.tile_height), (2, 2));
+    }
+
+    /// A value that does not fit the 8 or 16 bits its tag has is refused,
+    /// where it was read as what is left of it: 264 bits a sample as 8, and
+    /// compression 65537 as none.
+    #[test]
+    fn a_value_too_large_for_its_tag_is_refused() {
+        let plain = strip_page(&[], &[7, 9]).unwrap();
+        assert_eq!(plain.decode_tile(0, 0).unwrap().as_slice(), [7, 9]);
+        for (tag, value) in [
+            (tags::BITS_PER_SAMPLE, 264),
+            (tags::BITS_PER_SAMPLE, 65_544),
+            (tags::COMPRESSION, 65_537),
+            (tags::SAMPLE_FORMAT, 65_537),
+            (tags::PHOTOMETRIC, 65_537),
+            (tags::PLANAR_CONFIG, 65_537),
+        ] {
+            let read = strip_page(&[(tag, 1, value)], &[7, 9]);
+            assert!(read.is_err(), "tag {tag} = {value} was read");
+        }
+        // The largest values the tags hold are read as themselves.
+        let e = strip_page(&[(tags::COMPRESSION, 1, 65_535)], &[7, 9]).unwrap().decode_tile(0, 0).unwrap_err().to_string();
+        assert!(e.contains("65535"), "{e}");
+    }
+
+    /// An image of no width or no height is refused, in strips or in tiles. It
+    /// has no pixels, and a level of a pyramid is scaled by its width.
+    #[test]
+    fn an_image_of_no_size_is_refused() {
+        let tiles = [(tags::TILE_WIDTH, 1, 16), (tags::TILE_LENGTH, 1, 16), (tags::TILE_OFFSETS, 1, 400), (tags::TILE_BYTE_COUNTS, 1, 2)];
+        for size in [(tags::IMAGE_WIDTH, 1, 0), (tags::IMAGE_LENGTH, 1, 0)] {
+            assert!(strip_page(&[size], &[7, 9]).is_err(), "strips, tag {}", size.0);
+            let tiled = [&tiles[..], &[size]].concat();
+            assert!(strip_page(&tiled, &[7, 9]).is_err(), "tiles, tag {}", size.0);
+        }
+        strip_page(&tiles, &[7, 9]).unwrap();
+    }
+
+    /// A page whose strip table cannot be read still opens, as the other pages
+    /// of its file may be whole, and a read of it says what was wrong with the
+    /// table.
+    #[test]
+    fn a_strip_table_that_cannot_be_read_is_the_error_of_the_read() {
+        // Tables of 1000 values that would start past the end of the file.
+        for tag in [tags::STRIP_OFFSETS, tags::STRIP_BYTE_COUNTS] {
+            let level = strip_page(&[(tag, 1000, 1_000_000)], &[7, 9]).unwrap();
+            for e in [level.decode_tile(0, 0).unwrap_err(), level.decode_region(0, 1, 0, 2).unwrap_err(), level.decode_whole().unwrap_err()] {
+                let e = e.to_string();
+                assert!(e.contains(&format!("tag {tag}")) && !e.contains("past the 0 stored"), "tag {tag}: {e}");
+            }
+        }
+    }
+
+    /// A JPEG 2000 codestream of `components` 8-bit components, 16 samples a
+    /// side, whose one tile holds an empty packet for each, so that every
+    /// sample is 128.
+    fn jpeg2000(components: u8) -> Vec<u8> {
+        let segment = |marker: u8, body: &[u8]| [&[0xFF, marker][..], &(body.len() as u16 + 2).to_be_bytes(), body].concat();
+        let siz: Vec<u8> = [0, 0]
+            .into_iter()
+            .chain([16u32, 16, 0, 0, 16, 16, 0, 0].iter().flat_map(|v| v.to_be_bytes()))
+            .chain([0, components])
+            .chain((0..components).flat_map(|_| [7, 1, 1]))
+            .collect();
+        let cod = segment(0x52, &[0, 0, 0, 1, 0, 0, 4, 4, 0, 1]);
+        let tile = [vec![0xFF, 0x93], vec![0; components.into()], vec![0xFF, 0xD9]].concat();
+        [&[0xFF, 0x4F][..], &segment(0x51, &siz), &cod, &segment(0x5C, &[0x40, 9 << 3]), &segment(0x90, &[0, 0, 0, 0, 0, 0, 0, 1]), &tile].concat()
+    }
+
+    /// A JPEG 2000 tile that holds other samples than its page declares is an
+    /// error and never other pixels. The decoder gives one or three components
+    /// of one or two bytes, which no other count of samples of another width
+    /// takes as many bytes as.
+    #[test]
+    fn a_jpeg_2000_tile_of_other_samples_than_its_page_is_an_error() {
+        let page = |bits: u32, format: u32, samples: u32, components: u8| {
+            let over = [
+                (tags::BITS_PER_SAMPLE, 1, bits),
+                (tags::SAMPLE_FORMAT, 1, format),
+                (tags::SAMPLES_PER_PIXEL, 1, samples),
+                (tags::COMPRESSION, 1, tags::COMP_JPEG_2000_STANDARD.into()),
+                (tags::IMAGE_WIDTH, 1, 16),
+                (tags::IMAGE_LENGTH, 1, 16),
+                (tags::TILE_WIDTH, 1, 16),
+                (tags::TILE_LENGTH, 1, 16),
+                (tags::TILE_OFFSETS, 1, 400),
+            ];
+            let data = jpeg2000(components);
+            let counts = (tags::TILE_BYTE_COUNTS, 1, data.len() as u32);
+            strip_page(&[&over[..], &[counts]].concat(), &data).unwrap().decode_tile(0, 0)
+        };
+        assert_eq!(page(8, 1, 1, 1).unwrap().as_slice(), [128; 256]);
+        assert_eq!(page(8, 1, 3, 3).unwrap().as_slice().len(), 768);
+        assert_eq!(page(16, 1, 1, 1).unwrap().as_slice().len(), 512);
+        for components in 1..=4 {
+            for (bits, format) in [(8, 1), (16, 1), (32, 1), (32, 3), (64, 3)] {
+                for samples in 1..=8 {
+                    let wide = bits > 8;
+                    let same = samples == u32::from(components) && bits <= 16 && matches!(components, 1 | 3);
+                    assert_eq!(page(bits, format, samples, components).is_ok(), same, "{samples} of {bits} bits, {components} stored, wide {wide}");
+                }
+            }
+        }
+    }
+
+    /// What a dialect sets on a palette page holds for the indices its tiles
+    /// decode through too, so that a copy made from them keeps it.
+    #[test]
+    fn what_is_set_on_a_palette_page_is_set_on_its_indices() {
+        let mut level = planar(&[1]);
+        (level.planar_config, level.samples_per_pixel) = (1, 1);
+        level.info.axes.c = AxisExtent::of(1);
+        let colours = ColorMap::new(&(0..768).map(|i| i % 256).collect::<Vec<u32>>(), 8).unwrap();
+        let mut level = level.coloured(Arc::new(colours));
+        level.set_background(Some(9));
+        level.set_dimensions(18, 15);
+        level.set_downsample(4.0);
+        level.set_jpeg_any_size(true);
+        level.set_jpeg_unconverted(true);
+        level.set_jpeg2000_ycc(true);
+        let indices = &level.palette.as_ref().unwrap().indices;
+        assert_eq!((indices.background, indices.info.width, indices.info.height, indices.info.downsample), (Some(9), 18, 15, 4.0));
+        assert!(indices.jpeg_any_size && indices.jpeg_unconverted && indices.jpeg2000_ycc);
+        // A copy of the page further into the file is made from its indices.
+        let moved = level.shifted(0).unwrap();
+        assert_eq!((moved.background, moved.info.width, moved.info.height, moved.info.downsample), (Some(9), 18, 15, 4.0));
+        assert_eq!(moved.info.axes.c.size, 3);
+        // The tile left out reads as the background, and the first as its colours.
+        assert!(moved.decode_tile(1, 0).unwrap().as_slice().iter().all(|&b| b == 9));
+        assert_eq!(moved.decode_tile(0, 0).unwrap().as_slice()[..3], [10, 10, 10]);
+    }
+
+    /// A page is described from its tags as its decoder describes it, and
+    /// one whose tags are refused has neither.
+    #[test]
+    fn a_page_is_described_as_its_decoder_describes_it() {
+        let pages: [&[(u16, u32, u32)]; 7] = [
+            &[],
+            &[(tags::BITS_PER_SAMPLE, 1, 16), (tags::STRIP_BYTE_COUNTS, 1, 4)],
+            &[(tags::BITS_PER_SAMPLE, 1, 32), (tags::SAMPLE_FORMAT, 1, 3), (tags::STRIP_BYTE_COUNTS, 1, 8)],
+            &[(tags::PHOTOMETRIC, 1, tags::PHOTO_MINISWHITE.into())],
+            &[(tags::PHOTOMETRIC, 1, tags::PHOTO_PALETTE.into())],
+            &[(tags::ROWS_PER_STRIP, 1, 7)],
+            &[(tags::IMAGE_WIDTH, 1, 1), (tags::SAMPLES_PER_PIXEL, 1, 2), (tags::PLANAR_CONFIG, 1, 2)],
+        ];
+        let both = |over: &[(u16, u32, u32)]| {
+            let source: Arc<dyn Source> = Arc::new(MemSource::new(strip_file(over, &[7, 9, 11, 13, 15, 17, 19, 21])));
+            let (reader, ifds) = TiffReader::from_source(Arc::clone(&source)).unwrap();
+            (InnerLevel::from_ifd_unmapped(source, &reader, &ifds[0]).map(|level| level.info), InnerLevel::describe(&reader, &ifds[0]))
+        };
+        for over in pages {
+            let (decoded, described) = both(over);
+            assert_eq!(format!("{:?}", described.unwrap()), format!("{:?}", decoded.unwrap()), "{over:?}");
+        }
+        let colour = planar(&[]);
+        let (reader, ifds) = TiffReader::from_source(Arc::clone(&colour.source)).unwrap();
+        assert_eq!(format!("{:?}", InnerLevel::describe(&reader, &ifds[0]).unwrap()), format!("{:?}", colour.info));
+        // The same tags are refused, with the same words.
+        for over in [&[(tags::IMAGE_WIDTH, 1, 0)][..], &[(tags::BITS_PER_SAMPLE, 1, 264)], &[(tags::ROWS_PER_STRIP, 1, 0)], &[(tags::SAMPLE_FORMAT, 1, 9)]] {
+            let (decoded, described) = both(over);
+            assert_eq!(described.err().unwrap().to_string(), decoded.err().unwrap().to_string(), "{over:?}");
+        }
+    }
+
+    /// A region of more bytes than a buffer holds is an error, where the count
+    /// wrapped.
+    #[test]
+    fn a_region_of_more_bytes_than_a_buffer_holds_is_an_error() {
+        for planar_config in [1, 2] {
+            let mut level = planar(&[]);
+            level.planar_config = planar_config;
+            (level.info.width, level.info.height) = (u32::MAX, u32::MAX);
+            let all = LevelRect::new(0, 0, u32::MAX, u32::MAX);
+            for layout in [ChannelStorage::Interleaved, ChannelStorage::Planar] {
+                for samples in [(0, 3), (1, 2)] {
+                    let e = level.read_region(all, samples, layout).unwrap_err().to_string();
+                    assert!(e.contains("more bytes than a buffer holds"), "{e}");
+                }
+            }
+        }
+    }
+
+    /// So is one gathered from several pages.
+    #[test]
+    fn pages_of_more_bytes_than_a_buffer_holds_are_an_error() {
+        let page = || {
+            let mut level = strip_page(&[], &[7, 9]).unwrap();
+            (level.info.width, level.info.height) = (u32::MAX, i32::MAX as u32);
+            level
+        };
+        let (a, b) = (page(), page());
+        let all = LevelRect::new(0, 0, u32::MAX, i32::MAX as u32);
+        for layout in [ChannelStorage::Interleaved, ChannelStorage::Planar] {
+            let e = crate::pages::read_pages(&[&a, &b], 1, (0, 2), all, layout).unwrap_err().to_string();
+            assert!(e.contains("more bytes than a buffer holds"), "{e}");
+        }
+    }
+
+    /// A planar grid of more units than can be counted is an error, where the
+    /// count wrapped, and a unit past the tables is one too.
+    #[test]
+    fn a_grid_of_more_units_than_can_be_counted_is_an_error() {
+        let mut level = planar(&[]);
+        (level.info.width, level.info.height) = (u32::MAX, u32::MAX);
+        (level.info.tile_width, level.info.tile_height) = (1, 1);
+        let e = level.decode_tile(0, 0).unwrap_err().to_string();
+        assert!(e.contains("planar=2 expects"), "{e}");
+        let e = level.read_region(LevelRect::new(5, 5, 6, 6), (0, 3), ChannelStorage::Planar).unwrap_err().to_string();
+        assert!(e.contains("planar=2 expects"), "{e}");
+        level.planar_config = 1;
+        assert!(level.decode_tile(u32::MAX - 1, u32::MAX - 1).is_err());
+        assert_eq!(unit_index(3, 2, 10), 23);
+        assert_eq!(plane_index(2, 100, 3, 2, 10), 223);
+        assert_eq!(plane_index(u32::MAX, u64::MAX, 3, 2, 10), usize::MAX);
     }
 
     /// The bytes of a page the header claims more of than 64 bits count are no

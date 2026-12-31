@@ -577,18 +577,30 @@ where
         };
         // Joined one by one, as the scope's own wait for them uses on macOS a
         // semaphore of this thread, which a child forked by it does not
-        // inherit: a conversion in the child would end it.
+        // inherit: a conversion in the child would end it. A panic of one is
+        // raised again once all are joined, or the scope would wait for the
+        // rest that same way.
         let workers: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
-        for worker in workers {
-            if let Err(panic) = worker.join() {
-                std::panic::resume_unwind(panic);
-            }
+        if let Some(panic) = join_every(workers) {
+            std::panic::resume_unwind(panic);
         }
     });
     match err.into_inner().expect("stream err lock") {
         Some(e) => Err(e),
         None => Ok(()),
     }
+}
+
+/// Wait for every worker to end, and give the panic of the first that ended
+/// in one.
+fn join_every<T>(workers: Vec<std::thread::ScopedJoinHandle<'_, T>>) -> Option<Box<dyn std::any::Any + Send>> {
+    let mut first = None;
+    for worker in workers {
+        if let Err(panic) = worker.join() {
+            first.get_or_insert(panic);
+        }
+    }
+    first
 }
 
 /// Consistency checks across pyramid levels, matching the whole-`Volume` path.
@@ -649,5 +661,31 @@ pub(crate) fn tmp_store_dir(path: &Path) -> PathBuf {
     match parent {
         Some(p) => p.join(name),
         None => PathBuf::from(name),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    /// A worker that ends in a panic does not cut short the wait for the
+    /// others. When its panic is handed over, each of them has ended.
+    #[test]
+    fn a_panic_is_handed_over_once_every_worker_has_ended() {
+        let ended = AtomicBool::new(false);
+        let mut seen = None;
+        std::thread::scope(|scope| {
+            let workers = vec![
+                scope.spawn(|| std::panic::resume_unwind(Box::new("the first worker's"))),
+                scope.spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    ended.store(true, Ordering::SeqCst);
+                }),
+            ];
+            let panic = join_every(workers);
+            seen = Some((ended.load(Ordering::SeqCst), panic.and_then(|p| p.downcast::<&str>().ok())));
+        });
+        assert_eq!(seen, Some((true, Some(Box::new("the first worker's")))));
     }
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check an installed petunia wheel: its version, a write and read back, and its remote reads.
+"""Check an installed petunia wheel: its version, its type stub, a write and read back, and its remote reads.
 
     python check_wheel.py VERSION [FEATURES]
 
@@ -22,6 +22,10 @@ def main():
     version = sys.argv[1]
     features = {f.strip() for f in (sys.argv[2] if len(sys.argv) > 2 else "").split(",") if f.strip()}
     assert petunia.__version__ == version, f"petunia {petunia.__version__}, not {version}"
+    # A type checker reads the stub, and only where the marker says the package is typed.
+    package = pathlib.Path(petunia.__file__).parent
+    for name in ("__init__.pyi", "py.typed"):
+        assert (package / name).is_file(), f"the wheel lacks petunia/{name}"
 
     pixels = (np.arange(48 * 64 * 3) % 251).astype(np.uint8).reshape(48, 64, 3)
     with tempfile.TemporaryDirectory() as tmp:

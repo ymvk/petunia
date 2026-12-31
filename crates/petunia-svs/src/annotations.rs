@@ -26,9 +26,13 @@ use quick_xml::Reader;
 ///
 /// # Errors
 ///
-/// [`Error::Io`] when the file cannot be read, and otherwise those of [`parse`].
+/// [`Error::Io`], naming `path`, when the file cannot be read, and otherwise
+/// those of [`parse`].
 pub fn read(path: impl AsRef<Path>) -> Result<Annotations> {
-    parse(&std::fs::read(path.as_ref())?)
+    let path = path.as_ref();
+    // The kind is kept, as a file that is not there is told by it.
+    let xml = std::fs::read(path).map_err(|e| Error::Io(std::io::Error::new(e.kind(), format!("{}: {e}", path.display()))))?;
+    parse(&xml)
 }
 
 /// The annotations of the slide at `slide`, none when no file is beside it.
@@ -276,5 +280,22 @@ mod tests {
             assert!(parse(bad.as_bytes()).is_err(), "{bad:?}");
         }
         assert_eq!(parse("\u{feff}<Annotations/>".as_bytes()).unwrap(), Annotations::default());
+    }
+
+    /// A file that cannot be read is named in the error, whose kind is the
+    /// system's, and a slide with no file beside it has no annotations.
+    #[test]
+    fn a_file_that_cannot_be_read_is_named() {
+        let dir = std::env::temp_dir().join(format!("petunia-svs-annotations-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("none.xml");
+        let Err(Error::Io(e)) = read(&path) else { panic!("a file that is not there was read") };
+        assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+        assert!(e.to_string().contains("none.xml"), "{e}");
+        // A folder is there and is no file to read.
+        let Err(Error::Io(e)) = read(&dir) else { panic!("a folder was read") };
+        assert!(e.kind() != std::io::ErrorKind::NotFound && e.to_string().contains(&dir.display().to_string()), "{e}");
+        assert_eq!(beside(&dir.join("none.svs")).unwrap(), Annotations::default());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

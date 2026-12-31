@@ -395,6 +395,139 @@ mod label_tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Write a store whose image has pixels of 0.25 um, with a mask `nuclei`
+    /// at half its resolution and a mask `tissue` whose axes have no unit.
+    #[cfg(feature = "write")]
+    fn store_of_scaled_labels(dir: &Path) {
+        let put = |at: &str, doc: serde_json::Value| {
+            std::fs::create_dir_all(dir.join(at)).unwrap();
+            std::fs::write(dir.join(at).join("zarr.json"), doc.to_string()).unwrap();
+        };
+        let image = |at: &str, unit: Option<&str>, scale: f64, side: u32, data_type: &str| {
+            let axis = |name: &str| match unit {
+                Some(unit) => serde_json::json!({"name": name, "type": "space", "unit": unit}),
+                None => serde_json::json!({"name": name, "type": "space"}),
+            };
+            let level = serde_json::json!({"path": "0", "coordinateTransformations": [{"type": "scale", "scale": [scale, scale]}]});
+            let mut ome = serde_json::json!({"version": "0.5", "multiscales": [{"axes": [axis("y"), axis("x")], "datasets": [level]}]});
+            if at.starts_with("labels/") {
+                ome["image-label"] = serde_json::json!({"source": {"image": "../../"}});
+            }
+            put(at, serde_json::json!({"zarr_format": 3, "node_type": "group", "attributes": {"ome": ome}}));
+            put(format!("{at}/0").trim_start_matches('/'), serde_json::json!({
+                "zarr_format": 3, "node_type": "array", "shape": [side, side], "data_type": data_type,
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [side, side]}},
+                "chunk_key_encoding": {"name": "default"}, "fill_value": 3, "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            }));
+        };
+        image("", Some("micrometer"), 0.25, 8, "uint8");
+        put("labels", serde_json::json!({"zarr_format": 3, "node_type": "group", "attributes": {"ome": {"version": "0.5", "labels": ["nuclei", "tissue"]}}}));
+        image("labels/nuclei", Some("micrometer"), 0.5, 4, "uint16");
+        image("labels/tissue", None, 1.0, 8, "uint16");
+    }
+
+    /// The units of the space axes and the scale of the finest level, as a
+    /// group's own document states them.
+    #[cfg(feature = "write")]
+    fn stated_scale(group: &Path) -> (Vec<Option<String>>, Vec<f64>) {
+        let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(group.join("zarr.json")).unwrap()).unwrap();
+        let multiscale = &doc["attributes"]["ome"]["multiscales"][0];
+        let units = multiscale["axes"].as_array().unwrap().iter().map(|a| a["unit"].as_str().map(str::to_string)).collect();
+        let scale = multiscale["datasets"][0]["coordinateTransformations"][0]["scale"].as_array().unwrap();
+        (units, scale.iter().map(|v| v.as_f64().unwrap()).collect())
+    }
+
+    /// A mask keeps its own pixel size when its store is written out again.
+    /// The specification gives a label image its own `multiscales`, whose
+    /// `coordinateTransformations` say how large its pixels are, so the copy
+    /// must state what the source states for that mask and not what it states
+    /// for the image the mask belongs to.
+    #[cfg(feature = "write")]
+    #[test]
+    fn a_converted_label_keeps_its_own_pixel_size() {
+        use crate::write::{OmeZarrWriter, ZarrTarget};
+        use petunia_core::Writer;
+
+        let dir = std::env::temp_dir().join(format!("petunia-scaled-labels-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (src, dst) = (dir.join("src.ome.zarr"), dir.join("dst.ome.zarr"));
+        store_of_scaled_labels(&src);
+        let scan = Scan::open(&src).unwrap();
+        assert_eq!(scan.labels().len(), 2, "{:?}", scan.to_scan().notes());
+
+        let specs = scan.label_specs();
+        OmeZarrWriter::new(ZarrTarget::OmeZarr)
+            .with_labels(specs.clone())
+            .write(&scan.to_scan(), &dst, &petunia_core::WriteOptions::default())
+            .unwrap();
+        for group in ["", "labels/nuclei", "labels/tissue"] {
+            assert_eq!(stated_scale(&dst.join(group)), stated_scale(&src.join(group)), "group {group:?}");
+        }
+
+        // What the reader hands on for each mask is the mask's own size, and
+        // the rest of the store's metadata still answers for a mask.
+        let sizes: Vec<_> = specs.iter().map(|s| (s.name.as_str(), s.source.metadata().mpp_x(), s.source.metadata().mpp_y())).collect();
+        assert_eq!(sizes, [("nuclei", Some(0.5), Some(0.5)), ("tissue", None, None)]);
+        assert_eq!(scan.to_scan().metadata().mpp_x(), Some(0.25));
+        assert_eq!(specs[0].source.metadata().vendor(), Some("ome-zarr"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A store opens through a link to it, and with a label and an array
+    /// that are links to where they are kept.
+    #[cfg(unix)]
+    #[test]
+    fn a_store_behind_links_opens() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!("petunia-linked-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let kept = dir.join("kept.ome.zarr");
+        store(&kept, &["nuclei"]);
+        std::fs::create_dir_all(kept.join("0/c/0")).unwrap();
+        std::fs::write(kept.join("0/c/0/0"), [9u8; 64]).unwrap();
+        // The array and the label move out of the store, which keeps links
+        // to them, and the store is opened by a link of its own.
+        std::fs::rename(kept.join("0"), dir.join("array")).unwrap();
+        std::fs::rename(kept.join("labels/nuclei"), dir.join("mask")).unwrap();
+        symlink(dir.join("array"), kept.join("0")).unwrap();
+        symlink("../../mask", kept.join("labels/nuclei")).unwrap();
+        symlink(&kept, dir.join("alias.ome.zarr")).unwrap();
+
+        let opened = Scan::open(dir.join("alias.ome.zarr")).map(|scan| {
+            let image = scan.to_scan();
+            let read = image.image(0).unwrap().read(petunia_core::Region::at(0, 0).size(8, 8).level(0));
+            (scan.labels().len(), image.notes().len(), read.map(|pixels| pixels.into_vec()))
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+        let (labels, notes, pixels) = opened.unwrap();
+        assert_eq!((labels, notes), (1, 0));
+        assert_eq!(pixels.unwrap(), [9; 64]);
+    }
+
+    /// A chunk cache asked for on the store is on its labels too, which are
+    /// read through the same kind of level.
+    #[test]
+    fn a_chunk_cache_covers_the_labels() {
+        let dir = std::env::temp_dir().join(format!("petunia-cached-labels-{}", std::process::id()));
+        store(&dir, &["nuclei", "tissue"]);
+        let scan = Scan::open(&dir).unwrap();
+        let cached = |scan: &Scan| -> Vec<bool> {
+            let pyramids = scan.pyramids.iter().chain(scan.labels.iter().map(|l| &l.pyramid));
+            pyramids.flat_map(|p| p.levels.iter()).map(|l| l.has_chunk_cache()).collect()
+        };
+        assert_eq!(cached(&scan), [false; 3]);
+        let scan = scan.with_chunk_cache(ChunkCacheOptions::decoded(1 << 20));
+        assert_eq!(cached(&scan), [true; 3]);
+        // A read through the cache gives the label's values, twice.
+        let mask = scan.labels()[0].pyramid().to_scan(Metadata::new());
+        for _ in 0..2 {
+            let read = mask.image(0).unwrap().read(petunia_core::Region::at(0, 0).size(8, 8).level(0)).unwrap();
+            assert_eq!(read.into_vec(), [3; 64]);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn a_store_of_good_labels_has_no_notes() {
         let dir = std::env::temp_dir().join(format!("petunia-good-labels-{}", std::process::id()));
@@ -403,5 +536,71 @@ mod label_tests {
         assert_eq!(scan.labels().len(), 2);
         assert!(scan.to_scan().notes().is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+mod extent_tests {
+    use super::*;
+
+    /// A store of one level whose array is `shape`, in chunks of `chunks`.
+    fn store(tag: &str, shape: [u64; 2], chunks: [u64; 2]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("petunia-extent-{tag}-{}", std::process::id()));
+        let put = |at: &str, doc: serde_json::Value| {
+            std::fs::create_dir_all(dir.join(at)).unwrap();
+            std::fs::write(dir.join(at).join("zarr.json"), doc.to_string()).unwrap();
+        };
+        let axis = |name: &str| serde_json::json!({"name": name, "type": "space"});
+        let level = serde_json::json!({"path": "0", "coordinateTransformations": [{"type": "scale", "scale": [1, 1]}]});
+        put("", serde_json::json!({"zarr_format": 3, "node_type": "group", "attributes": {"ome": {
+            "version": "0.5", "multiscales": [{"axes": [axis("y"), axis("x")], "datasets": [level]}],
+        }}}));
+        put("0", serde_json::json!({
+            "zarr_format": 3, "node_type": "array", "shape": shape, "data_type": "uint8",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": chunks}},
+            "chunk_key_encoding": {"name": "default"}, "fill_value": 3, "codecs": [{"name": "bytes"}],
+        }));
+        dir
+    }
+
+    /// A level is addressed in 32 bits. An array longer than that along an
+    /// axis is refused by the axis's name, and not opened at the length its
+    /// low 32 bits spell.
+    #[test]
+    fn an_axis_longer_than_a_level_can_address_is_refused() {
+        for (tag, shape, axis) in [("tall", [(1u64 << 32) + 5, 8], "y"), ("wide", [8, (1 << 32) + 7], "x")] {
+            let dir = store(tag, shape, [8, 8]);
+            let opened = Scan::open(&dir);
+            std::fs::remove_dir_all(&dir).unwrap();
+            let said = opened.err().unwrap_or_else(|| panic!("{tag}: opened")).to_string();
+            assert!(said.contains(&format!("axis {axis:?}")), "{said}");
+        }
+    }
+
+    /// A chunk longer than the level along an axis is one tile there, however
+    /// long the chunk is.
+    #[test]
+    fn a_chunk_longer_than_32_bits_is_one_tile() {
+        let dir = store("chunk", [8, 16], [1 << 33, 16]);
+        let opened = Scan::open(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let scan = opened.unwrap();
+        let info = &scan.pyramid(0).unwrap().levels[0].info;
+        assert_eq!((info.width, info.height, info.tile_width, info.tile_height), (16, 8, 16, 8));
+    }
+}
+
+#[cfg(feature = "remote")]
+mod remote_error_tests {
+    use super::super::at_url;
+
+    /// A store that fails to open is named by its address, and the address
+    /// is shown without what gives access to it.
+    #[test]
+    fn an_error_names_the_store_without_its_secrets() {
+        for url in ["https://ada:hunter2@example.org/a.zarr", "https://example.org/a.zarr?sig=hunter2"] {
+            let why = at_url(url, "no multiscales defined").to_string();
+            assert!(why.contains("example.org/a.zarr") && why.contains("no multiscales defined"), "{why}");
+            assert!(!why.contains("hunter2"), "{why}");
+        }
     }
 }

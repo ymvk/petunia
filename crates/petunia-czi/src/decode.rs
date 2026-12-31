@@ -163,7 +163,9 @@ pub fn decode_subblock(
                 // subblock's only allocation. A packed buffer allocated and
                 // freed per subblock was faulted in again on every read on Linux.
                 let unpacked = with_subblock_scratch(|packed| {
-                    zstd_decode_into(stream, expected, packed).map(|()| hilo_unpack16(packed))
+                    zstd_decode_into(stream, expected, packed)?;
+                    packed_fits(packed.len(), expected)?;
+                    Ok::<_, Error>(hilo_unpack16(packed))
                 })?;
                 finish_uncompressed(unpacked, pixel_type, w, h)?
             } else {
@@ -317,6 +319,9 @@ pub(crate) fn paste_subblock_into(
             };
             with_subblock_scratch(|buf| {
                 zstd_decode_into(stream, expected, buf)?;
+                if hilo {
+                    packed_fits(buf.len(), expected)?;
+                }
                 if buf.len() < expected {
                     return Err(Error::InvalidFormat(format!(
                         "CZI subblock has {} bytes, expected {expected} ({w}x{h}x{ch}@{})",
@@ -371,6 +376,9 @@ pub fn decode_subblock_for_paste(
         _ => return decode_subblock(data, compression, pixel_type, w, h).map(ForPaste::Pixels),
     };
     let bytes = zstd_decode(stream, expected)?;
+    if hilo {
+        packed_fits(bytes.len(), expected)?;
+    }
     if bytes.len() < expected {
         return Err(Error::InvalidFormat(format!(
             "CZI subblock has {} bytes, expected {expected} ({w}x{h}x{ch}@{})",
@@ -422,6 +430,11 @@ fn decode_jpeg(data: &[u8], pixel_type: PixelType, w: u32, h: u32) -> Result<Vec
 /// tiles under it are, unless it is the whole subblock.
 fn decode_jpeg_xr(data: &[u8], pixel_type: PixelType, w: u32, h: u32, part: LevelRect) -> Result<Vec<u8>> {
     let (st, ch) = pixel_type.layout()?;
+    // The codec returns 8-bit or 16-bit samples, and a wider type would be
+    // handed the narrower ones.
+    if !matches!(st, SampleType::U8 | SampleType::U16) {
+        return Err(Error::UnsupportedFormat(format!("CZI JPEG-XR subblock with pixel type {pixel_type:?}")));
+    }
     let map = |e: petunia_jpeg_xr::DecodeError| Error::InvalidFormat(format!("CZI JPEG-XR: {e}"));
     let whole = part == LevelRect::new(0, 0, w, h);
     if !whole {
@@ -519,6 +532,22 @@ fn zstd1_header(data: &[u8]) -> Result<(&[u8], bool)> {
     Ok((&data[hsz..], hilo))
 }
 
+/// Checks that a hi/lo packed subblock unpacked to `len` bytes holds no more
+/// than the `expected` bytes of its pixels.
+///
+/// The high bytes start halfway through what was packed. With bytes left over
+/// that is either half the pixels or half the stream, and the two give
+/// different samples, so neither is chosen. A subblock with too few bytes is
+/// refused where its pixels are counted.
+fn packed_fits(len: usize, expected: usize) -> Result<()> {
+    if len > expected {
+        return Err(Error::InvalidFormat(format!(
+            "CZI Zstd1 subblock unpacks to {len} bytes, more than the {expected} of its pixels"
+        )));
+    }
+    Ok(())
+}
+
 /// Undo CZI hi/lo byte-packing for 16-bit samples. The encoder wrote all low
 /// bytes then all high bytes, so this re-interleaves to little-endian `u16`
 /// through the platform SIMD interleave kernel.
@@ -570,6 +599,73 @@ mod tests {
             assert!(decode(w, h).is_err(), "{w}x{h}");
             let whole = LevelRect::new(0, 0, w, h);
             assert!(decode_subblock_for_paste(&frame, Compression::Zstd0, PixelType::Gray16, w, h, whole).is_err(), "{w}x{h}");
+        }
+    }
+
+    /// A Zstd1 payload of `packed` bytes with the hi/lo flag set.
+    fn zstd1_packed(packed: &[u8]) -> Vec<u8> {
+        let mut data = vec![3, 1, 1];
+        data.extend_from_slice(&petunia_zstd::encode(packed, 3, false));
+        data
+    }
+
+    /// The three ways a subblock is read, each as the whole subblock's bytes.
+    fn every_path(data: &[u8], compression: Compression, pixel_type: PixelType, w: u32, h: u32) -> [Result<Vec<u8>>; 3] {
+        use petunia_core::schedule::{Canvas, Job, run_into};
+        let (st, ch) = pixel_type.layout().unwrap();
+        let bpp = st.bytes() * ch as usize;
+        let whole = LevelRect::new(0, 0, w, h);
+        let jobs = [Job { unit: (), src: whole, dst: whole }];
+        let canvas = |fill: &(dyn Fn(LevelRect, &mut DstRows) -> Result<()> + Sync)| {
+            let mut out = vec![0u8; w as usize * h as usize * bpp];
+            run_into(Canvas::new(&mut out, w, h, bpp)?, &jobs, |job, dst| fill(job.src, dst))?;
+            Ok(out)
+        };
+        [
+            decode_subblock(data, compression, pixel_type, w, h).map(Array::into_vec),
+            canvas(&|src, dst| paste_subblock_into(data, compression, pixel_type, w, h, src, bpp, dst)),
+            canvas(&|src, dst| {
+                decode_subblock_for_paste(data, compression, pixel_type, w, h, src).map(|img| img.paste(src, bpp, dst))
+            }),
+        ]
+    }
+
+    /// A hi/lo packed subblock holds its low bytes and then its high bytes,
+    /// and reads as the same samples whichever way it is read. One that
+    /// unpacks to more bytes than its pixels has no place for the high bytes
+    /// to start that every reading agrees on, so it is an error on each.
+    #[test]
+    fn a_packed_subblock_reads_the_same_on_every_path() {
+        let samples: [u16; 8] = [0x0102, 0x0304, 0xA0B0, 0xFFEE, 0x0001, 0x8000, 0x1234, 0xBEEF];
+        let packed = |n: usize| -> Vec<u8> {
+            let low = samples[..n].iter().map(|s| *s as u8);
+            low.chain(samples[..n].iter().map(|s| (*s >> 8) as u8)).collect()
+        };
+        let pixels: Vec<u8> = samples[..6].iter().flat_map(|s| s.to_le_bytes()).collect();
+        for read in every_path(&zstd1_packed(&packed(6)), Compression::Zstd1, PixelType::Gray16, 3, 2) {
+            assert_eq!(read.unwrap(), pixels);
+        }
+        for (path, read) in every_path(&zstd1_packed(&packed(8)), Compression::Zstd1, PixelType::Gray16, 3, 2).into_iter().enumerate() {
+            assert!(read.is_err(), "path {path} read {read:?}");
+        }
+        // Without the packing, bytes after the pixels are left unread.
+        let mut longer = pixels.clone();
+        longer.extend_from_slice(&[7, 7, 7, 7]);
+        let frame = petunia_zstd::encode(&longer, 3, false);
+        for read in every_path(&frame, Compression::Zstd0, PixelType::Gray16, 3, 2) {
+            assert_eq!(read.unwrap(), pixels);
+        }
+    }
+
+    /// JPEG XR subblocks are decoded as 8-bit or 16-bit samples. One of
+    /// another sample type is refused as such before any decode.
+    #[test]
+    fn a_jpeg_xr_subblock_of_wide_samples_is_unsupported() {
+        for pixel_type in [PixelType::Gray32Float, PixelType::Gray32, PixelType::Bgr96Float] {
+            let whole = decode_subblock(&[], Compression::JpegXr, pixel_type, 4, 4);
+            assert!(matches!(whole, Err(Error::UnsupportedFormat(_))), "{pixel_type:?}: {whole:?}");
+            let part = decode_subblock_for_paste(&[], Compression::JpegXr, pixel_type, 4, 4, LevelRect::new(0, 0, 2, 2));
+            assert!(matches!(part.map(|_| ()), Err(Error::UnsupportedFormat(_))), "{pixel_type:?}");
         }
     }
 

@@ -380,20 +380,27 @@ impl Level {
             }
             _ => return Ok(None),
         };
-        let expected_total_chunks = rpr as usize * mcu_rows as usize;
-        if expected_total_chunks == 0 || expected_total_chunks != mcu_starts.len() {
+        let expected_total_chunks = (rpr as usize).checked_mul(mcu_rows as usize);
+        if expected_total_chunks == Some(0) || expected_total_chunks != Some(mcu_starts.len()) {
             // Partial-decode geometry precondition failed - bail to
             // full-frame decode rather than erroring.
             return Ok(None);
         }
         // A zero SOF size becomes the one the intervals span, which holds
         // the level and pads it to whole MCUs as the encoder did.
+        let spanned = |blocks: Option<u32>, size: u32| {
+            blocks.and_then(|n| n.checked_mul(size)).ok_or_else(|| {
+                Error::InvalidFormat(format!(
+                    "ndpi: {rpr} restart intervals of {restart_interval} MCUs a row, in {mcu_rows} rows,                      span more pixels than a frame holds"
+                ))
+            })
+        };
         let width = match info.width {
-            0 => rpr * restart_interval * mcu_w,
+            0 => spanned(rpr.checked_mul(restart_interval), mcu_w)?,
             w => u32::from(w),
         };
         let height = match info.height {
-            0 => mcu_rows * mcu_h,
+            0 => spanned(Some(mcu_rows), mcu_h)?,
             h => u32::from(h),
         };
         Ok(Some(Geometry { mcu_starts, mcu_w, mcu_h, interval: restart_interval, rpr, frame: (width, height), info }))
@@ -504,6 +511,15 @@ impl Level {
             return Err(Error::InvalidFormat(format!("ndpi: no restart intervals cover {at:?}")));
         }
         let first = starts.get(0).ok_or_else(|| Error::InvalidFormat("ndpi: an empty McuStarts table".into()))?;
+        // The headers end where the first interval starts, inside the strip.
+        // The table only keeps its entries inside the file, so a start past
+        // the strip would read, and keep, whatever lies before it.
+        if first >= self.strip_byte_count {
+            return Err(Error::InvalidFormat(format!(
+                "ndpi: the first restart interval starts at byte {first}, past its strip of {} bytes",
+                self.strip_byte_count
+            )));
+        }
         match self.head.get() {
             Some(head) if head.len() as u64 == first => bytes.extend_from_slice(head),
             _ => {
@@ -596,8 +612,14 @@ impl Level {
                         bytes.len()
                     )));
                 }
+                let mut samples = bytes.to_vec();
+                // The file's samples are little-endian, as the file is, and
+                // an array's are in the order of the machine.
+                if cfg!(target_endian = "big") && self.info.sample_type.bytes() == 2 {
+                    samples.as_chunks_mut::<2>().0.iter_mut().for_each(|s| s.swap(0, 1));
+                }
                 Array::from_raw(
-                    bytes.to_vec(),
+                    samples,
                     [1, 1, self.info.height, self.info.width, self.info.axes.c.size],
                     ChannelStorage::Interleaved,
                     self.info.sample_type,
@@ -693,4 +715,117 @@ fn covers(w: u32, h: u32, at: LevelRect) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use petunia_core::source::OffsetTable;
+
+    use super::*;
+
+    /// A source that is not held in memory, and keeps the length of the
+    /// longest read it served.
+    struct Reading(Vec<u8>, AtomicUsize);
+
+    impl Source for Reading {
+        fn len(&self) -> u64 {
+            self.0.len() as u64
+        }
+        fn range(&self, offset: u64, len: usize) -> Result<Cow<'_, [u8]>> {
+            self.1.fetch_max(len, Ordering::Relaxed);
+            let at = offset as usize;
+            self.0.get(at..at + len).map(|b| Cow::Owned(b.to_vec())).ok_or_else(|| Error::Parse("past the end".into()))
+        }
+    }
+
+    /// The header of a frame of `width` by `height` pixels in MCUs `across`
+    /// blocks wide, with a restart marker every `interval` of them.
+    fn frame(width: u16, height: u16, across: u8, interval: u16) -> jpeg::JpegInfo {
+        let component = |id, h_sampling| jpeg::Component { id, h_sampling, v_sampling: 1, quant_table: 0 };
+        jpeg::JpegInfo {
+            precision: 8,
+            height,
+            width,
+            components: vec![component(1, across), component(2, 1), component(3, 1)],
+            max_h: across,
+            max_v: 1,
+            mcu_w: u32::from(across) * 8,
+            mcu_h: 8,
+            restart_interval: interval,
+            sof_offset: 2,
+            sos_offset: 21,
+            entropy_offset: 35,
+        }
+    }
+
+    /// A JPEG level of `width` by 8 pixels over `file`, whose strip is the
+    /// file's first `strip` bytes and whose table is the 32-bit `entries`
+    /// values at `table`.
+    fn level(file: Vec<u8>, strip: u64, table: u64, entries: usize, width: u32, info: jpeg::JpegInfo) -> (Level, Arc<Reading>) {
+        let reading = Arc::new(Reading(file, AtomicUsize::new(0)));
+        let source: Arc<dyn Source> = reading.clone();
+        let raw = OffsetTable::in_source(&source, table, entries, 4, false).unwrap();
+        let jpeg_info = OnceValue::new();
+        jpeg_info.get_or_init(|| info);
+        let level = Level {
+            mcu_starts: Some(McuStarts::new(raw, source.len()).unwrap()),
+            source,
+            info: LevelInfo {
+                width,
+                height: 8,
+                tile_width: width,
+                tile_height: 8,
+                downsample: 1.0,
+                sample_type: SampleType::U8,
+                channel_storage: ChannelStorage::Interleaved,
+                photometric: Photometric::Rgb,
+                axes: Axes { c: AxisExtent::of(3), ..Axes::default() },
+            },
+            strip_offset: 0,
+            strip_byte_count: strip,
+            jpeg_info,
+            head: OnceValue::new(),
+            compression: tags::COMP_JPEG,
+        };
+        (level, reading)
+    }
+
+    /// The table says where the first restart interval starts, and the bytes
+    /// before it are the strip's headers. A start past the strip is refused
+    /// before those are read: it may be anywhere in the file, and a read of
+    /// everything before it would be kept with the level.
+    #[test]
+    fn a_first_interval_past_the_strip_is_refused_before_it_is_read() {
+        const STRIP: u64 = 4096;
+        for first in [STRIP as u32, STRIP as u32 + 1, 900_000] {
+            let mut file = vec![0u8; 1 << 20];
+            let table = 1 << 19;
+            file[table..table + 4].copy_from_slice(&first.to_le_bytes());
+            file[table + 4..table + 8].copy_from_slice(&(first + 10).to_le_bytes());
+            let (level, reading) = level(file, STRIP, table as u64, 2, 16, frame(16, 8, 1, 1));
+            reading.1.store(0, Ordering::Relaxed);
+            let e = level.decode_region(0, 8, 0, 16).unwrap_err().to_string();
+            assert!(e.contains("past its strip"), "{first}: {e}");
+            assert_eq!(reading.1.load(Ordering::Relaxed), 0, "{first}: a read before the refusal");
+            assert!(level.head.get().is_none());
+        }
+    }
+
+    /// A frame header that records no width leaves it to the intervals: as
+    /// many as a row of the table holds, each of the stated MCUs. A width
+    /// that no frame can have is an error, where the product cut to 32 bits
+    /// would be decoded as a frame of some other width.
+    #[test]
+    fn a_width_the_intervals_cannot_span_is_an_error() {
+        // 4096 intervals of 65,535 MCUs of 32 pixels: 2^33 pixels and more.
+        let (wide, _) = level(vec![0u8; 1 << 16], 4096, 1 << 15, 4096, 1 << 20, frame(0, 0, 4, u16::MAX));
+        let e = wide.partial_geometry().err().expect("a frame of 2^33 pixels").to_string();
+        assert!(e.contains("restart intervals"), "{e}");
+        // The same table with intervals of one MCU is a frame 131,072 wide.
+        let (fits, _) = level(vec![0u8; 1 << 16], 4096, 1 << 15, 4096, 1 << 17, frame(0, 0, 4, 1));
+        assert_eq!(fits.partial_geometry().unwrap().expect("a level with intervals").frame, (4096 * 32, 8));
+    }
 }

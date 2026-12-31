@@ -217,6 +217,19 @@ mod tests {
         }
     }
 
+    /// A matcher made for a frame of 4 GiB or more, whose positions pass
+    /// what a slot holds, keeps none of its tables for the next frame. Only
+    /// the matcher is made: the frame itself is not needed.
+    #[test]
+    fn tables_of_a_frame_past_what_a_slot_holds_are_not_kept() {
+        let data = &shapes(4000, 5)[0];
+        let want = encode(data, 1, false);
+        for len in [u32::MAX as usize, (u32::MAX as usize).saturating_add(6), isize::MAX as usize] {
+            drop(Matcher::new(Params::of(1), 1 << WINDOW_LOG, len));
+            assert!(encode(data, 1, false) == want, "after a frame of {len} bytes");
+        }
+    }
+
     #[test]
     fn tables_start_over_before_their_slots_overflow() {
         let data = &shapes(4000, 5)[0];

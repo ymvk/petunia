@@ -104,7 +104,7 @@ impl Scan {
         for (i, ifd) in ifds.iter().enumerate() {
             let inner = InnerLevel::from_ifd(Arc::clone(&source), &reader, ifd)?;
             let (ox, oy) = overlaps.get(i).copied().unwrap_or((0, 0));
-            levels.push(OverlapLevel::build(inner, ox, oy));
+            levels.push(OverlapLevel::build(inner, ox, oy, i)?);
         }
         levels.sort_by_key(|l| std::cmp::Reverse(l.info.width));
         let base_w = levels[0].info.width as f64;
@@ -157,6 +157,22 @@ impl TrestlePyramid {
 // WSI level: overlapping-tile stitch over petunia_tiff::InnerLevel.
 // ---------------------------------------------------------------------------
 
+/// The bytes of the pixels of `rect`, each of `bpp`.
+///
+/// # Errors
+///
+/// [`Error::InvalidOperation`] when they are more than a buffer holds.
+fn region_bytes(rect: LevelRect, bpp: usize) -> Result<usize> {
+    (rect.width() as usize)
+        .checked_mul(rect.height() as usize)
+        .and_then(|pixels| pixels.checked_mul(bpp))
+        .filter(|&bytes| isize::try_from(bytes).is_ok())
+        .ok_or_else(|| Error::InvalidOperation {
+            operation: "read",
+            reason: format!("a region of {} x {} pixels of {bpp} bytes is more than a buffer holds", rect.width(), rect.height()),
+        })
+}
+
 struct OverlapLevel {
     inner: InnerLevel,
     cols: u32,
@@ -169,11 +185,25 @@ struct OverlapLevel {
 }
 
 impl OverlapLevel {
-    fn build(inner: InnerLevel, ox: u32, oy: u32) -> Self {
+    /// The level of page `inner`, directory `index` of the file, whose
+    /// neighbouring tiles share `ox` columns and `oy` rows.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidFormat`] when neighbours share all of a tile, which
+    /// leaves no level.
+    fn build(inner: InnerLevel, ox: u32, oy: u32, index: usize) -> Result<Self> {
         let tw = inner.info.tile_width.max(1);
         let th = inner.info.tile_height.max(1);
         let cols = inner.info.width.div_ceil(tw);
         let rows = inner.info.height.div_ceil(th);
+        // One tile has no neighbour, so its overlap is never used. Below a
+        // whole tile, what the neighbours share is less than the page.
+        if (cols > 1 && ox >= tw) || (rows > 1 && oy >= th) {
+            return Err(Error::InvalidFormat(format!(
+                "Trestle level {index}: tiles of {tw}x{th} cannot share {ox}x{oy} with their neighbours"
+            )));
+        }
         let sx = tw.saturating_sub(ox).max(1);
         let sy = th.saturating_sub(oy).max(1);
         // The extent is the stored size less the overlap between each pair
@@ -191,7 +221,7 @@ impl OverlapLevel {
         info.height = true_h;
         info.tile_width = sx;
         info.tile_height = sy;
-        OverlapLevel { inner, cols, rows, tw, th, sx, sy, info }
+        Ok(OverlapLevel { inner, cols, rows, tw, th, sx, sy, info })
     }
 
     fn read_region(&self, y0: u32, y1: u32, x0: u32, x1: u32) -> Result<Array> {
@@ -200,7 +230,7 @@ impl OverlapLevel {
         let n_ch = self.info.axes.c.size.max(1);
         let bpp = st.bytes() * n_ch as usize;
         let rect = LevelRect::new(x0, y0, x1, y1);
-        let mut out = petunia_core::array::zeroed_for((x1 - x0) as usize * (y1 - y0) as usize * bpp, self.info.tiles_under(rect));
+        let mut out = petunia_core::array::zeroed_for(region_bytes(rect, bpp)?, self.info.tiles_under(rect));
         if x1 == x0 || y1 == y0 {
             return Array::from_raw(out, [1, 1, y1 - y0, x1 - x0, n_ch], ChannelStorage::Interleaved, st);
         }
@@ -269,7 +299,7 @@ impl OverlapLevel {
         let owner = |v: u32, step: u32, n: u32| (v / step).min(n - 1);
         let kept = |i: u32, n: u32, step: u32, size: u32, end: u32| {
             let lo = i * step;
-            (lo, if i + 1 < n { lo + step } else { (lo + size).min(end) })
+            (lo, if i + 1 < n { lo.saturating_add(step) } else { lo.saturating_add(size).min(end) })
         };
         let LevelRect { x0, y0, x1, y1 } = rect;
         (owner(y0, sy, rows)..=owner(y1 - 1, sy, rows))
@@ -449,5 +479,94 @@ impl Scan {
             })
             .collect();
         petunia_core::Scan::from_parts(images, self.properties.clone(), 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The sample at `(x, y)` of tile `(col, row)`.
+    fn sample(col: u32, row: u32, x: u32, y: u32) -> u8 {
+        (60 * (col + 3 * row) + 4 * y + x) as u8
+    }
+
+    /// A page of `cols` by `rows` grey tiles of 4 x 4 that are not
+    /// compressed.
+    fn page(cols: u32, rows: u32) -> InnerLevel {
+        let n = cols * rows;
+        let entries = [(256, 1, 4 * cols), (257, 1, 4 * rows), (258, 1, 8), (259, 1, 1), (262, 1, 1), (322, 1, 4), (323, 1, 4), (324, n, 256), (325, n, 512)];
+        let mut bytes = b"II*\0\x08\0\0\0".to_vec();
+        bytes.extend((entries.len() as u16).to_le_bytes());
+        for (tag, count, value) in entries {
+            // One tile keeps its offset and its size in the entry itself.
+            let value = match (n, tag) {
+                (1, 324) => 1024,
+                (1, 325) => 16,
+                _ => value,
+            };
+            bytes.extend([u16::to_le_bytes(tag), 4u16.to_le_bytes()].concat());
+            bytes.extend([u32::to_le_bytes(count), u32::to_le_bytes(value)].concat());
+        }
+        bytes.extend(0u32.to_le_bytes());
+        bytes.resize(256, 0);
+        bytes.extend((0..n).flat_map(|i| (1024 + 16 * i).to_le_bytes()));
+        bytes.resize(512, 0);
+        bytes.extend((0..n).flat_map(|_| 16u32.to_le_bytes()));
+        bytes.resize(1024, 0);
+        for (row, col) in (0..rows).flat_map(|row| (0..cols).map(move |col| (row, col))) {
+            bytes.extend((0..4).flat_map(|y| (0..4).map(move |x| sample(col, row, x, y))));
+        }
+        let source: Arc<dyn Source> = Arc::new(petunia_core::MemSource::new(bytes));
+        let (reader, ifds) = TiffReader::from_source(Arc::clone(&source)).unwrap();
+        InnerLevel::from_ifd(source, &reader, &ifds[0]).unwrap()
+    }
+
+    /// A level is its tiles less what each pair of neighbours shares, and a
+    /// pixel two tiles hold is the later tile's.
+    #[test]
+    fn tiles_that_overlap_come_back_once() {
+        for (ox, oy) in [(0, 0), (1, 0), (1, 2), (3, 3)] {
+            let level = OverlapLevel::build(page(3, 2), ox, oy, 0).unwrap();
+            let (width, height) = (12 - 2 * ox, 8 - oy);
+            assert_eq!((level.info.width, level.info.height), (width, height));
+            assert_eq!((level.info.tile_width, level.info.tile_height), (4 - ox, 4 - oy));
+            let got = level.read_region(0, height, 0, width).unwrap();
+            let want: Vec<u8> = (0..height)
+                .flat_map(|y| {
+                    (0..width).map(move |x| {
+                        let (col, row) = ((x / (4 - ox)).min(2), (y / (4 - oy)).min(1));
+                        sample(col, row, x - col * (4 - ox), y - row * (4 - oy))
+                    })
+                })
+                .collect();
+            assert!(got.as_slice() == want, "overlap {ox} x {oy}");
+        }
+    }
+
+    /// Tiles that share all of themselves with a neighbour leave no level,
+    /// whatever the size of the overlap, and one tile has no neighbour to
+    /// share with.
+    #[test]
+    fn an_overlap_of_a_whole_tile_is_refused() {
+        for (ox, oy) in [(4, 0), (0, 4), (5, 5), (u32::MAX, 1), (1, u32::MAX), (4_000_000_000, 4_000_000_000)] {
+            let err = OverlapLevel::build(page(3, 2), ox, oy, 2).err().unwrap_or_else(|| panic!("{ox} x {oy} opened"));
+            assert!(matches!(err, Error::InvalidFormat(_)), "{err}");
+            assert!(err.to_string().contains("Trestle level 2"), "{err}");
+        }
+        for (cols, rows, ox, oy) in [(1, 1, 4, 4), (1, 1, u32::MAX, u32::MAX), (3, 1, 1, 64), (1, 2, 64, 1)] {
+            let level = OverlapLevel::build(page(cols, rows), ox, oy, 0).unwrap();
+            let (width, height) = (level.info.width, level.info.height);
+            assert_eq!((width, height), (4 * cols - (cols - 1) * ox.min(4), 4 * rows - (rows - 1) * oy.min(4)));
+            assert_eq!(level.read_region(0, height, 0, width).unwrap().as_slice().len(), (width * height) as usize);
+        }
+    }
+
+    /// A region of more bytes than a buffer holds is an error.
+    #[test]
+    fn a_region_of_more_bytes_than_a_buffer_holds_is_an_error() {
+        assert_eq!(region_bytes(LevelRect::new(2, 1, 9, 5), 3).unwrap(), 84);
+        assert!(region_bytes(LevelRect::new(0, 0, 1 << 31, 1 << 31), 4).is_err());
+        assert!(region_bytes(LevelRect::new(0, 0, u32::MAX, u32::MAX), 1).is_err());
     }
 }

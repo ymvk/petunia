@@ -166,9 +166,20 @@ pub fn slice<'a>(v: &'a [u8], range: Option<(u64, u64)>, key: &str) -> Result<&'
 }
 
 /// Whether `key` names a value under the store's root, with no empty, `.` or
-/// `..` segment and no leading `/`.
+/// `..` segment and no leading `/`. On Windows a key with a `:` is refused as
+/// well, since one that starts with a drive, as `C:/x` does, would be read in
+/// place of the root, and no file name there holds a colon.
 pub fn key_is_safe(key: &str) -> bool {
-    !key.starts_with('/') && !key.contains('\\') && key.split('/').all(|s| !s.is_empty() && s != "." && s != "..")
+    key_is_safe_on(key, cfg!(windows))
+}
+
+/// [`key_is_safe`] for a system whose paths may start with a drive, or for
+/// one whose paths may not.
+fn key_is_safe_on(key: &str, drives: bool) -> bool {
+    !key.starts_with('/')
+        && !key.contains('\\')
+        && !(drives && key.contains(':'))
+        && key.split('/').all(|s| !s.is_empty() && s != "." && s != "..")
 }
 
 /// Bounded cache of open shard `FileSource` handles so range reads into the
@@ -182,6 +193,12 @@ struct OpenFiles {
 const OPEN_FILES_CAP: usize = 64;
 
 /// A store over one directory, each key a file below it.
+///
+/// A key cannot leave the directory by how it is spelled (see
+/// [`key_is_safe`]). A link below the directory is followed to wherever it
+/// leads, in reads and in the list of keys alike, since stores, groups and
+/// chunks are often links to where they are kept. So the directory is
+/// trusted: whoever can put a link there decides what is read through it.
 #[derive(Clone)]
 pub struct DirStore {
     root: PathBuf,
@@ -257,24 +274,37 @@ impl DirStore {
 }
 
 fn missing(e: &Error) -> bool {
-    matches!(e, Error::Io(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory))
+    matches!(e, Error::Io(e) if absent(e))
+}
+
+/// Whether `e` says that there is no such file.
+fn absent(e: &std::io::Error) -> bool {
+    matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory)
+}
+
+/// The error `why` of a call on `path`, which its message names. The kind is
+/// kept.
+fn at(path: &Path, why: std::io::Error) -> Error {
+    Error::Io(std::io::Error::new(why.kind(), format!("{}: {why}", path.display())))
 }
 
 impl Store for DirStore {
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
-        match std::fs::read(self.path(key)?) {
+        let path = self.path(key)?;
+        match std::fs::read(&path) {
             Ok(v) => Ok(Some(v)),
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Ok(None),
-            Err(e) => Err(Error::Io(e)),
+            Err(e) if absent(&e) => Ok(None),
+            Err(e) => Err(at(&path, e)),
         }
     }
 
     fn size(&self, key: &str) -> Result<Option<u64>> {
-        match std::fs::metadata(self.path(key)?) {
+        let path = self.path(key)?;
+        match std::fs::metadata(&path) {
             Ok(m) if m.is_file() => Ok(Some(m.len())),
             Ok(_) => Ok(None),
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Ok(None),
-            Err(e) => Err(Error::Io(e)),
+            Err(e) if absent(&e) => Ok(None),
+            Err(e) => Err(at(&path, e)),
         }
     }
 
@@ -298,7 +328,10 @@ impl Store for DirStore {
         }
         let n = usize::try_from(len).map_err(|_| Error::InvalidFormat(format!("zarr value {key}: {len} bytes")))?;
         crate::array::pool::with(n, |buf| {
-            file.read_at(start, buf)?;
+            file.read_at(start, buf).map_err(|e| match e {
+                Error::Io(why) => at(&self.root.join(key), why),
+                other => other,
+            })?;
             f(buf)
         })?;
         Ok(true)
@@ -306,42 +339,71 @@ impl Store for DirStore {
 
     fn list(&self) -> Result<Vec<String>> {
         let mut keys = Vec::new();
-        let mut dirs = vec![(self.root.clone(), String::new())];
-        while let Some((dir, prefix)) = dirs.pop() {
-            for entry in std::fs::read_dir(&dir)? {
-                let entry = entry?;
-                let Ok(name) = entry.file_name().into_string() else {
-                    continue;
-                };
-                let key = format!("{prefix}{name}");
-                let kind = entry.file_type()?;
-                if kind.is_dir() {
-                    dirs.push((entry.path(), format!("{key}/")));
-                } else if kind.is_file() {
-                    keys.push(key);
-                }
-            }
-        }
+        let real = std::fs::canonicalize(&self.root).map_err(|e| at(&self.root, e))?;
+        list_dir(&self.root, "", &mut vec![real], &mut keys)?;
         keys.sort();
         Ok(keys)
     }
+}
+
+/// Add a key to `keys` for every file under `dir`, each key after `prefix`.
+///
+/// A link is listed as what it leads to, since a read follows it: a store
+/// whose groups or values are links has the keys a read finds. `within` holds
+/// the directories that `dir` lies in, itself last, with their links resolved.
+/// A link back to one of them is left out, as the keys under it would never
+/// end, and so is a link that leads nowhere, where a read finds no value.
+fn list_dir(dir: &Path, prefix: &str, within: &mut Vec<PathBuf>, keys: &mut Vec<String>) -> Result<()> {
+    for entry in std::fs::read_dir(dir).map_err(|e| at(dir, e))? {
+        let entry = entry.map_err(|e| at(dir, e))?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let path = entry.path();
+        let mut kind = entry.file_type().map_err(|e| at(&path, e))?;
+        // Only a link costs a second look, as any other entry says what it is.
+        let linked = kind.is_symlink();
+        if linked {
+            let Ok(to) = std::fs::metadata(&path) else { continue };
+            kind = to.file_type();
+        }
+        let key = format!("{prefix}{name}");
+        if kind.is_file() {
+            keys.push(key);
+        } else if kind.is_dir() {
+            let real = if linked {
+                let Ok(real) = std::fs::canonicalize(&path) else { continue };
+                real
+            } else {
+                within.last().map(|parent| parent.join(&name)).unwrap_or_default()
+            };
+            if within.contains(&real) {
+                continue;
+            }
+            within.push(real);
+            list_dir(&path, &format!("{key}/"), within, keys)?;
+            within.pop();
+        }
+    }
+    Ok(())
 }
 
 impl WritableStore for DirStore {
     fn set(&self, key: &str, value: &[u8]) -> Result<()> {
         let path = self.path(key)?;
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+            std::fs::create_dir_all(dir).map_err(|e| at(dir, e))?;
         }
-        std::fs::write(path, value)?;
+        std::fs::write(&path, value).map_err(|e| at(&path, e))?;
         self.evict_cached(key);
         Ok(())
     }
 
     fn erase(&self, key: &str) -> Result<()> {
         self.evict_cached(key);
-        match std::fs::remove_file(self.path(key)?) {
-            Err(e) if !matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Err(Error::Io(e)),
+        let path = self.path(key)?;
+        match std::fs::remove_file(&path) {
+            Err(e) if !absent(&e) => Err(at(&path, e)),
             _ => Ok(()),
         }
     }
@@ -357,6 +419,115 @@ mod tests {
         assert!(key_is_safe(".zarray"));
         for k in ["../x", "a/../b", "/abs", "a//b", "", "a/./b", "a\\b"] {
             assert!(!key_is_safe(k), "{k}");
+        }
+    }
+
+    /// Where a path may start with a drive, a key that names one would be
+    /// read in place of the store's root, so a colon is refused there. Other
+    /// systems keep such names, which are ordinary file names to them.
+    #[test]
+    fn a_key_with_a_drive_is_refused_where_paths_have_drives() {
+        for k in ["C:/Windows/win.ini", "c:x", "a/D:/b", "0/zarr.json:other"] {
+            assert!(!key_is_safe_on(k, true), "{k}");
+            assert!(key_is_safe_on(k, false), "{k}");
+        }
+        assert!(key_is_safe_on("0/c/1/2", true));
+        assert_eq!(key_is_safe("a:b/c"), !cfg!(windows));
+    }
+
+    /// A store, a group of it and a value may each be a link to where it is
+    /// kept, and are read through the link.
+    #[cfg(unix)]
+    #[test]
+    fn links_in_a_directory_are_followed() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!("petunia-zarr-store-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("kept/group")).unwrap();
+        std::fs::create_dir_all(dir.join("store")).unwrap();
+        std::fs::write(dir.join("kept/group/v"), b"0123456789").unwrap();
+        std::fs::write(dir.join("kept/value"), b"abc").unwrap();
+        symlink(dir.join("kept/group"), dir.join("store/group")).unwrap();
+        symlink("../kept/value", dir.join("store/value")).unwrap();
+        symlink(dir.join("store"), dir.join("alias")).unwrap();
+
+        let s = DirStore::new(dir.join("alias"));
+        let whole = (s.get("group/v"), s.get("value"), s.size("group/v"), s.size("value"));
+        let mut part = Vec::new();
+        let read = s.read("group/v", Some((3, 4)), &mut |b| {
+            part.extend_from_slice(b);
+            Ok(())
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(whole.0.unwrap().unwrap(), b"0123456789");
+        assert_eq!(whole.1.unwrap().unwrap(), b"abc");
+        assert_eq!((whole.2.unwrap(), whole.3.unwrap()), (Some(10), Some(3)));
+        assert!(read.unwrap());
+        assert_eq!(part, b"3456");
+    }
+
+    /// The keys of a store are those a read finds: a group or a value behind
+    /// a link is listed, so that a copy of the store holds it. A link back to
+    /// a directory it lies in, and one that leads nowhere, add no keys.
+    #[cfg(unix)]
+    #[test]
+    fn links_in_a_directory_are_listed() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!("petunia-zarr-store-list-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("kept/group/c")).unwrap();
+        std::fs::create_dir_all(dir.join("store/own")).unwrap();
+        std::fs::write(dir.join("kept/group/c/0"), b"0123456789").unwrap();
+        std::fs::write(dir.join("kept/value"), b"abc").unwrap();
+        std::fs::write(dir.join("store/own/v"), b"x").unwrap();
+        symlink(dir.join("kept/group"), dir.join("store/group")).unwrap();
+        symlink("../kept/value", dir.join("store/value")).unwrap();
+        symlink("..", dir.join("store/own/back")).unwrap();
+        symlink(dir.join("store"), dir.join("store/own/top")).unwrap();
+        symlink(dir.join("gone"), dir.join("store/gone")).unwrap();
+        symlink(dir.join("store"), dir.join("alias")).unwrap();
+
+        let listed = (DirStore::new(dir.join("store")).list(), DirStore::new(dir.join("alias")).list());
+        std::fs::remove_dir_all(&dir).unwrap();
+        let keys = ["group/c/0", "own/v", "value"].map(String::from).to_vec();
+        assert_eq!(listed.0.unwrap(), keys);
+        assert_eq!(listed.1.unwrap(), keys);
+    }
+
+    /// An error of the file system names the file or the directory it is of.
+    #[cfg(unix)]
+    #[test]
+    fn an_error_of_the_directory_names_the_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("petunia-zarr-store-errors-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("shut")).unwrap();
+        std::fs::write(dir.join("shut/v"), b"x").unwrap();
+        std::fs::write(dir.join("locked"), b"x").unwrap();
+        let s = DirStore::new(&dir);
+        let shut = |mode| {
+            std::fs::set_permissions(dir.join("shut"), std::fs::Permissions::from_mode(mode)).unwrap();
+            std::fs::set_permissions(dir.join("locked"), std::fs::Permissions::from_mode(mode & 0o600)).unwrap();
+        };
+        shut(0o000);
+        // A process that may read anything, as root's may, has no such error.
+        let errors = std::fs::read(dir.join("locked")).is_err().then(|| {
+            let said = |e: Error| e.to_string();
+            [
+                ("locked", said(s.get("locked").unwrap_err())),
+                ("shut", said(s.get("shut/v").unwrap_err())),
+                ("shut", said(s.size("shut/v").unwrap_err())),
+                ("shut", said(s.list().unwrap_err())),
+                ("shut", said(s.set("shut/w", b"x").unwrap_err())),
+                ("shut", said(s.erase("shut/v").unwrap_err())),
+            ]
+        });
+        shut(0o700);
+        std::fs::remove_dir_all(&dir).unwrap();
+        for (name, said) in errors.into_iter().flatten() {
+            assert!(said.contains(name), "{said}");
         }
     }
 

@@ -441,12 +441,22 @@ impl Ets {
     }
 
     /// Bytes an uncompressed tile of this container occupies.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidFormat`] for a tile size whose bytes no count holds,
+    /// and the errors of [`Ets::pixel_model`].
     pub fn raw_tile_bytes(&self) -> Result<usize> {
         let (sample, channels) = self.pixel_model()?;
-        Ok(self.tile_width as usize
-            * self.tile_height as usize
-            * channels as usize
-            * sample.bytes())
+        (self.tile_width as usize)
+            .checked_mul(self.tile_height as usize)
+            .and_then(|n| n.checked_mul(channels as usize * sample.bytes()))
+            .ok_or_else(|| {
+                Error::InvalidFormat(format!(
+                    "VSI: .ets declares a {}x{} tile of {channels} channels",
+                    self.tile_width, self.tile_height
+                ))
+            })
     }
 
     pub fn source(&self) -> &Arc<dyn Source> {
@@ -477,9 +487,58 @@ pub fn level_size(base: (u32, u32), level: usize) -> (u32, u32) {
     (base.0 >> shift, base.1 >> shift)
 }
 
+/// The bytes of a container of `tiles` side by side on level 0, each of
+/// `tile` pixels, with the pixel type, channel count and compression given.
+#[cfg(test)]
+pub(crate) fn container(tile: (u32, u32), pixel_type: u32, channels: u32, compression: u32, tiles: &[&[u8]]) -> Vec<u8> {
+    let mut b = vec![0u8; HEADER_LEN];
+    let put = |b: &mut [u8], at: usize, v: u32| b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    b[..4].copy_from_slice(&SIS_MAGIC);
+    b[0x40..0x44].copy_from_slice(&ETS_MAGIC);
+    put(&mut b, 0x0C, 3);
+    put(&mut b, 0x28, tiles.len() as u32);
+    put(&mut b, 0x48, pixel_type);
+    put(&mut b, 0x4C, channels);
+    put(&mut b, 0x50, compression);
+    put(&mut b, 0x5C, tile.0);
+    put(&mut b, 0x60, tile.1);
+    let mut records = Vec::new();
+    for (x, bytes) in tiles.iter().enumerate() {
+        // Three coordinates, then where the tile is and how long.
+        for v in [3, x as u32, 0, 0] {
+            records.extend_from_slice(&v.to_le_bytes());
+        }
+        records.extend_from_slice(&(b.len() as u64).to_le_bytes());
+        records.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        records.extend_from_slice(&[0; 4]);
+        b.extend_from_slice(bytes);
+    }
+    let index = b.len() as u64;
+    b[0x20..0x28].copy_from_slice(&index.to_le_bytes());
+    b.extend_from_slice(&records);
+    b
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn open(bytes: Vec<u8>) -> Ets {
+        Ets::open(Arc::new(petunia_core::MemSource::new(bytes))).unwrap()
+    }
+
+    /// A raw tile is as many bytes as its samples. A tile size whose bytes
+    /// no count holds is an error, where the product cut short would pass
+    /// for a tile of that many bytes.
+    #[test]
+    fn a_raw_tile_too_large_to_count_is_an_error() {
+        let small = open(container((512, 256), PIXEL_U16, 3, COMPRESSION_RAW, &[&[]]));
+        assert_eq!(small.raw_tile_bytes().unwrap(), 512 * 256 * 3 * 2);
+        // 2^31 by 2^31 pixels of four 16-bit samples: 2^65 bytes.
+        let huge = open(container((1 << 31, 1 << 31), PIXEL_U16, 4, COMPRESSION_RAW, &[&[]]));
+        let e = huge.raw_tile_bytes().unwrap_err().to_string();
+        assert!(e.contains("2147483648x2147483648"), "{e}");
+    }
 
     /// The three (base, levels, coarsest) triples the corpus states, and which
     /// `level_size` has to reproduce.

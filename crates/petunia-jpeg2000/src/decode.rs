@@ -57,7 +57,7 @@ use crate::error::{DecodeError, Result};
 use crate::geometry::{self, Orientation};
 use crate::overrides::{TileOverrides, check_supported, scan_tilepart_overrides};
 use crate::packet_walk::{
-    BandState, BlockEntry, ComponentState, PackProgEntry, PrecinctBandState, PrecinctState, ResolutionState,
+    BandState, ComponentState, PackProgEntry, PrecinctBandState, PrecinctState, ResolutionState,
     decode_all_packets, sub_progressions,
 };
 use crate::precinct;
@@ -647,6 +647,16 @@ pub fn decode_any(bytes: &[u8]) -> Result<Image> {
     }
 }
 
+/// Refuse a tile whose data is 4 GiB or more: the bytes of a code-block's
+/// segments are kept as 32-bit offsets into it. A tile-part is under 4 GiB by
+/// its 32-bit length, and only the parts of one tile together can pass it.
+fn offsets_fit(body: usize) -> Result<()> {
+    if u32::try_from(body).is_err() {
+        return Err(DecodeError::Unsupported(format!("a tile of {body} bytes of data, where under 4 GiB are read")));
+    }
+    Ok(())
+}
+
 fn num_tiles_x(siz: &codestream::SizSegment) -> u32 {
     (siz.xsiz - siz.xtosiz).div_ceil(siz.xtsiz)
 }
@@ -686,8 +696,9 @@ fn decode_tile<'b>(
     lazy_body: Option<&'b [u8]>,
     part: bool,
 ) -> Result<(bool, Vec<dwt::LevelRows53<'b>>, Vec<Vec<f32>>)> {
+    // A segment's bytes are kept as 32-bit offsets into the body.
+    offsets_fit(body.len())?;
     let nl = cod.num_decomposition_levels as u32;
-    let num_res = nl + 1;
 
     // Per-component coding-style overrides from COC. Precinct
     // geometry, code-block dims, and (later) style bits are taken
@@ -716,16 +727,25 @@ fn decode_tile<'b>(
     // (e.g. p0_07 tile 0: part 0 POC R[0,3), part 1 POC R[0,4) - the
     // union partitions into R[0,3) for part 0 and R[3,4) for part 1).
     let pocs = tile_overrides.map(|o| &o.poc).filter(|p| !p.is_empty()).unwrap_or(&header.poc);
-    let subs = sub_progressions(pocs, cod.progression_order, cod.num_layers as usize, num_res as usize, ncomp);
+    // The coding style of component `c_idx`, where it has one of its own: the
+    // tile-part's before the main header's.
+    let coc_of = |c_idx: usize| {
+        let tp_coc = tile_overrides.and_then(|o| o.coc.get(&(c_idx as u16)));
+        tp_coc.or(header.coc.get(&(c_idx as u16)))
+    };
+    // The packets run over as many resolutions as the component of the most
+    // decomposition levels has (T.800 B.12.1, where the loops end at the
+    // largest NL of the tile's components), which a COC can raise above
+    // the COD's.
+    let most_res = (0..ncomp).map(|c| coc_of(c).map_or(nl, |c| u32::from(c.num_decomposition_levels)) + 1).max().unwrap_or(nl + 1);
+    let subs = sub_progressions(pocs, cod.progression_order, cod.num_layers as usize, most_res as usize, ncomp);
     // The bytes the packet headers are read from, and the precincts that have
     // packets there.
     let header_bytes = ppm_hdr.unwrap_or(body).len();
     let mut precincts_read = 0u64;
     let mut per_component: Vec<ComponentState> = Vec::with_capacity(ncomp);
     for c_idx in 0..ncomp {
-        let tp_coc = tile_overrides.and_then(|o| o.coc.get(&(c_idx as u16)));
-        let main_coc = header.coc.get(&(c_idx as u16));
-        let comp_coc = tp_coc.or(main_coc);
+        let comp_coc = coc_of(c_idx);
         // Per-component NL and transform. COC's SPcoc may override
         // either. p0_05 exercises both: comp 1 has NL=3 (half the tile
         // default of 6) and comp 3 uses 5-3 reversible while the tile
@@ -775,27 +795,28 @@ fn decode_tile<'b>(
                     });
                 }
             }
-            // Build per-band state (full-band code-block grid and
-            // flat state arrays).
+            // Build per-band state (the full-band code-block grid). The
+            // number of blocks is the header's word, so the state of a
+            // band's blocks, like the tag trees of a precinct below, is made
+            // by the first packet with data to reach it.
             let mut bands: Vec<BandState> = Vec::with_capacity(subbands.len());
             for o in subbands {
                 let sb_box = geometry::subband_box(ctb, comp_nl, r, *o);
                 let (nbx_total, nby_total) =
                     precinct::band_codeblock_grid(sb_box, prec.cblk_x_exp, prec.cblk_y_exp);
-                let total_blocks = (nbx_total * nby_total) as usize;
                 bands.push(BandState {
                     orientation: *o,
                     sb_box,
                     nbx_total,
                     nby_total,
-                    blocks: vec![BlockEntry::default(); total_blocks],
+                    blocks: Vec::new(),
                     // Made for the blocks to be written into when the tile's
                     // blocks are decoded together; a band decoded a row of
                     // blocks at a time never has one.
                     coeffs: Vec::new(),
                 });
             }
-            // Build per-precinct per-band sub-grids + tag trees.
+            // Build per-precinct per-band sub-grids.
             let total_precincts = (prec.pw * prec.ph) as usize;
             let mut precincts: Vec<PrecinctState> = Vec::with_capacity(total_precincts);
             for pidx in 0..total_precincts as u32 {
@@ -804,15 +825,13 @@ fn decode_tile<'b>(
                 let mut prec_bands: smallvec::SmallVec<[PrecinctBandState; 3]> = smallvec::SmallVec::new();
                 for band in &bands {
                     let ext = precinct::precinct_band_extent(prec, px, py, band.sb_box);
-                    let inclusion_tree = TagTree::new(ext.cw.max(1), ext.ch.max(1));
-                    let zerobp_tree = TagTree::new(ext.cw.max(1), ext.ch.max(1));
                     prec_bands.push(PrecinctBandState {
                         cblk_bx_start: ext.cblk_bx_start,
                         cblk_by_start: ext.cblk_by_start,
                         cw: ext.cw,
                         ch: ext.ch,
-                        inclusion_tree,
-                        zerobp_tree,
+                        inclusion_tree: TagTree::default(),
+                        zerobp_tree: TagTree::default(),
                     });
                 }
                 precincts.push(PrecinctState { bands: prec_bands });

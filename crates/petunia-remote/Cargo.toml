@@ -40,9 +40,15 @@ opendal = { version = "0.56.0", features = [
 ] }
 
 # The storage layer's own HTTP client, named here only to build one that
-# sends a `User-Agent` and to ask whether a metadata service is there. Same
-# version and features as the storage layer's, so the build resolves one copy.
+# sends a `User-Agent`, to say which redirects it follows, and to ask whether
+# a metadata service is there. Same version and features as the storage
+# layer's, so the build resolves one copy.
 reqwest = { version = "0.13", default-features = false }
+
+# The request and response types of the storage layer's HTTP client, named
+# to hand it one that sends a URL's query with every request. Already in the
+# graph, as the storage layer and its client are built on it.
+http = "1"
 
 # Drives the async core of `opendal::blocking::Operator`.
 tokio = { version = "1", features = ["rt-multi-thread"] }

@@ -168,6 +168,13 @@ impl Pyramid {
         let level_0_image_concat: u32 = 1u32 << exp0;
         let overlap_x0 = s0.overlap_x.unwrap_or(0.0) * f64::from(level_0_image_concat);
         let overlap_y0 = s0.overlap_y.unwrap_or(0.0) * f64::from(level_0_image_concat);
+        // An overlap that is no number compares as neither too large nor too
+        // small, so the estimate below would let it by.
+        for (key, overlap) in [("OVERLAP_X", overlap_x0), ("OVERLAP_Y", overlap_y0)] {
+            if !overlap.is_finite() {
+                return Err(Error::InvalidFormat(format!("MIRAX [{}] {key} is not a finite number", s0.section)));
+            }
+        }
 
         // A file may state billions of images, and the extent below adds them
         // up one by one, so a size past what a level can have is refused from
@@ -341,21 +348,168 @@ fn bgr_to_rgb(bgr: u32) -> u32 {
 ///
 /// For `images = 352, divisions = 4, image_w = 340, overlap = 120`
 /// this yields `109_240`, the level-0 width of the CMU-1 test slide.
+///
+/// The sum is the one that adding the sub-tiles up from the first to the
+/// last comes to, each addition rounded as a 64-bit float rounds it, since an
+/// overlap may be a fraction that no float holds. A manifest may state
+/// billions of sub-tiles, so they are not added one at a time. See
+/// [`exact_sum`] and [`accumulate`].
 fn base_extent(images: u32, divisions: u32, image_w: f64, overlap: f64) -> i64 {
     if divisions == 0 || images == 0 {
         return 0;
     }
-    let last = images - 1;
-    let mut total: f64 = 0.0;
-    for i in 0..images {
-        let on_boundary = (i % divisions) == divisions - 1;
-        if !on_boundary || i == last {
-            total += image_w;
+    // Every frame but the last ends in a sub-tile that loses the overlap,
+    // after `divisions - 1` whole ones. The sub-tiles after the last of
+    // those are whole.
+    let frames = (images - 1) / divisions;
+    let rest = images - frames * divisions;
+    let narrow = image_w - overlap;
+    let whole = frames * (divisions - 1) + rest;
+    let total = exact_sum(image_w, whole, narrow, frames).unwrap_or_else(|| {
+        let total = accumulate(0.0, image_w, divisions - 1, narrow, u64::from(frames));
+        accumulate(total, 0.0, 0, image_w, u64::from(rest))
+    });
+    total as i64
+}
+
+/// What adding `a` up `a_count` times and `b` up `b_count` times comes to,
+/// one at a time and in any order, where no addition on the way rounds, or
+/// `None` where one may.
+///
+/// Where both are whole multiples of one power of two, so is every sum on the
+/// way. A 64-bit float holds each such multiple up to 2^53 of them, so the
+/// additions are exact while the largest sum stays within that, and the
+/// products are the same number. An overlap of whole pixels at the base
+/// level, or of halves of them down the levels, is such a multiple.
+fn exact_sum(a: f64, a_count: u32, b: f64, b_count: u32) -> Option<f64> {
+    let scale = (0..=52).map(|bits| (1u64 << bits) as f64).find(|scale| (a * scale).fract() == 0.0 && (b * scale).fract() == 0.0)?;
+    let (a_count, b_count) = (f64::from(a_count), f64::from(b_count));
+    // Half of what a float holds, which leaves room for this estimate's own
+    // rounding.
+    let largest = (a_count * a.abs() + b_count * b.abs()) * scale;
+    (largest <= (1u64 << 52) as f64).then_some(a_count * a + b_count * b)
+}
+
+/// `total` after `rounds` rounds of adding `step` to it `run` times and then
+/// `last` once, each addition rounded as it is when made alone.
+///
+/// # How rounds are skipped
+///
+/// The floats between one power of two and the next are evenly spaced. While
+/// a sum stays among them, an addition moves it a whole number of spaces, the
+/// nearest to what is added. That number is the same every time, except that
+/// an addend that ends exactly half a space on moves to the even neighbour.
+/// The sum is even from then on, so the next round moves as that one did.
+///
+/// So once two rounds in a row have stayed between the same two powers of
+/// two, the second one tells what every later round adds, at its peak and at
+/// its end, for as long as both stay there, and [`skip`] takes those rounds
+/// in one step.
+///
+/// # Rounds that cross a power of two
+///
+/// A round that crosses a power of two is added up as written. A sum mostly
+/// crosses one and moves on. An overlap within a hair of the whole frame
+/// keeps it going up and down across the same one, round after round, for as
+/// long as the manifest says, and those rounds are all added up. Looking at
+/// each of them for a way to skip would cost more than adding it. A run of
+/// crossing rounds is therefore followed by as many additions again that are
+/// not looked at, which keeps the looks a small share of the work.
+fn accumulate(mut total: f64, step: f64, run: u32, last: f64, mut rounds: u64) -> f64 {
+    let round = u64::from(run) + 1;
+    // Whether the round before stayed between two powers of two.
+    let mut steady = false;
+    // The additions made one at a time since a round last stayed between
+    // two powers of two.
+    let mut crossing = 0u64;
+    while rounds > 0 {
+        let start = total;
+        let peak = match run {
+            0 => start,
+            // Finding how many rounds to skip takes a search of up to
+            // `PROBES` probes, so a run no longer than that is added up.
+            1..=PROBES => (0..run).fold(start, |sum, _| sum + step),
+            _ => accumulate(start, 0.0, 0, step, u64::from(run)),
+        };
+        total = peak + last;
+        rounds -= 1;
+        let (from, top, to) = (start.to_bits(), peak.to_bits(), total.to_bits());
+        // A round that changes nothing changes nothing the next time.
+        if to == from {
+            break;
+        }
+        // Three floats lie between the same two powers of two where their
+        // sign and exponent are the same, and the run rises or falls all
+        // the way, so its ends bound it.
+        let within = ((from ^ top) | (top ^ to)) >> MANTISSA_BITS == 0;
+        if !within {
+            crossing = crossing.saturating_add(if run <= PROBES { round } else { 1 });
+            let blind = (crossing / round).min(rounds);
+            // One loop over the additions of all those rounds, which has
+            // nothing to wait for but the sum before.
+            let mut left = run;
+            for _ in 0..blind * round {
+                let (addend, next) = if left == 0 { (last, run) } else { (step, left - 1) };
+                total += addend;
+                left = next;
+            }
+            rounds -= blind;
+            crossing = crossing.saturating_add(blind.saturating_mul(round));
         } else {
-            total += image_w - overlap;
+            crossing = 0;
+            if steady && rounds > 0 && start.is_normal() {
+                let skipped;
+                (total, skipped) = skip(from, top, to, rounds);
+                rounds -= skipped;
+            }
+        }
+        steady = within;
+    }
+    total
+}
+
+/// The bits of a float that count its spaces above the power of two below
+/// it, and the mask of them.
+const MANTISSA_BITS: u32 = 52;
+const MANTISSA: u64 = (1 << MANTISSA_BITS) - 1;
+
+/// The most probes the search in [`skip`] makes, one for each bit of a count
+/// of rounds.
+const PROBES: u32 = u64::BITS;
+
+/// The sum after as many of the next `rounds` rounds as stay between the
+/// powers of two the last one did, and how many those are. The last round
+/// went from the bits `from` up or down to `top` and ended at `to`, all three
+/// between the same two powers, as the round before it did.
+///
+/// It is kept out of the loop of [`accumulate`] and hands a float back, so
+/// that the loop's sum stays in a float register from one round to the next.
+#[cold]
+#[inline(never)]
+fn skip(from: u64, top: u64, to: u64, rounds: u64) -> (f64, u64) {
+    // How many spaces each lies from zero, how far a round rises or falls on
+    // its way, and how far on it ends.
+    let spaces = |bits: u64| i128::from(bits & MANTISSA | 1 << MANTISSA_BITS);
+    let (rise, net, end) = (spaces(top) - spaces(from), spaces(to) - spaces(from), spaces(to));
+    // A sum that lands on the power of two itself may have come from below
+    // it, where the floats lie closer, so it is not foretold.
+    let inside = |at: i128| (1 << MANTISSA_BITS) < at && at < (2 << MANTISSA_BITS);
+    // Whether the next `n` rounds stay inside, which the first and the last
+    // of them tell, since each moves as far as the others.
+    let stays = |n: u64| {
+        let far = end + i128::from(n - 1) * net;
+        [end + rise, end + net, far + rise, far + net].into_iter().all(inside)
+    };
+    let (mut most, mut past) = (0, rounds);
+    while most < past {
+        let n = most + (past - most).div_ceil(2);
+        if stays(n) {
+            most = n;
+        } else {
+            past = n - 1;
         }
     }
-    total as i64
+    (f64::from_bits(to & !MANTISSA | (end + i128::from(most) * net) as u64 & MANTISSA), most)
 }
 
 #[cfg(test)]
@@ -427,6 +581,211 @@ mod tests {
             let why = pyramid(down, height, 0).unwrap_err().to_string();
             assert!(why.contains(&format!("IMAGENUMBER_Y={down}")), "{why}");
         }
+    }
+
+    /// An overlap that is no number is refused by name, whatever the number of
+    /// images. One camera frame has no overlap to sum, and opened with it.
+    #[test]
+    fn an_overlap_that_is_no_number_is_refused() {
+        let pyramid = |across: u32, overlap: &str| {
+            let ini = format!(
+                "[GENERAL]\nIMAGENUMBER_X = {across}\nIMAGENUMBER_Y = 4\nCameraImageDivisionsPerSide = 4\n\
+                 [HIERARCHICAL]\nINDEXFILE = Index.dat\nPAGEELEMENTCOUNT = 128\nHIER_COUNT = 1\n\
+                 NONHIER_COUNT = 0\nHIER_0_NAME = Slide zoom level\nHIER_0_COUNT = 1\n\
+                 HIER_0_SECTION = LAYER_0_SECTION\nHIER_0_VAL_0_SECTION = LAYER_0_LEVEL_0_SECTION\n\
+                 [DATAFILE]\nFILE_COUNT = 1\nFILE_0 = Data0000.dat\n\
+                 [LAYER_0_LEVEL_0_SECTION]\nDIGITIZER_WIDTH = 256\nDIGITIZER_HEIGHT = 256\n\
+                 OVERLAP_X = {overlap}\nIMAGE_FORMAT = JPEG\nIMAGE_CONCAT_FACTOR = 0\n"
+            );
+            Pyramid::from_manifest(&crate::manifest::parse(&ini).expect("parse"))
+        };
+        assert_eq!(pyramid(8, "16").unwrap().levels[0].width, 8 * 256 - 16);
+        for across in [4, 8] {
+            for overlap in ["NaN", "inf", "-inf"] {
+                let why = pyramid(across, overlap).unwrap_err().to_string();
+                assert!(why.contains("OVERLAP_X"), "{across} images, {overlap}: {why}");
+            }
+        }
+    }
+
+    /// What the sub-tiles of an axis come to when added up one at a time,
+    /// which is what [`base_extent`] stands for.
+    fn one_by_one(images: u32, divisions: u32, image_w: f64, overlap: f64) -> f64 {
+        let mut total = 0.0;
+        for i in 0..images {
+            let on_boundary = (i % divisions) == divisions - 1;
+            total += if !on_boundary || i + 1 == images { image_w } else { image_w - overlap };
+        }
+        total
+    }
+
+    /// `total` after `rounds` rounds of `run` additions of `step` and one of
+    /// `last`, each made alone.
+    fn round_by_round(mut total: f64, step: f64, run: u32, last: f64, rounds: u64) -> f64 {
+        for _ in 0..rounds {
+            for _ in 0..run {
+                total += step;
+            }
+            total += last;
+        }
+        total
+    }
+
+    /// Numbers that look drawn by chance and are the same on every run.
+    struct Dice(u64);
+
+    impl Dice {
+        fn roll(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        /// A number below `n`.
+        fn below(&mut self, n: u64) -> u64 {
+            self.roll() % n
+        }
+
+        /// A fraction from 0 up to 1.
+        fn fraction(&mut self) -> f64 {
+            (self.roll() >> 11) as f64 / (1u64 << 53) as f64
+        }
+    }
+
+    /// An extent is what its sub-tiles add up to one at a time, to the last
+    /// bit, whether the overlap is whole pixels, a binary fraction, a decimal
+    /// one that no float holds, negative, more than a sub-tile, or within a
+    /// hair of the whole frame, where the sum rises and falls across the
+    /// same powers of two round after round.
+    #[test]
+    fn an_extent_is_what_adding_its_sub_tiles_up_comes_to() {
+        let mut dice = Dice(0x9E37_79B9_7F4A_7C15);
+        for case in 0..6000 {
+            let divisions = 1 + dice.below(12) as u32;
+            let images = 1 + dice.below(if case % 50 == 0 { 200_000 } else { 3000 }) as u32;
+            let image = 1 + dice.below(700) as u32;
+            let (image_w, frame) = (f64::from(image), f64::from(image * divisions));
+            let hair = [1e-3, 1e-7, 1e-10, 1.0 / (1u64 << 40) as f64, frame * f64::EPSILON][dice.below(5) as usize];
+            let overlap = match case % 8 {
+                0 => dice.below(2 * u64::from(image * divisions) + 1) as f64,
+                1 => dice.below(4096) as f64 / (1u64 << dice.below(11)) as f64,
+                2 => dice.below(3000) as f64 / [10.0, 100.0, 1000.0][dice.below(3) as usize],
+                3 => (3.0 * dice.fraction() - 1.0) * frame,
+                4 => frame - hair,
+                5 => frame + hair,
+                6 => image_w - hair,
+                _ => -dice.fraction() * image_w,
+            };
+            let want = one_by_one(images, divisions, image_w, overlap);
+            let what = format!("{images} images of {image_w} px, {divisions} to a frame, overlap {overlap:?}");
+            assert_eq!(base_extent(images, divisions, image_w, overlap), want as i64, "{what}");
+            // Both ways of summing agree with it, where the exact one
+            // answers at all.
+            let (frames, narrow) = ((images - 1) / divisions, image_w - overlap);
+            let rest = images - frames * divisions;
+            let skipped = accumulate(accumulate(0.0, image_w, divisions - 1, narrow, u64::from(frames)), 0.0, 0, image_w, u64::from(rest));
+            assert_eq!(skipped.to_bits(), want.to_bits(), "{what}: {skipped:?} for {want:?}");
+            if let Some(exact) = exact_sum(image_w, frames * (divisions - 1) + rest, narrow, frames) {
+                assert_eq!(exact.to_bits(), want.to_bits(), "{what}: {exact:?} for {want:?}");
+            }
+        }
+    }
+
+    /// Whole-pixel overlaps and their halves down the levels, which are what
+    /// scanners write, are summed exactly, with no addition made.
+    #[test]
+    fn overlaps_of_binary_fractions_are_summed_exactly() {
+        for (image, overlap) in [(340.0, 120.0), (338.0, 140.0), (347.0, 96.0), (340.0, 7.5 * 16.0), (256.0, 0.0), (254.0, 0.2734375)] {
+            for images in [1, 4, 352, 976, 100_000] {
+                let frames = (images - 1) / 4;
+                assert!(exact_sum(image, images - frames, image - overlap, frames).is_some(), "{images} of {image}, overlap {overlap}");
+            }
+        }
+        // A sum past what a float counts exactly is not, and nor is a
+        // fraction that no float holds.
+        assert_eq!(exact_sum(3.0, 1 << 31, 1.0, 1 << 31), Some((1u64 << 33) as f64));
+        assert_eq!(exact_sum((1u64 << 40) as f64, 1 << 20, 1.0, 1), None);
+        assert_eq!(exact_sum(340.0, 3, 340.0 - 0.1, 1), None);
+    }
+
+    /// Rounds are skipped to the same bits that adding them up comes to,
+    /// for steps of any size and sign, for sums that fall through zero, and
+    /// for steps that end exactly half a space between two floats, where an
+    /// addition rounds to the even one.
+    #[test]
+    fn skipped_rounds_come_to_what_adding_them_up_does() {
+        let mut dice = Dice(0x2545_F491_4F6C_DD1D);
+        for case in 0..900 {
+            let signed = |x: f64, dice: &mut Dice| if dice.below(3) == 0 { -x } else { x };
+            // A power of two for the sum to start near, and steps of whole
+            // or half spaces of the floats there, or of any size.
+            let power = dice.below(60) as i32 - 20;
+            let space = 2f64.powi(power - 52);
+            let step_of = |dice: &mut Dice| match dice.below(4) {
+                0 => (2 * dice.below(1 << 20) + 1) as f64 * space / 2.0,
+                1 => dice.below(1 << 12) as f64 * space,
+                2 => dice.fraction() * 2f64.powi(power - dice.below(30) as i32),
+                _ => dice.fraction() * 2f64.powi(power - 45 + dice.below(8) as i32),
+            };
+            let (step, last) = (signed(step_of(&mut dice), &mut dice), signed(step_of(&mut dice), &mut dice));
+            let start = signed((0.25 + 3.0 * dice.fraction()) * 2f64.powi(power), &mut dice);
+            let start = if case % 7 == 0 { 0.0 } else { start };
+            let run = [0, 0, 1, 2, 3, 7, 64, 65, 200][dice.below(9) as usize];
+            let rounds = 1 + dice.below(400_000 / (u64::from(run) + 1));
+            let want = round_by_round(start, step, run, last, rounds);
+            let got = accumulate(start, step, run, last, rounds);
+            assert_eq!(got.to_bits(), want.to_bits(), "from {start:?}, {rounds} rounds of {run} x {step:?} and {last:?}: {got:?} for {want:?}");
+        }
+        // A sum that falls onto a power of two itself comes from a little
+        // below it, where the floats lie half as far apart, so it lands on
+        // one of those, and one that rises onto the next power lands there.
+        let space = f64::EPSILON;
+        for (start, last) in [
+            (1.0 + 3000.0 * space, -3.4 * space),
+            (1.0 + 3000.0 * space, -3.25 * space),
+            (1.0 + 3000.0 * space, -3.5 * space),
+            (1.0 + 3000.0 * space, -3.0 * space),
+            (-1.0 - 3000.0 * space, 3.4 * space),
+            (2.0 - 3000.0 * space, 3.4 * space),
+            (2.0 - 3000.0 * space, 3.0 * space),
+        ] {
+            for rounds in 997..=1003 {
+                let (want, got) = (round_by_round(start, 0.0, 0, last, rounds), accumulate(start, 0.0, 0, last, rounds));
+                assert_eq!(got.to_bits(), want.to_bits(), "from {start:?}, {rounds} rounds of {last:?}: {got:?} for {want:?}");
+            }
+        }
+    }
+
+    /// A manifest may state billions of sub-tiles, and their extent is still
+    /// what adding them up one at a time comes to, which for an overlap that
+    /// no float holds is not what multiplying comes to. The sums were added
+    /// up once, and are not again here, where they would take minutes.
+    #[test]
+    fn billions_of_sub_tiles_are_not_added_one_at_a_time() {
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for (images, divisions, image_w, overlap, want) in [
+                (4_000_000_000u32, 2, 1.0, 0.1, 3_800_000_127i64),
+                (u32::MAX, 1, 1.0, 0.0, 4_294_967_295),
+                (4_000_000_000, 3, 1.0, 0.3, 3_599_999_924),
+                (1_000_000_000, 7, 4.0, 2.9999999, 3_571_428_578),
+                (3_000_000_000, 1, 1.0, 0.0000001, 2_999_999_878),
+                (2_000_000_000, 2, 2.0, 0.7, 3_300_000_045),
+                (4_000_000_000, 4, 1.0, 3.3, 700_000_007),
+                (4_000_000_000, 2, 1.0, 1.999, 2_000_001),
+                (4_000_000_000, 1_000_000, 1.0, 0.1, 3_999_999_600),
+                (4_000_000_000, 2, 1.0, 2.5, -999_999_997),
+                (4_000_000_000, 4_000_000_000, 1.0, 0.5, 4_000_000_000),
+                (3_000_000_000, 2, 1.0, -0.1, 3_149_999_914),
+                (4_000_000_000, 2, 1.0, 0.5, 3_000_000_000),
+                (123_456_789, 4, 34.0, 12.3, 3_817_901_200),
+            ] {
+                assert_eq!(base_extent(images, divisions, image_w, overlap), want, "{images} images, overlap {overlap}");
+            }
+            done.send(()).expect("the test waits");
+        });
+        wait.recv_timeout(std::time::Duration::from_secs(60)).expect("the extents were added up one sub-tile at a time, or one was wrong");
     }
 
     #[test]

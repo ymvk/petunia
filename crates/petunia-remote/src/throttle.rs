@@ -17,7 +17,7 @@
 //! queue for a narrower window, the rate falls to what the server takes, and
 //! it climbs back as the server allows.
 
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 /// The shared window, behind one lock.
 pub(crate) struct Throttle {
@@ -43,6 +43,13 @@ pub(crate) struct Slot {
 }
 
 impl Throttle {
+    /// The window, whatever a thread that panicked with it did. Every change
+    /// under the lock is whole, and a place is given back in a `drop`, where
+    /// a second panic would end the process.
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// A window of `max` requests, which it starts at and never exceeds.
     pub(crate) fn new(max: usize) -> Arc<Throttle> {
         let max = max.max(1);
@@ -55,9 +62,9 @@ impl Throttle {
 
     /// Wait for a place in the window.
     pub(crate) fn acquire(self: &Arc<Self>) -> Slot {
-        let mut state = self.state.lock().expect("throttle poisoned");
+        let mut state = self.state();
         while state.in_flight >= state.window {
-            state = self.freed.wait(state).expect("throttle poisoned");
+            state = self.freed.wait(state).unwrap_or_else(PoisonError::into_inner);
         }
         state.in_flight += 1;
         Slot { throttle: Arc::clone(self), generation: state.generation }
@@ -66,7 +73,7 @@ impl Throttle {
     /// A place in the window if one is free now, for a request that may be
     /// skipped instead of waiting.
     pub(crate) fn try_acquire(self: &Arc<Self>) -> Option<Slot> {
-        let mut state = self.state.lock().expect("throttle poisoned");
+        let mut state = self.state();
         if state.in_flight >= state.window {
             return None;
         }
@@ -77,7 +84,7 @@ impl Throttle {
     /// The current window.
     #[cfg(test)]
     fn window(&self) -> usize {
-        self.state.lock().expect("throttle poisoned").window
+        self.state().window
     }
 }
 
@@ -85,7 +92,7 @@ impl Slot {
     /// The server answered this request.
     pub(crate) fn served(self) {
         let throttle = &self.throttle;
-        let mut state = throttle.state.lock().expect("throttle poisoned");
+        let mut state = throttle.state();
         state.served += 1;
         if state.served >= state.window && state.window < throttle.max {
             state.window += 1;
@@ -96,7 +103,7 @@ impl Slot {
 
     /// The server refused this request as more than it would take.
     pub(crate) fn refused(self) {
-        let mut state = self.throttle.state.lock().expect("throttle poisoned");
+        let mut state = self.throttle.state();
         if self.generation == state.generation {
             state.window = (state.window / 2).max(1);
             state.served = 0;
@@ -107,8 +114,8 @@ impl Slot {
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let mut state = self.throttle.state.lock().expect("throttle poisoned");
-        state.in_flight -= 1;
+        let mut state = self.throttle.state();
+        state.in_flight = state.in_flight.saturating_sub(1);
         self.throttle.freed.notify_one();
     }
 }
@@ -169,5 +176,28 @@ mod tests {
         assert!(!waiter.is_finished(), "the window is full");
         drop(held);
         waiter.join().unwrap();
+    }
+
+    /// A thread that panics with the window locked takes no request after it
+    /// down with it, and none of the places it had given out is lost.
+    #[test]
+    fn the_window_outlives_a_thread_that_panicked_with_it() {
+        let throttle = Throttle::new(2);
+        let held = throttle.acquire();
+        let panicked = {
+            let throttle = Arc::clone(&throttle);
+            std::thread::spawn(move || {
+                let _state = throttle.state.lock().unwrap();
+                panic!("with the window locked");
+            })
+        };
+        assert!(panicked.join().is_err());
+        assert!(throttle.state.is_poisoned());
+        let second = throttle.acquire();
+        assert!(throttle.try_acquire().is_none(), "the window is still two");
+        second.served();
+        held.refused();
+        assert_eq!(throttle.window(), 1);
+        assert!(throttle.try_acquire().is_some());
     }
 }

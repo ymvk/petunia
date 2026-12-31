@@ -617,6 +617,11 @@ pub(crate) fn parse_cod(seg: &[u8], pos: usize) -> Result<CodSegment> {
     let scod = seg[0];
     let progression_order = seg[1];
     let num_layers = u16::from_be_bytes([seg[2], seg[3]]);
+    // A tile has from 1 to 65,535 layers (T.800 Table A.14). With none it
+    // would have no packets, and so nothing to hold against its size.
+    if num_layers == 0 {
+        return Err(DecodeError::OutOfRange("a COD of no layers".into()));
+    }
     let mct = seg[4];
     let num_decomposition_levels = seg[5];
     let code_block_width_exp = seg[6];

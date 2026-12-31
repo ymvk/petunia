@@ -218,16 +218,22 @@ fn decode_preview(bytes: &[u8], p: &Preview) -> Result<Array> {
                 .checked_mul(p.height as usize)
                 .and_then(|n| n.checked_mul(channels as usize * sample_type.bytes()))
                 .ok_or_else(|| Error::InvalidFormat(format!("VSI: a {}x{} preview", p.width, p.height)))?;
-            // The header may claim any size, and the strips hold no more than
-            // the file.
-            let mut data = Vec::with_capacity(want.min(bytes.len()));
-            for &(off, len) in &p.strips {
+            // The header may claim any size. Its samples are bytes of the
+            // file, so an image of more bytes than the file is not whole,
+            // however often its strips name the same ones.
+            if want > bytes.len() {
+                return Err(Error::InvalidFormat(format!(
+                    "VSI: uncompressed preview needs {want} bytes, in a .vsi of {}",
+                    bytes.len()
+                )));
+            }
+            let mut data = Vec::with_capacity(want);
+            for &strip in &p.strips {
                 if data.len() >= want {
                     break;
                 }
-                let (off, len) = (off as usize, len as usize);
-                let end = off.saturating_add(len).min(bytes.len());
-                data.extend_from_slice(bytes.get(off..end).unwrap_or(&[]));
+                let strip = strip_bytes(bytes, strip)?;
+                data.extend_from_slice(&strip[..strip.len().min(want - data.len())]);
             }
             if data.len() < want {
                 return Err(Error::InvalidFormat(format!(
@@ -252,17 +258,26 @@ fn decode_preview(bytes: &[u8], p: &Preview) -> Result<Array> {
                     p.strips.len()
                 )));
             }
-            let (off, len) = (p.strips[0].0 as usize, p.strips[0].1 as usize);
-            let end = off.saturating_add(len).min(bytes.len());
-            let raw = bytes.get(off..end).ok_or_else(|| {
-                Error::InvalidFormat("VSI: preview strip runs past the .vsi".into())
-            })?;
-            decode_j2k(raw, sample_type, p.width, p.height)
+            decode_j2k(strip_bytes(bytes, p.strips[0])?, sample_type, channels, p.width, p.height)
         }
         c => Err(Error::UnsupportedFormat(format!(
             "VSI: .vsi preview compression {c}"
         ))),
     }
+}
+
+/// The bytes of a preview strip of `len` bytes at `off` of the `.vsi`.
+///
+/// # Errors
+///
+/// [`Error::InvalidFormat`] for a strip that does not lie inside the file.
+/// Cut to the file's end, it would give other rows than the header states.
+fn strip_bytes(bytes: &[u8], (off, len): (u64, u64)) -> Result<&[u8]> {
+    usize::try_from(off)
+        .ok()
+        .zip(usize::try_from(len).ok())
+        .and_then(|(off, len)| bytes.get(off..off.checked_add(len)?))
+        .ok_or_else(|| Error::InvalidFormat(format!("VSI: preview strip of {len} bytes at {off} runs past the .vsi")))
 }
 
 /// Decode one `.ets` tile, by the compression its container declares.
@@ -280,7 +295,7 @@ fn decode_tile(
     h: u32,
 ) -> Result<Array> {
     match ets.compression {
-        ets::COMPRESSION_JPEG2000 => decode_j2k(bytes, sample_type, w, h),
+        ets::COMPRESSION_JPEG2000 => decode_j2k(bytes, sample_type, channels, w, h),
         ets::COMPRESSION_RAW => {
             let want = ets.raw_tile_bytes()?;
             if bytes.len() < want {
@@ -310,10 +325,18 @@ fn decode_tile(
 /// Decode one JPEG 2000 codestream, either an `.ets` tile or a `.vsi` preview.
 ///
 /// The codestream is self-describing, so this checks it against what the
-/// container said rather than trusting either alone.
-fn decode_j2k(bytes: &[u8], sample_type: SampleType, w: u32, h: u32) -> Result<Array> {
+/// container said rather than trusting either alone: its size, and its
+/// `channels` components, which is how many samples a pixel the caller copies
+/// out of the result.
+fn decode_j2k(bytes: &[u8], sample_type: SampleType, channels: u32, w: u32, h: u32) -> Result<Array> {
     let wide = sample_type != SampleType::U8;
     let mut tile = petunia_codec::jpeg2000::decode_tile(bytes, wide, w, h)?;
+    if u32::from(tile.components) != channels {
+        return Err(Error::InvalidFormat(format!(
+            "VSI: a JPEG 2000 codestream of {} component(s) where the image has {channels}",
+            tile.components
+        )));
+    }
     // The corpus encodes with `MCT = 1`, so the decoder has already run the
     // inverse ICT and the samples are RGB. A stream that left it off is
     // still valid JPEG 2000, so undo it here rather than return colour-
@@ -834,7 +857,15 @@ impl VsiLevel {
         if info.sample_type == SampleType::U8 && channels == 3 {
             fill_buf[..3].copy_from_slice(&ets.background);
         }
-        let fill = &fill_buf[..bpp];
+        // A pixel of more samples than the buffer holds takes one of its own.
+        let wide_fill;
+        let fill: &[u8] = match fill_buf.get(..bpp) {
+            Some(fill) => fill,
+            None => {
+                wide_fill = vec![0xffu8; bpp];
+                &wide_fill
+            }
+        };
         let raw_want = if ets.compression == ets::COMPRESSION_RAW {
             ets.raw_tile_bytes()?
         } else {
@@ -871,7 +902,7 @@ impl VsiLevel {
                 }),
                 ets::COMPRESSION_JPEG2000 => {
                     let tile = ets.with_tile_bytes(&entry, |bytes| {
-                        decode_j2k(bytes, info.sample_type, tw, th)
+                        decode_j2k(bytes, info.sample_type, channels, tw, th)
                     })?;
                     let src = job.src;
                     if src.x0 < tile.width() && src.y0 < tile.height() {
@@ -1022,6 +1053,140 @@ mod tests {
         for (w, h) in [(2, 3), (1 << 20, 1 << 20), (u32::MAX, u32::MAX)] {
             assert!(decode_preview(&bytes, &preview(w, h, vec![(0, 12)])).is_err(), "{w}x{h}");
         }
+    }
+
+    fn segment(marker: u8, body: &[u8]) -> Vec<u8> {
+        [&[0xFF, marker][..], &(body.len() as u16 + 2).to_be_bytes(), body].concat()
+    }
+
+    /// A JPEG 2000 codestream of one grey component, 16 samples a side, whose
+    /// one tile holds an empty packet.
+    fn grey() -> Vec<u8> {
+        codestream(1)
+    }
+
+    /// [`grey`] with a header that states `components` of them.
+    fn codestream(components: u8) -> Vec<u8> {
+        let siz: Vec<u8> = [0, 0]
+            .into_iter()
+            .chain([16u32, 16, 0, 0, 16, 16, 0, 0].iter().flat_map(|v| v.to_be_bytes()))
+            .chain([0, components])
+            .chain((0..components).flat_map(|_| [7, 1, 1]))
+            .collect();
+        [
+            vec![0xFF, 0x4F],
+            segment(0x51, &siz),
+            segment(0x52, &[0, 0, 0, 1, 0, 0, 4, 4, 0, 1]),
+            segment(0x5C, &[0x40, 9 << 3]),
+            segment(0x90, &[0, 0, 0, 0, 0, 0, 0, 1]),
+            vec![0xFF, 0x93, 0, 0xFF, 0xD9],
+        ]
+        .concat()
+    }
+
+    /// Level 0 of a container whose header and first tile say `channels`
+    /// components, over `tiles` of 16 by 16 pixels side by side.
+    fn level(channels: u32, tiles: &[&[u8]]) -> VsiLevel {
+        let bytes = ets::container((16, 16), ets::PIXEL_U8, channels, ets::COMPRESSION_JPEG2000, tiles);
+        let ets = Arc::new(Ets::open(Arc::new(petunia_core::MemSource::new(bytes))).unwrap());
+        let info = LevelInfo {
+            width: 16 * tiles.len() as u32,
+            height: 16,
+            tile_width: 16,
+            tile_height: 16,
+            downsample: 1.0,
+            sample_type: SampleType::U8,
+            channel_storage: ChannelStorage::Interleaved,
+            photometric: Photometric::from_samples(channels),
+            axes: axes_for_zc(1, channels),
+        };
+        VsiLevel::Ets { ets, level: 0, info }
+    }
+
+    /// A level's pixel model is its first tile's. A later tile of another
+    /// component count is an error: it holds fewer bytes a pixel than the
+    /// rows copied out of it are read at.
+    #[test]
+    fn a_tile_of_another_component_count_is_an_error() {
+        let grey = grey();
+        let whole = level(1, &[&grey, &grey]);
+        assert_eq!(whole.read_region(0, (0, 16), (0, 32)).unwrap().as_slice(), [128u8; 512]);
+        // The same tiles in a level of three components.
+        let mixed = level(3, &[&grey, &grey]);
+        let e = mixed.read_region(0, (0, 16), (0, 32)).unwrap_err().to_string();
+        assert!(e.contains("1 component"), "{e}");
+        let sel = petunia_core::Selection { plane: petunia_core::Plane::default(), c: (0, 3) };
+        let e = LevelBackend::decode_tile(&mixed, 0, 0, sel, ChannelStorage::Interleaved).unwrap_err().to_string();
+        assert!(e.contains("1 component"), "{e}");
+    }
+
+    /// A level's pixel is as many samples as its first tile has components,
+    /// and a read lays out one pixel of background for the cells without a
+    /// tile, however many samples that is.
+    #[test]
+    fn a_level_of_many_components_reads_without_a_tile() {
+        for components in [5u8, 9, 200] {
+            let tile = codestream(components);
+            let bytes = ets::container((16, 16), ets::PIXEL_U8, 3, ets::COMPRESSION_JPEG2000, &[&tile]);
+            let ets = Ets::open(Arc::new(petunia_core::MemSource::new(bytes))).unwrap();
+            assert_eq!(ets_pixel_model(&ets).unwrap(), (SampleType::U8, u32::from(components)));
+            // A level twice as wide as its one tile: the second cell is empty.
+            let VsiLevel::Ets { ets, level, mut info } = level(u32::from(components), &[&tile]) else { unreachable!() };
+            info.width = 32;
+            let wide = VsiLevel::Ets { ets, level, info };
+            let empty = wide.read_region(0, (0, 16), (16, 32)).unwrap();
+            assert_eq!(empty.as_slice(), vec![0xffu8; 256 * usize::from(components)]);
+        }
+    }
+
+    fn preview(compression: u16, (width, height): (u32, u32), samples: u16, strips: Vec<(u64, u64)>) -> Preview {
+        Preview { width, height, samples, bits: 8, compression, photometric: 2, strips }
+    }
+
+    /// An uncompressed preview is as many bytes of its file as it has
+    /// samples. One that claims more than the file holds is refused, however
+    /// often its strips name the same bytes: strips laid over each other
+    /// would otherwise make an image many times the file.
+    #[test]
+    fn strips_over_the_same_bytes_do_not_make_a_larger_preview() {
+        let bytes: Vec<u8> = (0..12).collect();
+        let none = ifd::COMPRESSION_NONE;
+        // 24 bytes of samples from 12 bytes of file, read twice.
+        let e = decode_preview(&bytes, &preview(none, (2, 4), 3, vec![(0, 12), (0, 12)])).unwrap_err().to_string();
+        assert!(e.contains("24 bytes"), "{e}");
+        let many = vec![(0, 12); 1 << 16];
+        assert!(decode_preview(&bytes, &preview(none, (512, 512), 3, many)).is_err());
+        // Strips that overlap inside what the file holds still read.
+        let twice = decode_preview(&bytes, &preview(none, (2, 2), 3, vec![(0, 6), (0, 6)])).unwrap();
+        assert_eq!(twice.as_slice(), [0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5]);
+        // A last strip longer than the rows left gives only those.
+        let long = decode_preview(&bytes, &preview(none, (1, 3), 3, vec![(0, 6), (6, 6)])).unwrap();
+        assert_eq!(long.as_slice(), &bytes[..9]);
+    }
+
+    /// A strip that ends past the file is an error. Cut to the file's end it
+    /// would be an image of other rows than its header states, or a
+    /// codestream that stops early.
+    #[test]
+    fn a_preview_strip_past_the_file_is_an_error() {
+        let bytes: Vec<u8> = (0..12).collect();
+        let none = ifd::COMPRESSION_NONE;
+        for strips in [vec![(6, 100)], vec![(6, 12), (0, 6)], vec![(12, 6), (0, 6)], vec![(u64::MAX, 6), (0, 6)], vec![(0, u64::MAX)]] {
+            let e = decode_preview(&bytes, &preview(none, (2, 1), 3, strips.clone())).err().unwrap_or_else(|| panic!("{strips:?}"));
+            assert!(e.to_string().contains("past the .vsi"), "{strips:?}: {e}");
+        }
+        let grey = grey();
+        let len = grey.len() as u64;
+        let whole = decode_preview(&grey, &preview(ifd::COMPRESSION_J2K, (16, 16), 1, vec![(0, len)])).unwrap();
+        assert_eq!(whole.as_slice(), [128u8; 256]);
+        for strip in [(0, len + 1), (1, len), (len + 1, 0)] {
+            let e = decode_preview(&grey, &preview(ifd::COMPRESSION_J2K, (16, 16), 1, vec![strip])).err().unwrap_or_else(|| panic!("{strip:?}"));
+            assert!(e.to_string().contains("past the .vsi"), "{strip:?}: {e}");
+        }
+        // And one whose codestream is of another component count than its
+        // header's samples.
+        let e = decode_preview(&grey, &preview(ifd::COMPRESSION_J2K, (16, 16), 3, vec![(0, len)])).unwrap_err().to_string();
+        assert!(e.contains("1 component"), "{e}");
     }
 
     #[test]

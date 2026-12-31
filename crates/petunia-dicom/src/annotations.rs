@@ -154,15 +154,14 @@ pub(crate) fn read(slide: &Slide) -> Result<Annotations> {
             match group(item, &bytes, matches!(place, Place::Slide(_))) {
                 Ok(mut group) => {
                     group.image = Some(image);
-                    match &place {
-                        Place::Pixels { origin, scale } => {
-                            if (*origin, *scale) != ([0.0; 2], 1.0) {
-                                group.place(|p| [0, 1].map(|k| (p[k] + origin[k]) * scale));
-                            }
-                        }
-                        Place::Slide(glass) => group.place(|p| glass.pixel(p)),
+                    if place.apply(&mut group) {
+                        found.groups.push(group);
+                    } else {
+                        found.notes.push(Note::material(format!(
+                            "Annotation group {} of {name} is left out, as its points have no place in the image",
+                            i + 1
+                        )));
                     }
-                    found.groups.push(group);
                 }
                 Err(why) => found.notes.push(Note::material(format!("Annotation group {} of {name} is left out, as {why}", i + 1))),
             }
@@ -178,6 +177,20 @@ enum Place {
     Pixels { origin: [f64; 2], scale: f64 },
     /// They are millimetres on the glass.
     Slide(Glass),
+}
+
+impl Place {
+    /// Move the points of `group` to pixels of level 0, and say whether they
+    /// have a place there. A group that has none is still in the numbers of
+    /// its file, which a caller would take for pixels.
+    fn apply(&self, group: &mut AnnotationGroup) -> bool {
+        match self {
+            Place::Pixels { origin, scale } => {
+                (*origin, *scale) == ([0.0; 2], 1.0) || group.place(|p| [0, 1].map(|k| (p[k] + origin[k]) * scale))
+            }
+            Place::Slide(glass) => group.place(|p| glass.pixel(p)),
+        }
+    }
 }
 
 /// Where level 0 lies on the glass.
@@ -278,7 +291,7 @@ fn group(set: &Dataset, file: &[u8], on_glass: bool) -> std::result::Result<Anno
         }
         (None, None) => return Err("it has no coordinates".into()),
     };
-    let mut group = made.ok_or("a coordinate of it is not a number")?;
+    let mut group = made.ok_or("its coordinates are not numbers or are not as many as its shapes take")?;
     group.name = text(set, TAG_GROUP_LABEL);
     group.color = set.get(&TAG_DISPLAY_LAB).and_then(|e| e.as_bytes()).and_then(|b| b.first_chunk()).map(display_color);
     for (tag, key) in PROPERTIES {
@@ -325,8 +338,12 @@ fn offsets(shape: Shape, points: usize, each: usize, indices: Option<&[u8]>, cou
         return Ok((0..=points / per).map(|i| (i * per) as u64).collect());
     }
     let Some(indices) = indices else {
-        // One shape has only one place to start.
-        return if count == Some(1) { Ok(vec![0, points as u64]) } else { Err("it does not say where its shapes start".into()) };
+        // One shape has only one place to start, and it has points.
+        return match count {
+            Some(1) if points > 0 => Ok(vec![0, points as u64]),
+            Some(1) => Err("its one shape has no points".into()),
+            _ => Err("it does not say where its shapes start".into()),
+        };
     };
     // The index of a shape is that of its first coordinate among all of them,
     // counted from one. Some writers count points, which shows where an index
@@ -407,6 +424,8 @@ fn display_color(lab: &[u8; 6]) -> [u8; 4] {
 
 #[cfg(test)]
 mod tests {
+    use petunia_core::annotation::Coordinates;
+
     use super::*;
 
     fn indices(of: &[u32]) -> Vec<u8> {
@@ -426,6 +445,10 @@ mod tests {
         }
         assert_eq!(offsets(Shape::Polyline, 5, 2, None, Some(1)).unwrap(), [0, 5]);
         assert!(offsets(Shape::Polyline, 5, 2, None, Some(2)).is_err());
+        // One shape without points is no shape.
+        for shape in [Shape::Polyline, Shape::Polygon] {
+            assert!(offsets(shape, 0, 2, None, Some(1)).is_err());
+        }
         assert_eq!(offsets(Shape::Point, 3, 2, None, None).unwrap(), [0, 1, 2, 3]);
         assert_eq!(offsets(Shape::Ellipse, 8, 2, None, None).unwrap(), [0, 4, 8]);
         assert!(offsets(Shape::Rectangle, 7, 2, None, None).is_err());
@@ -438,6 +461,37 @@ mod tests {
         let glass = Glass { origin: [20.0, 40.0], pixels: [[0.0, -1.0 / 0.001], [1.0 / 0.002, 0.0]] };
         let [c, r] = glass.pixel([20.0 + 0.002 * 9.5, 40.0 - 0.001 * 4.0]);
         assert!((c - 4.5).abs() < 1e-6 && (r - 10.0).abs() < 1e-6, "{c} {r}");
+    }
+
+    /// Points are moved to pixels of level 0, all of a group or none. A group
+    /// whose points have no place there is said to have none, so that it is
+    /// left out and not handed on in the numbers of its file.
+    #[test]
+    fn a_group_without_a_place_in_the_image_is_told_apart() {
+        let points = || AnnotationGroup::from_f32(Shape::Point, vec![[1.0, 2.0], [3.0, 4.0]], vec![0, 1, 2]).unwrap();
+        let at = |group: &AnnotationGroup| match group.coordinates() {
+            Coordinates::F32(points) => points.to_vec(),
+            Coordinates::F64(_) => unreachable!(),
+        };
+        let mut group = points();
+        assert!(Place::Pixels { origin: [0.0; 2], scale: 1.0 }.apply(&mut group));
+        assert_eq!(at(&group), [[1.0, 2.0], [3.0, 4.0]]);
+        assert!(Place::Pixels { origin: [10.0, 20.0], scale: 4.0 }.apply(&mut group));
+        assert_eq!(at(&group), [[44.0, 88.0], [52.0, 96.0]]);
+        let glass = Glass { origin: [1.0, 2.0], pixels: [[2.0, 0.0], [0.0, 2.0]] };
+        let mut group = points();
+        assert!(Place::Slide(glass).apply(&mut group));
+        assert_eq!(at(&group), [[0.5, 0.5], [4.5, 4.5]]);
+        // A level of a slide too large for the numbers of the group.
+        for place in [
+            Place::Pixels { origin: [0.0; 2], scale: 1e39 },
+            Place::Pixels { origin: [f64::NAN, 0.0], scale: 2.0 },
+            Place::Slide(Glass { origin: [0.0; 2], pixels: [[1e39, 0.0], [0.0, 1.0]] }),
+        ] {
+            let mut group = points();
+            assert!(!place.apply(&mut group));
+            assert_eq!(at(&group), [[1.0, 2.0], [3.0, 4.0]]);
+        }
     }
 
     #[test]

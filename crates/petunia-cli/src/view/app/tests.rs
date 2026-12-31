@@ -282,3 +282,50 @@ fn all_embedded_faces_load() {
         "proportional and monospace measured identically ({prop} vs {mono}) -              the families are probably the same font"
     );
 }
+
+/// A viewer that could not start is a failed run. The reason reaches the
+/// caller as the run's error, which gives the command its message and its
+/// exit status.
+#[test]
+fn a_viewer_that_cannot_start_fails_the_run() {
+    let mut app = App {
+        inputs: Vec::new(),
+        cache_mb: 256,
+        font: None,
+        logo: None,
+        running: None,
+        startup_error: None,
+    };
+    let keep_running = app.started(Err("no suitable GPU adapter: none found".into()));
+    assert!(!keep_running, "with nothing to run, the event loop must be told to stop");
+    assert!(app.running.is_none());
+    let error = app.outcome().expect_err("the run must fail").to_string();
+    assert_eq!(error, "no suitable GPU adapter: none found");
+}
+
+/// A run whose start-up never failed ends well, as it does when the window
+/// is closed.
+#[test]
+fn a_viewer_that_never_failed_ends_the_run_well() {
+    let app = App {
+        inputs: Vec::new(),
+        cache_mb: 256,
+        font: None,
+        logo: None,
+        running: None,
+        startup_error: None,
+    };
+    assert!(app.outcome().is_ok());
+}
+
+/// The budget is the number of MiB asked for in bytes, the floor under it,
+/// and the largest count of bytes when the number asked for has none.
+#[test]
+fn a_cache_budget_neither_overflows_nor_drops_under_the_floor() {
+    assert_eq!(cache_budget_bytes(256), 256 << 20);
+    assert_eq!(cache_budget_bytes(0), MIN_CACHE_BYTES);
+    assert_eq!(cache_budget_bytes(1), MIN_CACHE_BYTES);
+    assert_eq!(cache_budget_bytes(usize::MAX), usize::MAX);
+    assert_eq!(cache_budget_bytes(usize::MAX >> 20), (usize::MAX >> 20) << 20);
+    assert_eq!(cache_budget_bytes((usize::MAX >> 20) + 1), usize::MAX);
+}

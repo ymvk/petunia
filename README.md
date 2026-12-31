@@ -266,7 +266,7 @@ See [petunia-python](crates/petunia-python) for the full Python API.
 
 petunia is a Cargo workspace with one crate per format, plus the shared core,
 codecs, CLI and Python bindings, and each crate has its own README. It is
-tested by 2,044 tests across a set of real and synthetic images covering
+tested by 2,225 tests across a set of real and synthetic images covering
 every supported format, along with many hours of fuzzing. The unsafe code, the
 SIMD kernels, and codec inner loops in petunia-kernels, petunia-jpeg,
 petunia-jpeg2000 and petunia-zstd, are also checked under Miri on both the

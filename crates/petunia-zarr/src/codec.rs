@@ -405,6 +405,28 @@ impl CodecChain {
         Ok(data.into_owned())
     }
 
+    /// The most bytes `stored` can decode to through the chain's codecs from
+    /// bytes to bytes, where its length or its own header bounds them, and
+    /// `None` where neither does. A chunk that is given more than that cannot
+    /// be filled, so a caller need set no buffer aside for it.
+    ///
+    /// The bounds are those of the formats. A value with no compressor holds
+    /// its own length. A blosc frame states what it decodes to. A DEFLATE
+    /// stream holds at most 1032 times its length, its longest match being
+    /// 258 bytes in two bits. A zstd block holds at most 128 KiB and takes
+    /// four bytes at the least, three of header and the one it repeats.
+    pub(crate) fn most_decoded(&self, stored: &[u8]) -> Option<usize> {
+        let sums = self.bytes.iter().rev().take_while(|c| **c == BytesCodec::Crc32c).count();
+        let len = stored.len().saturating_sub(4 * sums);
+        match &self.bytes[..self.bytes.len() - sums] {
+            [] => Some(len),
+            [BytesCodec::Blosc(_)] => petunia_blosc::header(&stored[..len]).ok().map(|h| h.decoded_len),
+            [BytesCodec::Zstd { .. }] => Some((len / 4).saturating_mul(ZSTD_BLOCK)),
+            [BytesCodec::Gzip { .. } | BytesCodec::Zlib { .. }] => Some(most_inflated(len)),
+            _ => None,
+        }
+    }
+
     /// The shard layout, when the chain is a shard of inner chunks.
     pub fn sharding(&self) -> Option<&Sharding> {
         match &self.to_bytes {
@@ -444,7 +466,7 @@ impl CodecChain {
                 let mut enc = s.borrow_mut();
                 // Every byte is written, or the decode is an error.
                 if enc.capacity() < out.len() {
-                    *enc = vec![0; out.len()];
+                    *enc = crate::array::pool::zeroed(out.len())?;
                 }
                 enc.resize(out.len(), 0);
                 let put = decode_bytes(&self.bytes, stored, &mut enc, budget).and_then(|()| {
@@ -466,6 +488,15 @@ impl CodecChain {
             Ok(())
         }
     }
+}
+
+/// The most bytes one block of a zstd frame decodes to.
+const ZSTD_BLOCK: usize = 128 << 10;
+
+/// The most bytes a DEFLATE stream of `len` bytes holds, in a zlib or gzip
+/// wrapper or in none.
+fn most_inflated(len: usize) -> usize {
+    len.saturating_mul(1032).saturating_add(4096)
 }
 
 /// The most bytes of [`SCRATCH`] a thread keeps for its next chunk.
@@ -563,20 +594,23 @@ fn zstd_all(mut data: &[u8], out: &mut [u8]) -> Result<usize> {
 }
 
 /// One codec's decode of `data` when another still follows, so its length is
-/// not known; a step stops at four times the chunk or 1 MiB.
+/// not known; a step stops at four times the chunk or 1 MiB. A DEFLATE step
+/// sets aside no more than `data` can hold, as the chunk's size is what its
+/// `zarr.json` claims and a damaged one may claim any.
 fn decode_one_to_vec(codec: &BytesCodec, data: &[u8], n: usize) -> Result<Vec<u8>> {
     let limit = n.saturating_mul(4).max(1 << 20);
+    let inflated = || crate::array::pool::zeroed(limit.min(most_inflated(data.len())));
     Ok(match codec {
         BytesCodec::Blosc(_) => petunia_blosc::decode_to_vec(data, limit).map_err(Error::decode)?,
         BytesCodec::Zstd { .. } => petunia_zstd::decode_to_vec(data, limit).map_err(Error::decode)?,
         BytesCodec::Zlib { .. } => {
-            let mut out = vec![0u8; limit];
+            let mut out = inflated()?;
             let len = petunia_codec::deflate::inflate_zlib_into(data, &mut out)?;
             out.truncate(len);
             out
         }
         BytesCodec::Gzip { .. } => {
-            let mut out = vec![0u8; limit];
+            let mut out = inflated()?;
             let len = petunia_codec::deflate::inflate_gzip_into(data, &mut out)?;
             out.truncate(len);
             out
@@ -833,6 +867,58 @@ mod tests {
         decode(10);
         decode(SCRATCH_KEPT / 2 + 1);
         assert_eq!(kept(), 0);
+    }
+
+    /// A step of a chain of compressors sets aside what its input can hold
+    /// and no more, whatever size the chunk is given. No memory holds four
+    /// times this one.
+    #[test]
+    fn a_step_between_two_compressors_is_bounded_by_its_input() {
+        let data = b"a value between two codecs";
+        for codec in [BytesCodec::Gzip { level: 1 }, BytesCodec::Zlib { level: 1 }] {
+            let stored = encode_one(&codec, data);
+            assert_eq!(decode_one_to_vec(&codec, &stored, usize::MAX / 2).unwrap(), data, "{codec:?}");
+        }
+    }
+
+    /// What a stored value can decode to, by its length or its own header,
+    /// is never less than what it does decode to.
+    #[test]
+    fn the_most_a_value_decodes_to_covers_what_it_holds() {
+        let blosc = |cname: &str| BytesCodec::Blosc(Blosc { cname: cname.into(), clevel: 9, shuffle: BloscShuffleMode::Shuffle, typesize: Some(1), blocksize: 0 });
+        let noise: Vec<u8> = (0..70_000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+        for data in [vec![], vec![9u8; 1], vec![0u8; 3 << 20], vec![255u8; (1 << 20) + 1], noise] {
+            for bytes in [
+                vec![],
+                vec![BytesCodec::Crc32c],
+                vec![BytesCodec::Zstd { level: 1, checksum: false }],
+                vec![BytesCodec::Zstd { level: 22, checksum: true }, BytesCodec::Crc32c],
+                vec![BytesCodec::Gzip { level: 9 }],
+                vec![BytesCodec::Zlib { level: 9 }, BytesCodec::Crc32c, BytesCodec::Crc32c],
+                vec![blosc("zstd")],
+                vec![blosc("blosclz"), BytesCodec::Crc32c],
+            ] {
+                let chain = CodecChain { transpose: None, to_bytes: ToBytes::Bytes(None), bytes };
+                let stored = chain.encode(&data, DataType::UInt8).unwrap();
+                let most = chain.most_decoded(&stored).expect("a bound for one compressor");
+                assert!(most >= data.len(), "{:?}: {most} for {} bytes in {}", chain.bytes, data.len(), stored.len());
+            }
+        }
+        // Two compressors give none.
+        let two = CodecChain { transpose: None, to_bytes: ToBytes::Bytes(None), bytes: vec![BytesCodec::Gzip { level: 1 }, BytesCodec::Zstd { level: 1, checksum: false }] };
+        assert_eq!(two.most_decoded(&[0; 64]), None);
+        // A zstd frame of blocks that each repeat one byte 128 KiB times is
+        // the most a value of its length holds.
+        let mut blank = vec![0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x58];
+        for last in [0u32, 0, 1] {
+            blank.extend_from_slice(&((128u32 << 10) << 3 | 1 << 1 | last).to_le_bytes()[..3]);
+            blank.push(7);
+        }
+        let chain = CodecChain { transpose: None, to_bytes: ToBytes::Bytes(None), bytes: vec![BytesCodec::Zstd { level: 1, checksum: false }] };
+        let mut out = vec![0u8; 3 * (128 << 10)];
+        chain.decode(&blank, &[out.len() as u64], DataType::UInt8, &mut out).unwrap();
+        assert!(out.iter().all(|&b| b == 7));
+        assert!(chain.most_decoded(&blank).unwrap() >= out.len());
     }
 
     #[test]

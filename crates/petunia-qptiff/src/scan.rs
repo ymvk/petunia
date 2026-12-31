@@ -212,15 +212,35 @@ impl Scan {
                     lvl.len()
                 )));
             }
+            // A read gathers the channels of a level from its pages as one
+            // size and one type of sample, so pages that are not are refused
+            // here and not read as each other's.
+            let shape = |page: &InnerLevel| (page.info.width, page.info.height, page.info.sample_type, page.info.axes.c.size);
+            if let Some((c, page)) = lvl.iter().enumerate().find(|(_, page)| shape(page) != shape(&lvl[0])) {
+                let told = |page: &InnerLevel| {
+                    let info = &page.info;
+                    format!("{}x{} of {} samples of {}", info.width, info.height, info.axes.c.size, info.sample_type)
+                };
+                return Err(Error::InvalidFormat(format!(
+                    "qptiff level {i}: the page of channel {c} is {} and that of channel 0 is {}",
+                    told(page),
+                    told(&lvl[0])
+                )));
+            }
         }
 
         // ---- geometry -----------------------------------------------------
         let samples = levels[0][0].info.axes.c.size.max(1);
         let total_c = per_level as u32 * samples;
-        let (storage, photometric) = if fluorescence || per_level > 1 {
-            (ChannelStorage::Planar, Photometric::Multichannel)
-        } else {
-            (ChannelStorage::Interleaved, Photometric::from_samples(total_c))
+        // One channel is grey. The channels of several pages, and those of
+        // a fluorescence slide, have no colour of their own, and the samples
+        // of one other page are what that page says they are.
+        let several = fluorescence || per_level > 1;
+        let storage = if several { ChannelStorage::Planar } else { ChannelStorage::Interleaved };
+        let photometric = match total_c {
+            1 => Photometric::Grayscale,
+            _ if several => Photometric::Multichannel,
+            _ => levels[0][0].info.photometric,
         };
         let axes = Axes {
             z: AxisExtent::ABSENT,
@@ -525,6 +545,129 @@ mod tests {
             level.prefetch(&[(1, 0), (0, 1)], petunia_core::Selection { plane: petunia_core::Plane::ZERO, c });
             let want: Vec<_> = on.flat_map(|p| [tile(p, 1), tile(p, 2)]).collect();
             assert_eq!(std::mem::take(&mut *far.told.lock().unwrap()), want, "channels {c:?}");
+        }
+    }
+
+    /// A page of a crafted slide, with what its description calls it, its
+    /// size, the bits and the count of its samples and what they mean.
+    #[derive(Clone, Copy)]
+    struct Page {
+        kind: &'static str,
+        name: Option<&'static str>,
+        size: (u32, u32),
+        bits: u32,
+        samples: u32,
+        photometric: u32,
+    }
+
+    const DAPI: Page = Page { kind: "FullResolution", name: Some("DAPI"), size: (6, 4), bits: 8, samples: 1, photometric: 1 };
+
+    impl Page {
+        /// The sample at `(x, y)` of channel `c` of page `p`.
+        fn sample(p: usize, x: u32, y: u32, c: u32) -> u8 {
+            (40 * p as u32 + 7 * x + 30 * y + 3 * c) as u8
+        }
+    }
+
+    /// A slide of `pages`, each one strip of samples that are not compressed.
+    fn slide(pages: &[Page]) -> Result<petunia_core::Scan> {
+        let mut out = b"II*\0\0\0\0\0".to_vec();
+        let mut link = 4;
+        for (p, page) in pages.iter().enumerate() {
+            let (w, h) = page.size;
+            let name = page.name.map(|n| format!("<Name>{n}</Name>")).unwrap_or_default();
+            let text = format!(
+                "<?xml version=\"1.0\"?><PerkinElmer-QPI-ImageDescription><ImageType>{}</ImageType>{name}</PerkinElmer-QPI-ImageDescription>\0",
+                page.kind
+            );
+            let (text_at, text_len) = (out.len() as u32, text.len() as u32);
+            out.extend_from_slice(text.as_bytes());
+            let data_at = out.len() as u32;
+            for (y, x, c) in (0..h).flat_map(|y| (0..w).flat_map(move |x| (0..page.samples).map(move |c| (y, x, c)))) {
+                out.push(Page::sample(p, x, y, c));
+                out.resize(out.len() + (page.bits / 8) as usize - 1, 0);
+            }
+            let data_len = out.len() as u32 - data_at;
+            let entries = [
+                (256, 4, 1, w),
+                (257, 4, 1, h),
+                (258, 4, 1, page.bits),
+                (259, 4, 1, 1),
+                (262, 4, 1, page.photometric),
+                (270, 2, text_len, text_at),
+                (273, 4, 1, data_at),
+                (277, 4, 1, page.samples),
+                (278, 4, 1, h),
+                (279, 4, 1, data_len),
+            ];
+            let at = out.len() as u32;
+            out[link..link + 4].copy_from_slice(&at.to_le_bytes());
+            out.extend((entries.len() as u16).to_le_bytes());
+            for (tag, kind, count, value) in entries {
+                out.extend([u16::to_le_bytes(tag), u16::to_le_bytes(kind)].concat());
+                out.extend([u32::to_le_bytes(count), u32::to_le_bytes(value)].concat());
+            }
+            link = out.len();
+            out.extend(0u32.to_le_bytes());
+        }
+        Ok(Scan::from_source(Arc::new(petunia_core::MemSource::new(out)))?.to_scan())
+    }
+
+    /// The channels of a slide are its pages in turn.
+    #[test]
+    fn the_pages_of_a_level_are_its_channels() {
+        let scan = slide(&[DAPI, Page { name: Some("FITC"), ..DAPI }, Page { name: Some("Cy5"), ..DAPI }]).unwrap();
+        let image = &scan.images()[0];
+        let level = image.level_info(0).unwrap();
+        assert_eq!((image.axes().c.size, level.photometric, level.channel_storage), (3, Photometric::Multichannel, ChannelStorage::Planar));
+        let got = image.read(petunia_core::Region::at(0, 0).size(6, 4).interleaved()).unwrap();
+        let want: Vec<u8> = (0..4).flat_map(|y| (0..6).flat_map(move |x| (0..3).map(move |p| Page::sample(p, x, y, 0)))).collect();
+        assert!(got.as_slice() == want);
+    }
+
+    /// Pages that differ in size, in the type of their samples or in how
+    /// many a pixel has are not the channels of one image.
+    #[test]
+    fn pages_that_differ_are_not_one_level() {
+        for (other, what) in [
+            (Page { size: (5, 4), ..DAPI }, "5x4"),
+            (Page { size: (6, 3), ..DAPI }, "6x3"),
+            (Page { bits: 16, ..DAPI }, "uint16"),
+            (Page { samples: 3, ..DAPI }, "3 samples"),
+        ] {
+            for pages in [[DAPI, other], [other, DAPI]] {
+                let err = slide(&pages).err().unwrap_or_else(|| panic!("{what} opened")).to_string();
+                assert!(matches!(slide(&pages), Err(Error::InvalidFormat(_))), "{err}");
+                assert!(err.contains("qptiff level 0") && err.contains(what), "{what}: {err}");
+            }
+        }
+        // The pages of a smaller level, which are told apart by their size.
+        let small = Page { kind: "ReducedResolution", size: (3, 2), ..DAPI };
+        assert!(slide(&[DAPI, DAPI, small, small]).is_ok());
+        let err = slide(&[DAPI, DAPI, small, Page { bits: 16, ..small }]).err().unwrap().to_string();
+        assert!(err.contains("qptiff level 1") && err.contains("uint16"), "{err}");
+    }
+
+    /// An image of one page is what that page's samples are, and one channel
+    /// is grey whatever the slide is.
+    #[test]
+    fn an_image_of_one_page_is_what_its_samples_are() {
+        let colour = Page { name: None, samples: 3, photometric: 2, ..DAPI };
+        for (page, photometric, storage, channels) in [
+            (colour, Photometric::Rgb, ChannelStorage::Interleaved, 3),
+            // Three samples that are not red, green and blue.
+            (Page { photometric: 1, ..colour }, Photometric::Multichannel, ChannelStorage::Interleaved, 3),
+            (Page { samples: 1, photometric: 1, ..colour }, Photometric::Grayscale, ChannelStorage::Interleaved, 1),
+            // One channel of a fluorescence slide.
+            (DAPI, Photometric::Grayscale, ChannelStorage::Planar, 1),
+        ] {
+            let scan = slide(&[page]).unwrap();
+            let image = &scan.images()[0];
+            let level = image.level_info(0).unwrap();
+            assert_eq!((level.photometric, level.channel_storage, image.axes().c.size), (photometric, storage, channels));
+            let got = image.read(petunia_core::Region::at(0, 0).size(6, 4).interleaved()).unwrap();
+            let want: Vec<u8> = (0..4).flat_map(|y| (0..6).flat_map(move |x| (0..channels).map(move |c| Page::sample(0, x, y, c)))).collect();
+            assert!(got.as_slice() == want);
         }
     }
 }

@@ -28,6 +28,7 @@ use std::sync::Arc;
 use petunia_core::cache::Releasable;
 use petunia_core::{Array, ChannelStorage, Error, LevelBackend, LevelInfo, LevelRect, Metadata, Photometric, Result, SampleType, Selection, Source};
 use zune_core::bytestream::ZCursor;
+use zune_core::options::DecoderOptions;
 use zune_png::PngDecoder;
 
 use crate::scan::{Opened, Stream, axes_for, copy_rect, header_prefix};
@@ -154,20 +155,77 @@ impl PngLevel {
 
     fn read(&self, rect: LevelRect) -> Result<Array> {
         let n = self.n();
+        // The image first, so that one that does not decode costs no buffer of
+        // the size its header states.
+        let decoded = if rect.is_empty() { None } else { Some(self.decoded()?) };
         let bytes = rect.width() as usize * rect.height() as usize * n * self.info.sample_type.bytes();
         let mut out = vec![0u8; bytes];
-        if !rect.is_empty() {
-            copy_rect(&*self.decoded()?, rect, n, &mut out)?;
+        if let Some(decoded) = decoded {
+            copy_rect(&decoded, rect, n, &mut out)?;
         }
         Array::from_raw(out, [1, 1, rect.height(), rect.width(), n as u32], ChannelStorage::Interleaved, self.info.sample_type)
     }
+}
+
+/// Whether the image data of the PNG in `bytes` can hold the pixels its header
+/// states, checked before the decoder sets memory aside for them.
+///
+/// DEFLATE expands its input at most 1032 times, and the pixels of an image
+/// take at least their bits, whether or not it is interlaced. A header can
+/// state four billion pixels a side over no data at all.
+///
+/// # Errors
+///
+/// [`Error::InvalidFormat`] for image data too short for the pixels, and for
+/// pixels of more bytes than the platform addresses.
+fn can_hold(bytes: &[u8], info: &LevelInfo) -> Result<()> {
+    let bad = |why: &str| Error::InvalidFormat(format!("PNG: {why}"));
+    let decoded = (info.width as usize)
+        .checked_mul(info.height as usize)
+        .and_then(|pixels| pixels.checked_mul(info.axes.c.size.max(1) as usize * info.sample_type.bytes()));
+    if decoded.is_none() {
+        return Err(bad("an image too large to address"));
+    }
+    let (mut at, mut data, mut bits) = (8usize, 0u64, 0u64);
+    while let Some(head) = bytes.get(at..at.saturating_add(8)) {
+        let len = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
+        match &head[4..] {
+            b"IHDR" => {
+                // The bit depth, and the samples of the colour type.
+                let stored = bytes.get(at + 16..at + 18).unwrap_or(&[1, 0]);
+                let samples = match stored[1] {
+                    2 => 3,
+                    4 => 2,
+                    6 => 4,
+                    _ => 1,
+                };
+                bits = u64::from(stored[0].max(1)) * samples;
+            }
+            b"IDAT" => data += u64::from(len),
+            b"IEND" => break,
+            _ => {}
+        }
+        at = at.saturating_add(12).saturating_add(len as usize);
+    }
+    let needed = (u64::from(info.width) * u64::from(info.height)).saturating_mul(bits.max(1)).div_ceil(8);
+    if needed > data.saturating_mul(1032).saturating_add(4096) {
+        return Err(bad(&format!(
+            "{data} bytes of image data cannot hold the {}x{} pixels its header states",
+            info.width, info.height
+        )));
+    }
+    Ok(())
 }
 
 /// Decode a whole PNG, checking it against the layout its header chunks
 /// promised at open.
 fn decode(bytes: &[u8], info: &LevelInfo) -> Result<Array> {
     let fail = |e: zune_png::error::PngDecodeErrors| Error::Decode(format!("png: {e:?}").into());
-    let mut decoder = PngDecoder::new(ZCursor::new(bytes));
+    can_hold(bytes, info)?;
+    // The header's own size is the largest the decoder is to expect, as its
+    // own limit is lower than a PNG may be wide or high.
+    let options = DecoderOptions::default().set_max_width(info.width as usize).set_max_height(info.height as usize);
+    let mut decoder = PngDecoder::new_with_options(ZCursor::new(bytes), options);
     decoder.decode_headers().map_err(fail)?;
     let n = decoder.colorspace().map(|c| c.num_components() as u32);
     if decoder.dimensions() != Some((info.width as usize, info.height as usize)) || n != Some(info.axes.c.size.max(1)) {
@@ -237,6 +295,55 @@ mod tests {
         let opened = open(Arc::new(MemSource::new(png.concat()))).expect("a profile does not decide whether a file opens");
         assert_eq!((opened.level.info().width, opened.level.info().height), (2, 2));
         opened.icc_profile
+    }
+
+    /// A grayscale PNG of `width` by `height` 8-bit samples whose image data
+    /// is `stream`.
+    fn gray(width: u32, height: u32, stream: &[u8]) -> Arc<MemSource> {
+        let header = [&width.to_be_bytes()[..], &height.to_be_bytes(), &[8, 0, 0, 0, 0]].concat();
+        let png = [b"\x89PNG\r\n\x1a\n".to_vec(), chunk(b"IHDR", &header), chunk(b"IDAT", stream), chunk(b"IEND", &[])];
+        Arc::new(MemSource::new(png.concat()))
+    }
+
+    /// The rows of a `width` by `height` image of samples `at(x, y)`, each
+    /// behind the filter byte of a row stored as it is, deflated.
+    fn rows(width: u32, height: u32, at: impl Fn(u32, u32) -> u8) -> Vec<u8> {
+        let raw: Vec<u8> = (0..height).flat_map(|y| std::iter::once(0).chain((0..width).map(|x| at(x, y))).collect::<Vec<_>>()).collect();
+        petunia_codec::deflate::compress_zlib(&raw, 6)
+    }
+
+    fn pixels(source: Arc<MemSource>) -> Result<Array> {
+        let level = open(source)?.level;
+        let (w, h) = (level.info().width, level.info().height);
+        level.decode(LevelRect::new(0, 0, w, h), Selection::all(1), ChannelStorage::Interleaved)
+    }
+
+    /// A PNG is as wide and as high as its header says, which may be more
+    /// than any one size.
+    #[test]
+    fn a_png_of_any_size_decodes() {
+        let at = |x: u32, y: u32| (x * 7 + y * 13) as u8;
+        for (w, h) in [(40, 30), (16_384, 2), (16_385, 2), (3, 16_385), (70_000, 1)] {
+            let img = pixels(gray(w, h, &rows(w, h, at))).unwrap_or_else(|e| panic!("{w}x{h}: {e}"));
+            assert_eq!((img.width(), img.height()), (w, h));
+            let want: Vec<u8> = (0..h).flat_map(|y| (0..w).map(move |x| at(x, y))).collect();
+            assert!(img.as_slice() == want, "{w}x{h}");
+        }
+    }
+
+    /// A header that states more pixels than the image data can inflate to
+    /// is refused by that, before anything is set aside for the pixels.
+    #[test]
+    fn image_data_too_short_for_its_header_is_refused() {
+        let all_zero = |w, h| rows(w, h, |_, _| 0);
+        // Rows of zeros deflate about a thousandfold, and still decode.
+        let stream = all_zero(4000, 4000);
+        assert!(stream.len() < 4000 * 4001 / 1000, "{}", stream.len());
+        assert!(pixels(gray(4000, 4000, &stream)).unwrap().as_slice().iter().all(|&s| s == 0));
+        for (w, h) in [(16_000, 16_000), (60_000, 60_000), (u32::MAX, u32::MAX)] {
+            let why = pixels(gray(w, h, &all_zero(64, 64))).unwrap_err().to_string();
+            assert!(why.contains("cannot hold") || why.contains("too large to address"), "{w}x{h}: {why}");
+        }
     }
 
     /// A profile up to the limit is returned as stored, and one past it is

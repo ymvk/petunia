@@ -104,6 +104,22 @@ impl Codec {
         };
         if version == 1 { Ok(codec) } else { Err(Error::Codec { code, version }) }
     }
+
+    /// The most bytes a stream of the codec decodes to for each byte it is
+    /// stored in, which no stream passes however well its data compresses.
+    ///
+    /// A BloscLZ or LZ4 match grows by 255 bytes for each length byte after
+    /// its first. A Snappy copy of three bytes makes 64. A DEFLATE match is
+    /// 258 bytes and takes two bits at the least. A zstd block holds up to
+    /// 128 KiB and takes a header of three bytes and one byte more.
+    const fn most_per_byte(self) -> u64 {
+        match self {
+            Codec::BloscLz | Codec::Lz4 => 255,
+            Codec::Snappy => 22,
+            Codec::Zlib => 1032,
+            Codec::Zstd => 32_768,
+        }
+    }
 }
 
 /// How a frame's blocks were shuffled before compressing.
@@ -277,8 +293,14 @@ pub fn decode_to_vec(frame: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
     if h.decoded_len > limit {
         return Err(Error::LimitExceeded { needed: h.decoded_len, limit });
     }
-    let mut out = petunia_kernels::mem::zeroed(h.decoded_len);
     let frame = &frame[..h.frame_len];
+    // The decoded length is the frame's own word. Memory is set aside for it
+    // once every block's streams are found in the frame, each long enough to
+    // decode to its share.
+    for j in 0..if h.decoded_len == 0 { 0 } else { h.blocks() } {
+        check_block(&h, frame, j, h.block_size.min(h.decoded_len - j * h.block_size))?;
+    }
+    let mut out = petunia_kernels::mem::zeroed(h.decoded_len);
     with_scratch(|s| {
         for (j, dst) in out.chunks_mut(h.block_size.max(1)).enumerate() {
             decode_block(&h, frame, j, dst, s)?;
@@ -311,13 +333,18 @@ pub fn decode_range(frame: &[u8], start: usize, out: &mut [u8]) -> Result<(), Er
             if (from, to) == (lo, hi) {
                 decode_block(&h, frame, j, dst, s)?;
             } else {
-                let mut whole = std::mem::take(&mut s.whole);
                 let len = hi - lo;
-                if whole.len() < len {
-                    whole.resize(len, 0);
+                if s.whole.len() < len {
+                    // The block's length is the frame's own word, as above.
+                    check_block(&h, frame, j, len)?;
+                    s.whole.resize(len, 0);
                 }
+                let mut whole = std::mem::take(&mut s.whole);
                 let r = decode_block(&h, frame, j, &mut whole[..len], s);
-                dst.copy_from_slice(&whole[from - lo..to - lo]);
+                // A block that failed leaves what the buffer held before.
+                if r.is_ok() {
+                    dst.copy_from_slice(&whole[from - lo..to - lo]);
+                }
                 s.whole = whole;
                 r?;
             }
@@ -371,15 +398,13 @@ fn decode_block(h: &Header, frame: &[u8], j: usize, out: &mut [u8], s: &mut Scra
     let t = h.typesize;
     let byte = h.shuffle == Shuffle::Byte && t > 1;
     let bit = h.shuffle == Shuffle::Bit && bsize >= t && (bsize / t).is_multiple_of(8);
-    let split = h.flags & 0x10 == 0 && t <= 16 && bsize / t >= 128 && bsize == h.block_size;
-    let streams = if split { t } else { 1 };
-    if !bsize.is_multiple_of(streams) {
-        return Err(Error::Header("split block of partial elements"));
-    }
-    let len = bsize / streams;
+    let len = bsize / streams_of(h, bsize)?;
     let Scratch { block, zstd, .. } = s;
     let staged: &mut [u8] = if byte || bit {
         if block.len() < bsize {
+            // The block's length is the frame's own word: its streams are
+            // found, and held to it, before the buffer grows to it.
+            check_block(h, frame, j, bsize)?;
             block.resize(bsize, 0);
         }
         &mut block[..bsize]
@@ -390,7 +415,7 @@ fn decode_block(h: &Header, frame: &[u8], j: usize, out: &mut [u8], s: &mut Scra
     for dst in staged.chunks_exact_mut(len) {
         let n = read_u32(frame, at, "stream length")?;
         at += 4;
-        let src = frame.get(at..at + n).ok_or(Error::Truncated("stream"))?;
+        let src = at.checked_add(n).and_then(|end| frame.get(at..end)).ok_or(Error::Truncated("stream"))?;
         if n == len {
             dst.copy_from_slice(src);
         } else {
@@ -406,6 +431,43 @@ fn decode_block(h: &Header, frame: &[u8], j: usize, out: &mut [u8], s: &mut Scra
         let whole = bsize / t * t;
         bitunshuffle_direct(t, &block[..whole], &mut out[..whole]);
         out[whole..].copy_from_slice(&block[whole..bsize]);
+    }
+    Ok(())
+}
+
+/// The streams a block of `bsize` decoded bytes is stored in: one, or one for
+/// each byte of an element where the frame splits its blocks.
+#[inline]
+fn streams_of(h: &Header, bsize: usize) -> Result<usize, Error> {
+    let t = h.typesize;
+    let split = h.flags & 0x10 == 0 && t <= 16 && bsize / t >= 128 && bsize == h.block_size;
+    let streams = if split { t } else { 1 };
+    if bsize.is_multiple_of(streams) { Ok(streams) } else { Err(Error::Header("split block of partial elements")) }
+}
+
+/// Whether block `j` of `frame`, of `bsize` decoded bytes, could decode: its
+/// streams lie in the frame, and none is shorter than its codec needs for the
+/// bytes it stands for. Nothing is decoded.
+///
+/// It runs when a buffer is about to grow, which a thread that keeps its
+/// buffers does once, and is kept out of line of the decode.
+#[cold]
+#[inline(never)]
+fn check_block(h: &Header, frame: &[u8], j: usize, bsize: usize) -> Result<(), Error> {
+    if h.is_stored() {
+        return Ok(());
+    }
+    let codec = h.codec.ok_or(Error::Header("block codec"))?;
+    let streams = streams_of(h, bsize)?;
+    let len = bsize / streams;
+    let mut at = read_u32(frame, HEADER + 4 * j, "block table")?;
+    for _ in 0..streams {
+        let n = read_u32(frame, at, "stream length")?;
+        at += 4;
+        at = at.checked_add(n).filter(|&end| end <= frame.len()).ok_or(Error::Truncated("stream"))?;
+        if n != len && len as u64 > n as u64 * codec.most_per_byte() {
+            return Err(Error::Truncated("stream, which is too short for the bytes it stands for"));
+        }
     }
     Ok(())
 }
@@ -572,6 +634,163 @@ mod tests {
         }
         f.extend_from_slice(stream);
         f
+    }
+
+    /// What this thread's buffers hold, after they are emptied by `empty`.
+    fn kept(empty: bool) -> (usize, usize) {
+        SCRATCH.with(|s| {
+            if empty {
+                *s.borrow_mut() = Scratch::default();
+            }
+            (s.borrow().block.capacity(), s.borrow().whole.capacity())
+        })
+    }
+
+    /// A frame may declare any decoded length and block size. Blocks that are
+    /// not in the frame, or whose streams are too short to decode to them,
+    /// are refused with no buffer grown to their size.
+    #[test]
+    fn blocks_the_frame_does_not_hold_take_no_memory() {
+        const MB: usize = 1 << 20;
+        // Twelve megabytes in three blocks of byte-shuffled pairs: a header
+        // and a block table that points past the frame.
+        let mut cut = vec![VERSION, 1, 1 << 5 | 1, 2];
+        for v in [12 * MB, 4 * MB, 28, 4000, 5000, 6000] {
+            cut.extend_from_slice(&(v as u32).to_le_bytes());
+        }
+        // One block of four megabytes as an LZ4 stream of ten bytes, which
+        // can hold 2,550, bit-shuffled.
+        let mut short = frame_of(1, &[0x10; 10], 4 * MB as u32);
+        short[2] |= 0x4;
+        for (what, frame) in [("blocks past the frame", &cut), ("a stream too short", &short)] {
+            let len = header(frame).unwrap().decoded_len;
+            kept(true);
+            assert!(matches!(decode_to_vec(frame, usize::MAX), Err(Error::Truncated(_))), "{what}");
+            assert!(matches!(decode_range(frame, 5, &mut [0u8; 3]), Err(Error::Truncated(_))), "{what}");
+            assert!(matches!(decode_into(frame, &mut vec![0u8; len]), Err(Error::Truncated(_))), "{what}");
+            assert!(decode_into_split(frame, &mut vec![0u8; len], 4).is_err(), "{what}");
+            assert_eq!(kept(false), (0, 0), "{what}");
+        }
+    }
+
+    /// A ranged decode of a block that fails writes nothing of what the
+    /// thread's buffer held from the frame before.
+    #[test]
+    fn a_block_that_fails_leaves_the_output_as_it_was() {
+        let good = frame(0x10 | (1 << 5), 1, 64, &[0x77; 128]);
+        let mut part = [0u8; 10];
+        decode_range(&good, 3, &mut part).unwrap();
+        assert_eq!(part, [0x77; 10]);
+        // An LZ4 stream that ends inside its first literals.
+        let bad = frame_of(1, &[0xFF; 20], 64);
+        let mut part = [0xEE; 10];
+        assert!(decode_range(&bad, 3, &mut part).is_err());
+        assert_eq!(part, [0xEE; 10]);
+    }
+
+    /// Bits written from the lowest of each byte up, as DEFLATE packs them;
+    /// a prefix code goes in from its highest bit.
+    #[derive(Default)]
+    struct LowFirst {
+        bytes: Vec<u8>,
+        n: usize,
+    }
+
+    impl LowFirst {
+        fn put(&mut self, value: u32, bits: u32) {
+            for k in 0..bits {
+                if self.n.is_multiple_of(8) {
+                    self.bytes.push(0);
+                }
+                *self.bytes.last_mut().unwrap() |= ((value >> k & 1) as u8) << (self.n % 8);
+                self.n += 1;
+            }
+        }
+
+        fn code(&mut self, code: u32, bits: u32) {
+            for k in (0..bits).rev() {
+                self.put(code >> k & 1, 1);
+            }
+        }
+    }
+
+    /// Streams that decode to as many bytes for each of their own as their
+    /// codec allows, drawn by hand, since no encoder writes them. They are
+    /// the most a frame can ask of its length, and decode.
+    #[test]
+    fn streams_of_the_highest_ratio_decode() {
+        let lengths = |k: usize| [vec![255u8; k], vec![254]].concat();
+        // LZ4: a literal, then a match one byte back whose length runs on
+        // for 4,000 bytes of 255, and a last sequence of no literals.
+        let lz4 = [&[0x1F, b'a', 1, 0][..], &lengths(4000), &[0]].concat();
+        let lz4_len = 1 + 19 + 255 * 4000 + 254;
+        // BloscLZ: a literal, a match one byte back of the longest length
+        // code and the same length bytes, and the literal a block ends with.
+        let blosclz = [&[0, b'a', 0xE0][..], &lengths(4000), &[0, 0, b'a']].concat();
+        let blosclz_len = 1 + 9 + 255 * 4000 + 254 + 1;
+        // Snappy: the length, a literal, and copies of 64 bytes from one
+        // byte back in three bytes each.
+        let snappy_len = 1 + 64 * 4000;
+        let mut snappy = vec![(snappy_len & 0x7F) as u8 | 0x80, (snappy_len >> 7 & 0x7F) as u8 | 0x80, (snappy_len >> 14) as u8, 0, b'a'];
+        snappy.extend([0xFE, 1, 0].repeat(4000));
+        // zstd: eight blocks of 128 KiB of one byte, four bytes each, in a
+        // frame that declares its size in four bytes.
+        let zstd_len = 8 * (128 << 10);
+        let mut zstd = [&[0x28, 0xB5, 0x2F, 0xFD, 0xA0][..], &(zstd_len as u32).to_le_bytes()].concat();
+        for k in 0..8u32 {
+            zstd.extend_from_slice(&((128 << 10) << 3 | 1 << 1 | u32::from(k == 7)).to_le_bytes()[..3]);
+            zstd.push(b'a');
+        }
+        // zlib: one block whose length code of 258 bytes and whose one
+        // distance code take a bit each, after a literal of two bits.
+        let zlib_len = 1 + 258 * 4000usize;
+        let mut z = LowFirst::default();
+        // The last block, with codes of its own: 286 length codes, one
+        // distance code and 18 lengths of the code they are written in.
+        for (value, bits) in [(1, 1), (2, 2), (29, 5), (0, 5), (14, 4)] {
+            z.put(value, bits);
+        }
+        // In the order 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2,
+        // 14, 1: a run of zeros takes one bit, and lengths 1 and 2 two.
+        for length in [0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2] {
+            z.put(length, 3);
+        }
+        let (zeros, one, two) = ((0, 1), (2, 2), (3, 2));
+        // The lengths: two bits for the literal `a` and for the end of the
+        // block, one for the longest length and for the nearest distance,
+        // and none for the 97, 158 and 28 codes between them.
+        let run = |z: &mut LowFirst, n: u32| {
+            z.code(zeros.0, zeros.1);
+            z.put(n - 11, 7);
+        };
+        run(&mut z, 97);
+        z.code(two.0, two.1);
+        run(&mut z, 138);
+        run(&mut z, 20);
+        z.code(two.0, two.1);
+        run(&mut z, 28);
+        z.code(one.0, one.1);
+        z.code(one.0, one.1);
+        // The literal, the matches and the end.
+        z.code(0b10, 2);
+        for _ in 0..4000 {
+            z.code(0, 1);
+            z.code(0, 1);
+        }
+        z.code(0b11, 2);
+        let n = zlib_len as u64;
+        let (a, b) = ((1 + 97 * n) % 65521, (n + 97 * (n * (n + 1) / 2)) % 65521);
+        let zlib = [&[0x78, 0x01][..], &z.bytes, &((b << 16 | a) as u32).to_be_bytes()].concat();
+
+        for (code, name, stream, len) in
+            [(0, "BloscLZ", blosclz, blosclz_len), (1, "LZ4", lz4, lz4_len), (2, "Snappy", snappy, snappy_len), (3, "zlib", zlib, zlib_len), (4, "zstd", zstd, zstd_len)]
+        {
+            let codec = Codec::of(code, 1).unwrap();
+            let ratio = len as f64 / stream.len() as f64;
+            assert!(ratio > 0.75 * codec.most_per_byte() as f64, "{name}: {ratio}");
+            let out = decode_to_vec(&frame_of(code, &stream, len as u32), usize::MAX).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(out.len() == len && out.iter().all(|&b| b == b'a'), "{name}");
+        }
     }
 
     /// What is wrong with a zlib or zstd stream reaches the error's text.

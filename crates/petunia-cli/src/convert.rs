@@ -21,6 +21,7 @@ use petunia::ome_zarr::model::label::{ImageLabel, LabelSource};
 use petunia::ome_zarr::write::{
     BloscCompressionLevel, BloscCompressor, BloscShuffleMode, Codec, EncodeOptions,
 };
+use petunia::Note;
 
 
 #[derive(clap::Args, Debug)]
@@ -142,7 +143,8 @@ pub struct ConvertArgs {
     ///
     /// A `.zarr` target is one array with no group to hold an index, so it
     /// drops them and says so. An `.ome.tiff` target has no `labels/` concept
-    /// and refuses them.
+    /// either. It refuses this flag, and it leaves out the labels of an
+    /// OME-Zarr source and says so.
     #[arg(long = "labels", value_name = "PATH[:NAME]")]
     labels: Vec<String>,
 }
@@ -332,6 +334,23 @@ impl ChunkShape {
     fn plane(self) -> Vec<u64> {
         vec![self.height, self.width]
     }
+
+    /// The plane as the tile of an OME-TIFF, `(width, height)`.
+    ///
+    /// A TIFF states a tile side in 32 bits, so a larger one is refused.
+    /// Cutting it to its low 32 bits would write tiles of a size nobody asked
+    /// for.
+    fn tile(self) -> Result<(u32, u32), String> {
+        let side = |n: u64| {
+            u32::try_from(n).map_err(|_| {
+                format!(
+                    "--chunk {}x{} is too large for an OME-TIFF, whose tile sides are 32-bit numbers",
+                    self.width, self.height
+                )
+            })
+        };
+        Ok((side(self.width)?, side(self.height)?))
+    }
 }
 
 /// Parse `WxH`.
@@ -432,9 +451,23 @@ fn open_source(
     Ok((crate::input::open_input_scan(input)?, Vec::new()))
 }
 
+/// What a conversion to OME-TIFF says about the `labels/` groups of its source,
+/// which the target has no place for. The wording follows the note a bare
+/// `.zarr` target gives for the same loss.
+fn dropped_source_labels(groups: usize) -> Note {
+    let what = if groups == 1 { "label group" } else { "label groups" };
+    Note::material(format!(
+        "Dropping {groups} {what} of the source: an OME-TIFF has no `labels/` group; write `.ome.zarr` \
+         or `.ozx` to keep them"
+    ))
+}
+
 pub fn run(args: ConvertArgs) -> Result<(), Box<dyn std::error::Error>> {
     let (scan, mut labels) = open_source(&args.input)?;
+    let from_source = labels.len();
     labels.extend(open_label_masks(&args.labels)?);
+    // Notes on what this command leaves out before the writer runs.
+    let mut left_out: Vec<Note> = Vec::new();
 
     // The format flag wins over the extension. An output neither names is left
     // for the library to refuse, which says what it expects.
@@ -453,8 +486,16 @@ pub fn run(args: ConvertArgs) -> Result<(), Box<dyn std::error::Error>> {
     let mut write = EncodeOptions::default();
     let mut tiff = TiffEncodeOptions::default();
     if to_ome_tiff {
-        if !labels.is_empty() {
+        // A mask named on the command line is a request this target cannot
+        // meet, so it is refused. The masks an OME-Zarr source carries were
+        // not asked for by anyone, and no flag turns them off, so those are
+        // left out with a note, as a `.zarr` target leaves them out.
+        if !args.labels.is_empty() {
             return Err("--labels writes an OME-Zarr `labels/` group; an OME-TIFF target has no equivalent".into());
+        }
+        if from_source > 0 {
+            left_out.push(dropped_source_labels(from_source));
+            labels.clear();
         }
         if args.shard.is_some() {
             return Err("--shard is a Zarr sharding-codec option; OME-TIFF has no equivalent".into());
@@ -477,7 +518,7 @@ pub fn run(args: ConvertArgs) -> Result<(), Box<dyn std::error::Error>> {
         // `--chunk` is the TIFF tile size, the same idea under the name each
         // format uses for it. A tile spans every sample of a pixel.
         if let Some(c) = args.chunk {
-            tiff.tile = (c.width as u32, c.height as u32);
+            tiff.tile = c.tile()?;
         }
         if let Some(level) = args.clevel {
             tiff.level = level.min(9);
@@ -534,7 +575,40 @@ pub fn run(args: ConvertArgs) -> Result<(), Box<dyn std::error::Error>> {
     ));
     let started = std::time::Instant::now();
     let report = run_convert(&scan, &args.output, &opts)?;
+    crate::report::notes(&left_out);
     crate::report::notes(&report.notes);
     crate::report::status(&format!("Done in {:.2}s", started.elapsed().as_secs_f64()));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A chunk is a tile of the same sides while they fit in 32 bits, and an
+    /// error naming the flag above that. Cutting a side to its low 32 bits
+    /// would turn 4294967552 into 256.
+    #[test]
+    fn a_chunk_is_an_ome_tiff_tile_only_while_its_sides_fit() {
+        let chunk = |s: &str| parse_chunk_shape(s).expect("a chunk shape");
+        assert_eq!(chunk("1024x512").tile(), Ok((1024, 512)));
+        assert_eq!(chunk("4294967295x16").tile(), Ok((u32::MAX, 16)));
+        for too_large in ["4294967296x512", "512x4294967552", "18446744073709551615x18446744073709551615"] {
+            let refused = chunk(too_large).tile().expect_err(too_large);
+            assert!(refused.contains("--chunk") && refused.contains(too_large), "{refused}");
+        }
+        // A Zarr chunk has 64-bit sides, and keeps them.
+        assert_eq!(chunk("4294967296x512").plane(), vec![512, 4294967296]);
+    }
+
+    /// The note agrees in number with what it counts, and has the shape every
+    /// line on stderr has.
+    #[test]
+    fn the_note_on_dropped_labels_counts_them() {
+        let one = dropped_source_labels(1);
+        let three = dropped_source_labels(3);
+        assert!(one.is_material() && three.is_material());
+        assert!(one.message.starts_with("Dropping 1 label group of the source: an OME-TIFF"), "{}", one.message);
+        assert!(three.message.starts_with("Dropping 3 label groups of the source: an OME-TIFF"), "{}", three.message);
+    }
 }

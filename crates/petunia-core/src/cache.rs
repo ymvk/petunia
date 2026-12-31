@@ -393,6 +393,14 @@ impl CacheStats {
     }
 }
 
+/// Lock a part of the cache, whatever a thread that panicked with it did.
+/// The cache runs none of its callers' code with a lock held, so such a panic
+/// is one of its own and leaves at worst a count off, where refusing the lock
+/// would fail every read that uses the cache from then on.
+fn locked<T>(part: &Mutex<T>) -> MutexGuard<'_, T> {
+    part.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// A sharded, byte-bounded LRU of decoded tiles.
 ///
 /// Cheap to clone through an [`Arc`] and safe to share across the threads
@@ -570,7 +578,7 @@ impl TileCache {
             }
             let Some(i) = best_idx else { return };
             let slot = &self.shards[i];
-            let mut s = slot.shard.lock().expect("tile cache poisoned");
+            let mut s = locked(&slot.shard);
             let before = s.used_bytes;
             if s.evict_oldest(best_stamp, evicted) {
                 slot.publish_oldest(&s);
@@ -591,7 +599,7 @@ impl TileCache {
     pub fn get(&self, key: &TileKey) -> Option<Arc<Array>> {
         let slot = self.shard(key);
         let stamp = self.tick();
-        let mut s = slot.shard.lock().expect("tile cache poisoned");
+        let mut s = locked(&slot.shard);
         let img = s.get(key, stamp);
         if img.is_some() {
             slot.publish_oldest(&s);
@@ -611,7 +619,7 @@ impl TileCache {
         let mut evicted = Vec::new();
         {
             let slot = self.shard(&key);
-            let mut s = slot.shard.lock().expect("tile cache poisoned");
+            let mut s = locked(&slot.shard);
             self.store(slot, &mut s, key, img, &mut evicted);
         }
         self.shrink(&mut evicted);
@@ -634,57 +642,53 @@ impl TileCache {
     where
         F: FnOnce() -> Result<Array>,
     {
-        if self.budget_bytes() == 0 {
-            return Ok(Arc::new(decode()?));
-        }
         let slot = self.shard(&key);
-        let stamp = self.tick();
-        let flight = {
-            let mut s = slot.shard.lock().expect("tile cache poisoned");
-            if let Some(img) = s.touch(&key, stamp) {
-                s.hits += 1;
-                slot.publish_oldest(&s);
-                return Ok(img);
+        // Once more for each decode this thread waited for that failed.
+        loop {
+            if self.budget_bytes() == 0 {
+                return Ok(Arc::new(decode()?));
             }
-            match s.flights.get(&key) {
-                Some(flight) => Err(Arc::clone(flight)),
-                None => {
-                    s.misses += 1;
-                    let flight = Arc::new(Flight { outcome: Mutex::new(Outcome::Running), ready: Condvar::new() });
-                    s.flights.insert(key, Arc::clone(&flight));
-                    Ok(flight)
+            let stamp = self.tick();
+            let flight = {
+                let mut s = locked(&slot.shard);
+                if let Some(img) = s.touch(&key, stamp) {
+                    s.hits += 1;
+                    slot.publish_oldest(&s);
+                    return Ok(img);
                 }
-            }
-        };
-        match flight {
-            Ok(flight) => {
-                let mut landing = Landing { cache: self, key, flight, img: None };
-                let img = Arc::new(decode()?);
-                landing.img = Some(Arc::clone(&img));
-                Ok(img)
-            }
-            Err(flight) => {
-                let mut outcome = flight.outcome.lock().expect("tile cache poisoned");
-                if matches!(*outcome, Outcome::Running) {
-                    outcome = crate::concurrency::blocked(|| {
-                        flight
-                            .ready
-                            .wait_while(outcome, |o| matches!(o, Outcome::Running))
-                            .expect("tile cache poisoned")
-                    });
-                }
-                let img = match &*outcome {
-                    Outcome::Done(img) => Some(Arc::clone(img)),
-                    _ => None,
-                };
-                drop(outcome);
-                match img {
-                    Some(img) => {
-                        slot.shard.lock().expect("tile cache poisoned").hits += 1;
-                        Ok(img)
+                match s.flights.get(&key) {
+                    Some(flight) => Err(Arc::clone(flight)),
+                    None => {
+                        s.misses += 1;
+                        let flight = Arc::new(Flight { outcome: Mutex::new(Outcome::Running), ready: Condvar::new() });
+                        s.flights.insert(key, Arc::clone(&flight));
+                        Ok(flight)
                     }
-                    None => self.get_or_insert_with(key, decode),
                 }
+            };
+            let flight = match flight {
+                Ok(flight) => {
+                    let mut landing = Landing { cache: self, key, flight, img: None };
+                    let img = Arc::new(decode()?);
+                    landing.img = Some(Arc::clone(&img));
+                    return Ok(img);
+                }
+                Err(flight) => flight,
+            };
+            let mut outcome = locked(&flight.outcome);
+            if matches!(*outcome, Outcome::Running) {
+                outcome = crate::concurrency::blocked(|| {
+                    flight.ready.wait_while(outcome, |o| matches!(o, Outcome::Running)).unwrap_or_else(PoisonError::into_inner)
+                });
+            }
+            let img = match &*outcome {
+                Outcome::Done(img) => Some(Arc::clone(img)),
+                _ => None,
+            };
+            drop(outcome);
+            if let Some(img) = img {
+                locked(&slot.shard).hits += 1;
+                return Ok(img);
             }
         }
     }
@@ -695,7 +699,7 @@ impl TileCache {
         self.drop_spares();
         for slot in self.shards.iter() {
             let slots = {
-                let mut s = slot.shard.lock().expect("tile cache poisoned");
+                let mut s = locked(&slot.shard);
                 let before = s.used_bytes;
                 let slots = s.clear();
                 slot.oldest.store(u64::MAX, Ordering::Relaxed);
@@ -736,7 +740,7 @@ impl TileCache {
             ..Default::default()
         };
         for slot in self.shards.iter() {
-            let s = slot.shard.lock().expect("tile cache poisoned");
+            let s = locked(&slot.shard);
             out.hits += s.hits;
             out.misses += s.misses;
             out.entries += s.map.len();
@@ -761,22 +765,23 @@ impl Drop for Landing<'_> {
         let mut evicted = Vec::new();
         let fits = self.img.as_ref().is_some_and(|img| img.as_slice().len() <= self.cache.budget_bytes());
         let slot = self.cache.shard(&self.key);
-        if let Ok(mut s) = slot.shard.lock() {
+        {
+            // The flight is always taken off the shard. One left there with
+            // its outcome set would send every later miss on the key round
+            // again for good.
+            let mut s = locked(&slot.shard);
             s.flights.remove(&self.key);
             if let Some(img) = self.img.as_ref().filter(|_| fits) {
                 self.cache.store(slot, &mut s, self.key, Arc::clone(img), &mut evicted);
             }
         }
-        if let Ok(mut outcome) = self.flight.outcome.lock() {
-            *outcome = match self.img.take() {
-                Some(img) => Outcome::Done(img),
-                None => Outcome::Failed,
-            };
-        }
+        *locked(&self.flight.outcome) = match self.img.take() {
+            Some(img) => Outcome::Done(img),
+            None => Outcome::Failed,
+        };
         self.flight.ready.notify_all();
-        // Room is made once the waiters are woken, so they need not wait on it.
-        // The shrink can take a lock poisoned by a panicking decode elsewhere,
-        // and a drop must not panic in turn.
+        // Room is made once the waiters are woken, so they need not wait on
+        // it, and not while a decode's panic unwinds through here.
         if !std::thread::panicking() {
             self.cache.shrink(&mut evicted);
         }
@@ -1406,6 +1411,27 @@ mod tests {
             assert_eq!(waiter.join().unwrap().unwrap().as_slice(), &[7u8; 32]);
         });
         assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
+
+    /// A panic in a thread that holds part of the cache spoils nothing the
+    /// cache keeps, so the other threads go on using it.
+    #[test]
+    fn a_cache_outlives_a_panic_that_held_part_of_it() {
+        let cache = TileCache::with_shards(1 << 20, 1);
+        cache.insert(key(1), img(64));
+        let broken = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = cache.shards[0].shard.lock().unwrap();
+            panic!("with a shard held");
+        }));
+        assert!(broken.is_err());
+        assert!(cache.get(&key(1)).is_some());
+        cache.insert(key(2), img(64));
+        assert_eq!(cache.get_or_insert_with(key(3), || slow_tile(0, 32)).unwrap().as_slice().len(), 32);
+        assert_eq!(cache.stats().entries, 3);
+        cache.set_budget_bytes(64);
+        assert_eq!(cache.stats().entries, 1);
+        cache.clear();
+        assert_eq!(cache.stats().entries, 0);
     }
 
     #[test]

@@ -286,14 +286,19 @@ impl Flight {
 
     fn wait(&self) -> Option<Planes> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        loop {
-            match &*state {
-                FlightState::Pending => {
-                    state = self.done.wait(state).unwrap_or_else(PoisonError::into_inner);
-                }
-                FlightState::Ready(p) => return Some(Arc::clone(p)),
-                FlightState::Failed => return None,
-            }
+        if matches!(*state, FlightState::Pending) {
+            // Another thread is decoding the block. This one only waits for
+            // it, so a thread of the pool may do its share of the read
+            // meanwhile.
+            state = petunia_core::concurrency::blocked(|| {
+                self.done
+                    .wait_while(state, |s| matches!(s, FlightState::Pending))
+                    .unwrap_or_else(PoisonError::into_inner)
+            });
+        }
+        match &*state {
+            FlightState::Ready(p) => Some(Arc::clone(p)),
+            _ => None,
         }
     }
 
@@ -862,6 +867,17 @@ fn component_at(
     for s in level..=top {
         let (pw, ph) = geom.padded_at(s + 1);
         let parent = windows[windows.len() - 1].parent(i64::from(pw), i64::from(ph));
+        // A region of the level has samples at every scale. One that has none
+        // lies outside the level, or the header's extent or scales are not
+        // those of the codeblocks, and there is nothing to rebuild it from.
+        if parent.x1 <= parent.x0 || parent.y1 <= parent.y0 {
+            return Err(Error::InvalidFormat(format!(
+                "iSyntax: a region at ({}, {}) of level {level} lies outside scale {} of the slide",
+                want.x0,
+                want.y0,
+                s + 1
+            )));
+        }
         windows.push(parent);
     }
     let ll_win = windows[windows.len() - 1];
@@ -1236,6 +1252,38 @@ fn write_rgb(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A region outside what a level's coefficients cover is an error. Its
+    /// windows at the coarser scales are empty, and the rebuild once looked for
+    /// the last sample of an empty row.
+    #[test]
+    fn a_region_outside_the_levels_coefficients_is_an_error() {
+        struct Empty;
+        impl Blocks for Empty {
+            fn bytes(&self, _: u64, _: u64) -> Result<Vec<u8>> {
+                Ok(vec![0; 6])
+            }
+        }
+        let block = |is_ll| crate::blocks::Codeblock { offset: 16 + u64::from(is_ll), length: 6, x: 0, y: 0, component: 0, scale: 6, is_ll, template: 0 };
+        let template = crate::blocks::BlockTemplate { width: 128, height: 128, component: 0, scale: 6, is_ll: false };
+        let index = BlockIndex::new(vec![block(false), block(true)], vec![template], Compressor::V2, 0).unwrap();
+        let read = |geom: Geometry, x: u32, y: u32| {
+            let mut out = [0u8; 3 * 16];
+            read_region_into(
+                &Empty, &index, geom, BandOrder::default(), 255, &BlockCache::default(), 0, x, y, 4, 4, (0, 3), ChannelStorage::Interleaved, &mut out,
+            )
+        };
+        // A slide of 100 x 100 with seven scales is all margin.
+        let narrow = Geometry { padded_width: 100, padded_height: 100, scales: 7 };
+        // One whose header states one scale and whose blocks are of seven.
+        let shallow = Geometry { padded_width: 4096, padded_height: 4096, scales: 1 };
+        for (geom, x, y) in [(narrow, 0, 0), (shallow, 5000, 0), (shallow, 0, 5000), (shallow, 1 << 30, 1 << 30)] {
+            let got = read(geom, x, y);
+            assert!(matches!(got, Err(Error::InvalidFormat(_))), "{geom:?} at ({x}, {y}): {got:?}");
+        }
+        assert!(read(shallow, 0, 0).is_ok());
+        assert!(read(Geometry { padded_width: 4096, padded_height: 4096, scales: 7 }, 100, 100).is_ok());
+    }
 
     /// The cache keeps blocks up to its budget, the oldest leaving first,
     /// and a block it has is not counted twice.

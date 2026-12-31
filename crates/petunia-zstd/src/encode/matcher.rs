@@ -618,11 +618,12 @@ impl Drop for Matcher {
         if self.base == 0 || self.head.len() > KEEP_MAX || self.prev.len() > KEEP_MAX {
             return;
         }
-        let kept = Kept {
-            head: std::mem::take(&mut self.head),
-            prev: std::mem::take(&mut self.prev),
-            base: self.base + self.len as u32,
+        // A frame whose positions the slots cannot tell apart, of 4 GiB or
+        // more, leaves tables the next frame starts over.
+        let Some(base) = u32::try_from(self.len).ok().and_then(|len| self.base.checked_add(len)) else {
+            return;
         };
+        let kept = Kept { head: std::mem::take(&mut self.head), prev: std::mem::take(&mut self.prev), base };
         let _ = KEPT.try_with(|k| k.set(kept));
     }
 }

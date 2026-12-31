@@ -22,11 +22,18 @@ unsafe extern "C" {
     fn fork() -> i32;
     fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
     fn kill(pid: i32, signal: i32) -> i32;
+    fn signal(signal: i32, handler: extern "C" fn(i32)) -> usize;
     fn _exit(code: i32) -> !;
 }
 
 const WNOHANG: i32 = 1;
 const SIGKILL: i32 = 9;
+
+/// Ends a child that the system would end, with no report of a crash.
+extern "C" fn ended(signal: i32) {
+    // SAFETY: ends the child without running anything else.
+    unsafe { _exit(signal) }
+}
 
 /// Whether two pieces of one call run at once, which takes a pool thread.
 fn two_at_once() -> bool {
@@ -54,6 +61,10 @@ fn in_a_child_that(f: impl FnOnce() -> bool, limit: Duration) -> i32 {
     let child = unsafe { fork() };
     assert!(child >= 0, "no process was made");
     if child == 0 {
+        for fatal in [4, 5, 6, 10, 11] {
+            // SAFETY: `ended` does nothing but end the process.
+            unsafe { signal(fatal, ended) };
+        }
         let code = if f() { 0 } else { 1 };
         // SAFETY: ends the child without running anything else.
         unsafe { _exit(code) };
@@ -83,6 +94,12 @@ fn a_forked_child_gets_a_pool_of_its_own() {
     assert_eq!(in_a_child(), 0, "a child of an idle process");
     assert_eq!(in_a_child_that(forked, Duration::from_secs(20)), 0, "a child that knows it is one");
     assert!(!forked());
+
+    // A child that has made no call yet has no pool, and a thread it starts
+    // has kept nothing for a fork. The child of that thread is the first to
+    // look at what a forking thread keeps.
+    let forks_on_a_new_thread = || std::thread::spawn(in_a_child).join().is_ok_and(|end| end == 0);
+    assert_eq!(in_a_child_that(forks_on_a_new_thread, Duration::from_secs(40)), 0, "a child of a new thread of a child");
 
     // Right after calls that start threads, some of them not yet at work.
     for threads in 3..12 {

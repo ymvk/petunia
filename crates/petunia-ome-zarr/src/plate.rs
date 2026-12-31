@@ -123,7 +123,7 @@ impl Plate {
                 self.root
             )));
         }
-        Well::open(self.root.join(path))
+        Well::open(self.root.join(inside(path, "well", "plate")?))
     }
 
     /// Open a well by `(row, column)` *labels* rather than by indices.
@@ -133,6 +133,21 @@ impl Plate {
     pub fn well_by_label(&self, row: &str, column: &str) -> Result<Well> {
         let path = format!("{row}/{column}");
         self.well(&path)
+    }
+}
+
+/// `path` as the plate's or the well's document gives it, when it names a
+/// group below the `parent` it is in.
+///
+/// # Errors
+///
+/// [`Error::InvalidFormat`] for a path that leads out of the parent, which
+/// is one that starts at the root of the file system or goes up through `..`.
+fn inside<'a>(path: &'a str, what: &str, parent: &str) -> Result<&'a str> {
+    if petunia_zarr::store::key_is_safe(path.trim_end_matches('/')) {
+        Ok(path)
+    } else {
+        Err(Error::InvalidFormat(format!("{what} path {path:?} leaves the {parent}")))
     }
 }
 
@@ -185,11 +200,60 @@ impl Well {
             index: idx as u32,
             bound: self.info.images.len() as u32,
         })?;
-        Scan::open(self.root.join(&entry.path))
+        Scan::open(self.root.join(inside(&entry.path, "field", "well")?))
     }
 
     /// Open every field-of-view in declaration order.
     pub fn fields_iter(&self) -> impl Iterator<Item = Result<Scan>> + '_ {
         (0..self.field_count()).map(move |i| self.field(i))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn put(at: &Path, ome: serde_json::Value) {
+        std::fs::create_dir_all(at).unwrap();
+        let doc = json!({"zarr_format": 3, "node_type": "group", "attributes": {"ome": ome}});
+        std::fs::write(at.join("zarr.json"), doc.to_string()).unwrap();
+    }
+
+    /// A plate names its wells by path and a well its fields. A path that
+    /// leads out of the plate is refused, whatever lies where it leads, and
+    /// one inside it still opens.
+    #[test]
+    fn a_well_or_field_outside_the_plate_is_refused() {
+        let dir = std::env::temp_dir().join(format!("petunia-plate-escape-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let well = json!({"version": "0.5", "well": {"images": [{"path": "../../../outside"}, {"path": "0"}]}});
+        let outside = dir.join("outside");
+        put(&outside, well.clone());
+        let absolute = outside.to_string_lossy().to_string();
+        let plate = dir.join("plate.ome.zarr");
+        let entry = |path: &str| json!({"path": path, "rowIndex": 0, "columnIndex": 0});
+        put(&plate, json!({"version": "0.5", "plate": {
+            "columns": [{"name": "1"}], "rows": [{"name": "A"}],
+            "wells": [entry("A/1"), entry("../outside"), entry(&absolute), entry("A/../../outside")],
+        }}));
+        put(&plate.join("A/1"), well);
+
+        let opened = Plate::open(&plate).unwrap();
+        let inside = opened.well("A/1");
+        let leaving: Vec<_> = ["../outside", &absolute, "A/../../outside"].iter().map(|path| opened.well(path)).collect();
+        let fields: Vec<_> = inside.iter().flat_map(|w| [w.field(0), w.field(1)]).collect();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert!(inside.is_ok(), "{:?}", inside.err());
+        for refused in leaving {
+            let said = refused.expect_err("a well outside the plate").to_string();
+            assert!(said.contains("leaves the plate"), "{said}");
+        }
+        // The first field leads out. The second is inside and has no image,
+        // which is another error.
+        let said: Vec<String> = fields.into_iter().map(|f| f.err().expect("no field opens").to_string()).collect();
+        assert!(said[0].contains("leaves the well"), "{}", said[0]);
+        assert!(!said[1].contains("leaves the well"), "{}", said[1]);
     }
 }

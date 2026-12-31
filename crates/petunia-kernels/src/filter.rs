@@ -79,7 +79,8 @@ fn prefix_sum_u8_whole(spp: usize, row: &mut [u8]) {
 /// Running wrapping sum along one row of `spp`-channel native-endian `u16`
 /// pixels in place. A last odd byte is no sample, and is left as it is.
 pub fn prefix_sum_u16_ne(spp: usize, row: &mut [u8]) {
-    let stride = spp * 2;
+    // A pixel of more samples than a row can hold leaves the row as it is.
+    let stride = spp.saturating_mul(2);
     if spp == 0 || row.len() <= stride {
         return;
     }
@@ -957,6 +958,16 @@ mod tests {
                 (s >> 24) as u8
             })
             .collect()
+    }
+
+    #[test]
+    fn a_pixel_wider_than_any_row_leaves_the_row() {
+        for spp in [usize::MAX / 2, usize::MAX / 2 + 1, usize::MAX] {
+            let mut row = [1u8, 2, 3, 4, 5, 6];
+            prefix_sum_u16_ne(spp, &mut row);
+            prefix_sum_u8(spp, &mut row);
+            assert_eq!(row, [1, 2, 3, 4, 5, 6], "{spp} samples a pixel");
+        }
     }
 
     #[test]

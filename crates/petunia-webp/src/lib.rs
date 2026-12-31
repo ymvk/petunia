@@ -203,6 +203,11 @@ pub fn decode_into(data: &[u8], channels: Channels, out: &mut [u8]) -> Result<In
 
 /// Decode a whole file into a new buffer, as [`decode_into`] does.
 ///
+/// The buffer has the size the file's header gives, of up to 16,384 pixels
+/// a side, and a file of a few bytes can be an image of one colour of any
+/// size. For data of unknown origin, read [`info`] first and refuse an image
+/// there is no room for.
+///
 /// # Errors
 ///
 /// As [`decode_into`].

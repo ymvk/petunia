@@ -84,11 +84,14 @@ impl Range {
     /// A zero or negative step is treated as a single value rather than an
     /// error, because the v1 block templates write `0 0 0` and that is a
     /// degenerate axis rather than a broken file.
+    ///
+    /// The numbers are the file's, so a range that spans more than a `u64`
+    /// counts is the largest count there is.
     pub fn count(&self) -> u64 {
         if self.step <= 0 || self.end < self.start {
             return 1;
         }
-        ((self.end - self.start) / self.step + 1) as u64
+        (self.end.abs_diff(self.start) / self.step.unsigned_abs()).saturating_add(1)
     }
 }
 
@@ -132,14 +135,16 @@ impl GeneralHeader {
         (w > 0 && h > 0).then_some((w, h))
     }
 
-    /// Number of pyramid levels the `scale` axis declares.
+    /// Number of pyramid levels the `scale` axis declares, at least one, and
+    /// `u32::MAX` for more than a `u32` counts.
     pub fn levels(&self) -> u32 {
-        self.count("scale").max(1) as u32
+        u32::try_from(self.count("scale").max(1)).unwrap_or(u32::MAX)
     }
 
-    /// Colour components, 3 in the corpus, named `Y`, `Co` and `Cg`.
+    /// Colour components, 3 in the corpus, named `Y`, `Co` and `Cg`. At least
+    /// one, and `u32::MAX` for more than a `u32` counts.
     pub fn components(&self) -> u32 {
-        self.count("component").max(1) as u32
+        u32::try_from(self.count("component").max(1)).unwrap_or(u32::MAX)
     }
 
     /// Micrometres per pixel on x and y, when both spatial axes state one.
@@ -409,10 +414,10 @@ const BLOCK_LENGTHS: (u16, u16) = (0x301D, 0x201E);
 /// This is DICOM's encoding, not a private one, which is why the tables can be
 /// read without knowing what any particular element means.
 fn table_items(raw: &[u8]) -> Result<Vec<Vec<Field<'_>>>> {
-    let total = u32_at(raw, 0).ok_or_else(|| {
+    u32_at(raw, 0).ok_or_else(|| {
         Error::InvalidFormat("iSyntax: index table is too short for its length word".into())
-    })? as usize;
-    let end = (4 + total).min(raw.len());
+    })?;
+    let end = crate::blocks::table_end(raw);
     let mut at = 4usize;
     let mut out = Vec::new();
     while at + 8 <= end {
@@ -422,14 +427,12 @@ fn table_items(raw: &[u8]) -> Result<Vec<Vec<Field<'_>>>> {
                 "iSyntax: expected a DICOM item at {at}, found ({g:04X},{e:04X})"
             )));
         }
-        let len = u32_at(raw, at + 4).unwrap_or(0) as usize;
-        let (body, body_end) = (at + 8, (at + 8 + len).min(end));
+        let (body, body_end) = (at + 8, crate::blocks::value_end(at, u32_at(raw, at + 4).unwrap_or(0), end));
         let mut fields = Vec::new();
         let mut p = body;
         while p + 8 <= body_end {
             let (fg, fe) = (u16_at(raw, p)?, u16_at(raw, p + 2)?);
-            let fl = u32_at(raw, p + 4).unwrap_or(0) as usize;
-            let vend = (p + 8 + fl).min(body_end);
+            let vend = crate::blocks::value_end(p, u32_at(raw, p + 4).unwrap_or(0), body_end);
             fields.push(((fg, fe), &raw[p + 8..vend]));
             p = vend;
         }
@@ -492,11 +495,11 @@ pub fn v2_codeblocks(bytes: &[u8]) -> Result<Vec<Codeblock>> {
         let base = u32_at(co, 0).unwrap_or(0) as u64 | (u32_at(co, 4).unwrap_or(0) as u64) << 32;
         let _ = get(CLUSTER_LENGTH);
         for (i, (o, l)) in u32s(offs).into_iter().zip(u32s(lens)).enumerate() {
-            let offset = base + u64::from(o);
-            if offset + u64::from(l) > bytes.len() as u64 {
-                return Err(Error::InvalidFormat(format!(
-                    "iSyntax: cluster {ci} block {i} runs past the file"
-                )));
+            // Checked sums: a wrapped one would pass for a place in the file.
+            let past = || Error::InvalidFormat(format!("iSyntax: cluster {ci} block {i} runs past the file"));
+            let offset = base.checked_add(u64::from(o)).ok_or_else(past)?;
+            if offset.checked_add(u64::from(l)).is_none_or(|end| end > bytes.len() as u64) {
+                return Err(past());
             }
             out.push(Codeblock { offset, length: u64::from(l), cluster: ci, index: i });
         }
@@ -549,6 +552,12 @@ pub(crate) mod tests {
 
     /// A slide's header, of a WSI without a block index and a label.
     pub(crate) fn doc(version: &str, x: &str, y: &str) -> Vec<u8> {
+        doc_of(version, [x, y, "0 1 2", "0 1 6"])
+    }
+
+    /// [`doc`] with the ranges of its `x`, `y`, `component` and `scale` axes
+    /// as given.
+    pub(crate) fn doc_of(version: &str, [x, y, component, scale]: [&str; 4]) -> Vec<u8> {
         let s = format!(
             r#"<DataObject ObjectType="DPUfsImport">
 <Attribute Name="PIM_DP_UFS_INTERFACE_VERSION" PMSVR="IString">{version}</Attribute>
@@ -577,8 +586,8 @@ pub(crate) mod tests {
 <Attribute Name="UFS_IMAGE_DIMENSION_RANGES" PMSVR="IDataObjectArray"><Array>
 <DataObject ObjectType="UFSImageDimensionRange"><Attribute Name="UFS_IMAGE_DIMENSION_RANGE" PMSVR="IUInt32Array">{x}</Attribute></DataObject>
 <DataObject ObjectType="UFSImageDimensionRange"><Attribute Name="UFS_IMAGE_DIMENSION_RANGE" PMSVR="IUInt32Array">{y}</Attribute></DataObject>
-<DataObject ObjectType="UFSImageDimensionRange"><Attribute Name="UFS_IMAGE_DIMENSION_RANGE" PMSVR="IUInt32Array">0 1 2</Attribute></DataObject>
-<DataObject ObjectType="UFSImageDimensionRange"><Attribute Name="UFS_IMAGE_DIMENSION_RANGE" PMSVR="IUInt32Array">0 1 6</Attribute></DataObject>
+<DataObject ObjectType="UFSImageDimensionRange"><Attribute Name="UFS_IMAGE_DIMENSION_RANGE" PMSVR="IUInt32Array">{component}</Attribute></DataObject>
+<DataObject ObjectType="UFSImageDimensionRange"><Attribute Name="UFS_IMAGE_DIMENSION_RANGE" PMSVR="IUInt32Array">{scale}</Attribute></DataObject>
 <DataObject ObjectType="UFSImageDimensionRange"><Attribute Name="UFS_IMAGE_DIMENSION_RANGE" PMSVR="IUInt32Array">0 1 3</Attribute></DataObject>
 </Array></Attribute>
 </DataObject></Array></Attribute>
@@ -643,6 +652,28 @@ pub(crate) mod tests {
         assert_eq!(Range { start: 0, step: 1, end: 6 }.count(), 7);
         assert_eq!(Range { start: 0, step: 2, end: 254 }.count(), 128);
         assert_eq!(Range { start: 0, step: 0, end: 0 }.count(), 1);
+    }
+
+    /// A range is three numbers of the file's, and the count of one that
+    /// spans more than an `i64` holds is the largest there is.
+    #[test]
+    fn a_range_wider_than_any_axis_is_counted_without_wrapping() {
+        assert_eq!(Range { start: i64::MIN, step: 1, end: i64::MAX }.count(), u64::MAX);
+        assert_eq!(Range { start: -2, step: 1, end: i64::MAX }.count(), i64::MAX as u64 + 3);
+        assert_eq!(Range { start: i64::MIN, step: i64::MAX, end: i64::MAX }.count(), 3);
+        assert_eq!(Range { start: 5, step: 1, end: 4 }.count(), 1);
+    }
+
+    /// More scales or components than a `u32` counts are the most it counts,
+    /// where cutting the count to its low bits made 2^32 scales none at all.
+    #[test]
+    fn a_count_past_a_u32_is_not_cut_to_its_low_bits() {
+        for (range, want) in [("0 1 4294967295", u32::MAX), ("0 1 4294967301", u32::MAX), ("0 1 7", 8)] {
+            let d = doc_of("100.4", ["0 1 52761", "0 1 48279", range, range]);
+            let h = Header::parse(&d).unwrap();
+            let g = h.image(ImageKind::Wsi).unwrap().general.as_ref().unwrap();
+            assert_eq!((g.levels(), g.components()), (want, want), "{range}");
+        }
     }
 
     #[test]

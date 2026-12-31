@@ -155,7 +155,12 @@ pub fn write<W: Write + Seek>(img: &Array, info: &TiffInfo, out: &mut W) -> Resu
     let photometric = if chunky && c >= 3 { 2 } else { 1 };
     let mut first_ifd = 0u64;
     for (k, (offsets, counts)) in strips.iter().enumerate() {
-        pos += pos & 1; // IFDs start on a word boundary
+        // IFDs start on a word boundary, and the byte before one that would
+        // not is written, as not every sink fills a gap that a seek leaves.
+        if pos & 1 == 1 {
+            out.write_all(&[0])?;
+            pos += 1;
+        }
         if k == 0 {
             first_ifd = pos;
         }
@@ -185,9 +190,6 @@ pub fn write<W: Write + Seek>(img: &Array, info: &TiffInfo, out: &mut W) -> Resu
         entries.push(short(339, &vec![format; spp as usize]));
         let last = k + 1 == strips.len();
         let ifd = ifd_bytes(pos, &entries, |len| if last { Ok(0) } else { u32::try_from(pos + len + ((pos + len) & 1)).map_err(|_| too_big()) })?;
-        let pad = vec![0u8; (pos & 1) as usize];
-        out.seek(SeekFrom::Start(pos - pad.len() as u64))?;
-        out.write_all(&pad)?;
         out.write_all(&ifd)?;
         pos += ifd.len() as u64;
         u32::try_from(pos).map_err(|_| too_big())?;
@@ -352,5 +354,49 @@ mod tests {
         let bytes = written(&img, &TiffInfo { mpp: Some((0.25, 0.5)), ..TiffInfo::of(&img) });
         let tags = &pages(&bytes)[0].tags;
         assert_eq!((tags[&282], tags[&283], tags[&296]), (40_000.0, 20_000.0, 3.0));
+    }
+
+    /// A sink that does not move past its end, as a pipe or a socket behind
+    /// a buffer does not.
+    struct NoGaps(Cursor<Vec<u8>>);
+
+    impl Write for NoGaps {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Seek for NoGaps {
+        fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+            let len = self.0.get_ref().len() as u64;
+            match to {
+                SeekFrom::Start(at) if at > len => Err(std::io::Error::other(format!("a seek to {at}, past the {len} bytes written"))),
+                to => self.0.seek(to),
+            }
+        }
+    }
+
+    /// The byte that puts a directory on a word boundary is written, and not
+    /// left to a seek past the end of the file, after strips of an odd and
+    /// of an even count of bytes, and so are the files the same in either.
+    #[test]
+    fn the_byte_before_a_directory_is_written() {
+        for shape in [[1, 1, 3, 5, 1], [1, 1, 4, 5, 1], [1, 3, 3, 3, 1], [2, 1, 5, 7, 3], [1, 1, 3, 3, 3]] {
+            let img = numbered(shape, SampleType::U8);
+            let info = TiffInfo::of(&img);
+            let mut out = NoGaps(Cursor::new(Vec::new()));
+            write(&img, &info, &mut out).unwrap_or_else(|e| panic!("{shape:?}: {e}"));
+            let bytes = out.0.into_inner();
+            assert!(bytes == written(&img, &info), "{shape:?}");
+            let first = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+            assert_eq!(first % 2, 0, "{shape:?}");
+            // Every page is there, with all of its samples.
+            let held: usize = pages(&bytes).iter().map(|p| p.pixels.len()).sum();
+            assert_eq!(held, img.as_slice().len(), "{shape:?}");
+        }
     }
 }

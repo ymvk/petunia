@@ -365,7 +365,7 @@ fn resize<'py>(
 /// Examples
 /// --------
 /// >>> tile = slide.level(0).read_cyx(1, slice(0, 512), slice(0, 512))
-/// >>> shown = petunia.apply_window(tile, slide.channels[1]["window"])
+/// >>> shown = petunia.apply_window(tile, slide.channel_info[1]["window"])
 #[pyfunction]
 #[pyo3(signature = (array, window, dtype = "uint8"))]
 fn apply_window<'py>(

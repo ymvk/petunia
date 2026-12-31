@@ -144,29 +144,26 @@ impl AnnotationGroup {
     ///
     /// The points of shape `i` are `points[offsets[i]..offsets[i + 1]]`. `None`
     /// when `offsets` does not start at 0, end at the number of points and
-    /// never step back, or a coordinate is not finite.
+    /// never step back, when a shape has no points or not the number `shape`
+    /// takes, or when a coordinate is not finite. These are the shapes
+    /// [`AnnotationGroup::push`] takes one at a time.
     pub fn from_f32(shape: Shape, points: Vec<[f32; 2]>, offsets: Vec<u64>) -> Option<Self> {
         let finite = points.iter().all(|p| p[0].is_finite() && p[1].is_finite());
-        (finite && are_offsets(&offsets, points.len()))
+        (finite && are_offsets(shape, &offsets, points.len()))
             .then(|| AnnotationGroup { shapes: vec![shape; offsets.len() - 1], offsets, points: Points::F32(points), ..Self::default() })
     }
 
     /// [`AnnotationGroup::from_f32`] for coordinates of eight bytes.
     pub fn from_f64(shape: Shape, points: Vec<[f64; 2]>, offsets: Vec<u64>) -> Option<Self> {
         let finite = points.iter().all(|p| p[0].is_finite() && p[1].is_finite());
-        (finite && are_offsets(&offsets, points.len()))
+        (finite && are_offsets(shape, &offsets, points.len()))
             .then(|| AnnotationGroup { shapes: vec![shape; offsets.len() - 1], offsets, points: Points::F64(points), ..Self::default() })
     }
 
     /// Add an annotation, or return `false` and add nothing when it has no
     /// points, or not the number `shape` takes, or a coordinate is not finite.
     pub fn push(&mut self, shape: Shape, points: &[[f64; 2]], detail: Detail) -> bool {
-        let count = match shape {
-            Shape::Point => points.len() == 1,
-            Shape::Polyline | Shape::Polygon => !points.is_empty(),
-            Shape::Rectangle | Shape::Ellipse => points.len() == 4,
-        };
-        if !count || points.iter().any(|p| !p[0].is_finite() || !p[1].is_finite()) {
+        if !shape.takes(points.len() as u64) || points.iter().any(|p| !p[0].is_finite() || !p[1].is_finite()) {
             return false;
         }
         if let Points::F32(held) = &self.points {
@@ -233,32 +230,53 @@ impl AnnotationGroup {
     /// Move every point to where `place` puts it.
     ///
     /// For a reader whose file counts from another origin or in another unit.
-    /// A point that comes out as not finite is left as it was.
-    pub fn place(&mut self, place: impl Fn([f64; 2]) -> [f64; 2]) {
+    /// When any point would come out as not finite, in the type the group
+    /// keeps its points in, none is moved. A shape with only some of its
+    /// points moved would be neither the one read nor the one meant. `place`
+    /// is called twice for each point, so it must give the same answer both
+    /// times.
+    ///
+    /// Returns whether the points were moved. A group that was not is still
+    /// where its file counts from, which is not where a caller that placed it
+    /// would look for it.
+    #[must_use = "a group whose points were not moved is still where its file counts from"]
+    pub fn place(&mut self, place: impl Fn([f64; 2]) -> [f64; 2]) -> bool {
+        let single = |p: &[f32; 2]| place(p.map(f64::from)).map(|v| v as f32);
         match &mut self.points {
             Points::F32(points) => {
-                for p in points {
-                    let [x, y] = place(p.map(f64::from)).map(|v| v as f32);
-                    if x.is_finite() && y.is_finite() {
-                        *p = [x, y];
-                    }
+                let moves = points.iter().all(|p| single(p).iter().all(|v| v.is_finite()));
+                if moves {
+                    points.iter_mut().for_each(|p| *p = single(p));
                 }
+                moves
             }
             Points::F64(points) => {
-                for p in points {
-                    let [x, y] = place(*p);
-                    if x.is_finite() && y.is_finite() {
-                        *p = [x, y];
-                    }
+                let moves = points.iter().all(|p| place(*p).iter().all(|v| v.is_finite()));
+                if moves {
+                    points.iter_mut().for_each(|p| *p = place(*p));
                 }
+                moves
             }
         }
     }
 }
 
-/// Whether `offsets` cut `points` points into runs.
-fn are_offsets(offsets: &[u64], points: usize) -> bool {
-    offsets.first() == Some(&0) && offsets.last() == Some(&(points as u64)) && offsets.is_sorted()
+impl Shape {
+    /// Whether one such shape is made of `points` points.
+    fn takes(self, points: u64) -> bool {
+        match self {
+            Shape::Point => points == 1,
+            Shape::Polyline | Shape::Polygon => points > 0,
+            Shape::Rectangle | Shape::Ellipse => points == 4,
+        }
+    }
+}
+
+/// Whether `offsets` cut `points` points into runs that are each a `shape`.
+fn are_offsets(shape: Shape, offsets: &[u64], points: usize) -> bool {
+    offsets.first() == Some(&0)
+        && offsets.last() == Some(&(points as u64))
+        && offsets.windows(2).all(|run| run[1] >= run[0] && shape.takes(run[1] - run[0]))
 }
 
 /// One annotation of an [`AnnotationGroup`].
@@ -374,6 +392,34 @@ mod tests {
         assert_eq!(AnnotationGroup::from_f64(Shape::Point, vec![], vec![0]).unwrap().len(), 0);
     }
 
+    /// A column holds what [`AnnotationGroup::push`] would take one by one.
+    #[test]
+    fn a_column_is_taken_only_with_the_points_its_shape_takes() {
+        let column = |shape, points: usize, offsets: &[u64]| {
+            let single = AnnotationGroup::from_f32(shape, vec![[1.0, 2.0]; points], offsets.to_vec());
+            let double = AnnotationGroup::from_f64(shape, vec![[1.0, 2.0]; points], offsets.to_vec());
+            assert_eq!(single.is_some(), double.is_some(), "{shape:?} {offsets:?}");
+            single.map(|group| group.len())
+        };
+        for (shape, points, offsets, shapes) in [
+            (Shape::Point, 3, &[0, 1, 2, 3][..], Some(3)),
+            (Shape::Point, 3, &[0, 2, 3], None),
+            (Shape::Point, 1, &[0, 0, 1], None),
+            (Shape::Rectangle, 8, &[0, 4, 8], Some(2)),
+            (Shape::Rectangle, 8, &[0, 3, 8], None),
+            (Shape::Rectangle, 3, &[0, 3], None),
+            (Shape::Ellipse, 4, &[0, 4], Some(1)),
+            (Shape::Ellipse, 5, &[0, 5], None),
+            (Shape::Polygon, 5, &[0, 1, 5], Some(2)),
+            (Shape::Polygon, 5, &[0, 0, 5], None),
+            (Shape::Polyline, 2, &[0, 2, 2], None),
+            (Shape::Polyline, 0, &[0, 0], None),
+            (Shape::Polyline, 0, &[0], Some(0)),
+        ] {
+            assert_eq!(column(shape, points, offsets), shapes, "{shape:?} with {points} points cut at {offsets:?}");
+        }
+    }
+
     /// The box of a skewed ellipse is the one around the points it passes.
     #[test]
     fn an_ellipse_is_bounded_by_its_outline() {
@@ -399,9 +445,27 @@ mod tests {
     #[test]
     fn placing_moves_every_point() {
         let mut group = AnnotationGroup::from_f32(Shape::Point, vec![[1.0, 2.0], [3.0, 4.0]], vec![0, 1, 2]).unwrap();
-        group.place(|[x, y]| [x * 2.0 + 1.0, y - 1.0]);
+        assert!(group.place(|[x, y]| [x * 2.0 + 1.0, y - 1.0]));
         assert_eq!(group.coordinates(), Coordinates::F32(&[[3.0, 1.0], [7.0, 3.0]]));
-        group.place(|_| [f64::NAN, 0.0]);
+        assert!(!group.place(|_| [f64::NAN, 0.0]));
         assert_eq!(group.coordinates(), Coordinates::F32(&[[3.0, 1.0], [7.0, 3.0]]));
+    }
+
+    /// A shape with some of its points moved and the rest left is neither
+    /// the shape that was read nor the one that was meant.
+    #[test]
+    fn placing_moves_every_point_or_none() {
+        let corners = [[0.0, 0.0], [4.0, 0.0], [4.0, 3.0], [0.0, 3.0]];
+        let far = |[x, y]: [f64; 2]| if x > 0.0 { [f64::INFINITY, y] } else { [x + 10.0, y + 10.0] };
+        let mut double = AnnotationGroup::default();
+        assert!(double.push(Shape::Rectangle, &corners, Detail::default()));
+        assert!(!double.place(far));
+        assert_eq!(double.coordinates(), Coordinates::F64(&corners));
+        // A number too large for the type the group keeps is not finite in it.
+        let mut single = AnnotationGroup::from_f32(Shape::Polyline, vec![[1.0, 1.0], [2.0, 2.0]], vec![0, 2]).unwrap();
+        assert!(!single.place(|[x, y]| [x * 2.0, if y > 1.0 { 1e300 } else { y }]));
+        assert_eq!(single.coordinates(), Coordinates::F32(&[[1.0, 1.0], [2.0, 2.0]]));
+        assert!(single.place(|[x, y]| [x * 2.0, y + 1.0]));
+        assert_eq!(single.coordinates(), Coordinates::F32(&[[2.0, 2.0], [4.0, 3.0]]));
     }
 }

@@ -51,6 +51,12 @@ const OPEN_FILES: usize = 32;
 /// every page needs. It bounds the pages an element can claim of a file.
 const LEAST_PAGE: u64 = 54;
 
+/// The planes that elements may give to the pages of a sibling on the word of
+/// its size alone. Past them the sibling is opened and its pages are counted,
+/// as a file of any size may hold few pages, and a plane takes memory whether
+/// its page is there or not.
+const UNCOUNTED: u32 = 1 << 16;
+
 /// One file, with its pages.
 pub(crate) struct TiffFile {
     source: Arc<dyn Source>,
@@ -233,12 +239,26 @@ impl FileSet {
         if k == HERE { self.here.is_some() } else { self.files[k as usize].path.is_some() }
     }
 
-    /// The most pages file `k` can hold.
-    fn most_pages(&self, k: u32) -> u32 {
-        match &self.here {
-            Some(here) if k == HERE => here.pages(),
-            _ => u32::try_from(self.files[k as usize].bytes / LEAST_PAGE).unwrap_or(u32::MAX),
+    /// The most pages file `k` can hold, or `None` when it is not there.
+    ///
+    /// The file opened says how many it holds. A sibling says so once it is
+    /// open, which `counted` asks for, and its size bounds them until then.
+    /// One that does not open is taken to hold no more than [`UNCOUNTED`],
+    /// and is an error when it is read.
+    fn most_pages(&self, k: u32, counted: bool) -> Option<u32> {
+        if !self.is_there(k) {
+            return None;
         }
+        if k == HERE
+            && let Some(here) = &self.here
+        {
+            return Some(here.pages());
+        }
+        let by_size = u32::try_from(self.files[k as usize].bytes / LEAST_PAGE).unwrap_or(u32::MAX);
+        if !counted {
+            return Some(by_size);
+        }
+        Some(self.file(k).map_or(by_size.min(UNCOUNTED), |file| file.pages()))
     }
 
     /// The names of the files that are not there.
@@ -348,18 +368,95 @@ fn planes_from(at: PlaneAt, sizes: PlaneAt, order: DimensionOrder) -> impl Itera
     })
 }
 
+/// How many planes [`planes_from`] gives from `at` on, or the largest count
+/// when they are more than that.
+fn planes_left(at: PlaneAt, sizes: PlaneAt, order: DimensionOrder) -> u64 {
+    if at.iter().zip(&sizes).any(|(i, n)| i >= n) {
+        return 0;
+    }
+    let (mut before, mut stride) = (0u128, 1u128);
+    for axis in fastest_first(order) {
+        before += u128::from(at[axis]) * stride;
+        stride *= u128::from(sizes[axis]);
+    }
+    u64::try_from(stride - before).unwrap_or(u64::MAX)
+}
+
+/// The pages of a set's files that the planes of its images may still take.
+///
+/// An entry's first plane always has its page. The planes that follow it take
+/// a page each of what their file holds, over all the images, so that the
+/// planes of a set are no more than its entries and its pages together,
+/// whatever sizes and counts the metadata gives.
+pub(crate) struct Claims<'a> {
+    /// The most pages a file can hold, `None` for one that is not there. With
+    /// `true` the pages are counted where they can be.
+    pages: &'a dyn Fn(u32, bool) -> Option<u32>,
+    /// By file, for those an entry has asked for.
+    files: Vec<Option<Claim>>,
+}
+
+/// What the planes of a set have taken of one file.
+struct Claim {
+    /// The planes that follow an entry's first and have a page of the file.
+    taken: u32,
+    /// The most pages the file can hold.
+    most: u32,
+    /// Whether `most` is a count of the file's pages.
+    counted: bool,
+}
+
+impl<'a> Claims<'a> {
+    pub(crate) fn new(pages: &'a dyn Fn(u32, bool) -> Option<u32>) -> Self {
+        Claims { pages, files: Vec::new() }
+    }
+
+    /// The most pages `file` can hold, for an entry that may give `wanted`
+    /// planes a page of it, or `None` when the file is not there.
+    ///
+    /// The pages are counted before the planes on the word of the file's size
+    /// are more than [`UNCOUNTED`].
+    fn most(&mut self, file: u32, wanted: u64) -> Option<u32> {
+        let at = file as usize;
+        if self.files.get(at).is_none_or(Option::is_none) {
+            let most = (self.pages)(file, false)?;
+            if self.files.len() <= at {
+                self.files.resize_with(at + 1, || None);
+            }
+            self.files[at] = Some(Claim { taken: 0, most, counted: false });
+        }
+        let claim = self.files[at].as_mut()?;
+        if !claim.counted && u64::from(claim.taken) + wanted > u64::from(UNCOUNTED) {
+            claim.most = (self.pages)(file, true).unwrap_or(0);
+            claim.counted = true;
+        }
+        Some(claim.most)
+    }
+
+    /// Give `page` of `file` to one more plane that follows an entry's first,
+    /// unless the file has none left. [`Claims::most`] comes first.
+    fn take(&mut self, file: u32) -> bool {
+        let Some(claim) = self.files.get_mut(file as usize).and_then(Option::as_mut).filter(|claim| claim.taken < claim.most) else { return false };
+        claim.taken += 1;
+        true
+    }
+}
+
 /// Where the planes of `entries` are, for an image of `sizes`, each entry with
-/// the file it means. `most_pages` is the most pages a file can hold.
+/// the file it means. `claims` says which files are there and what their pages
+/// can still hold.
 ///
 /// An entry that gives no `PlaneCount` holds planes up to the first that
 /// another entry names. The standard gives it one plane where it names a page,
-/// and writers that leave the count out mean either.
+/// and writers that leave the count out mean either. An entry of a file that
+/// is not there names its first plane all the same, which no other file's
+/// pages then take.
 fn map_planes(
     entries: &[(&TiffData, u32)],
     sizes: PlaneAt,
     samples: u32,
     order: DimensionOrder,
-    most_pages: impl Fn(u32) -> u32,
+    claims: &mut Claims,
 ) -> BTreeMap<PlaneAt, PageAt> {
     // Some writers count planes from one, and channels in samples.
     let mut firsts: Vec<PlaneAt> = entries.iter().map(|(e, _)| e.first).collect();
@@ -375,18 +472,29 @@ fn map_planes(
     }
 
     let mut named: BTreeMap<PlaneAt, PageAt> = BTreeMap::new();
+    // The first planes of the files that are not there.
+    let mut kept_free: BTreeSet<PlaneAt> = BTreeSet::new();
     for ((entry, file), &first) in entries.iter().zip(&firsts) {
+        let wanted = planes_left(first, sizes, order).min(entry.plane_count.unwrap_or(1).into());
+        let Some(most) = claims.most(*file, wanted) else {
+            kept_free.insert(first);
+            continue;
+        };
         let start = entry.ifd.unwrap_or(0);
-        let count = entry.plane_count.unwrap_or(1).min(most_pages(*file).saturating_sub(start));
-        for (plane, page) in planes_from(first, sizes, order).zip(start..start + count) {
+        let count = entry.plane_count.unwrap_or(1).min(most.saturating_sub(start));
+        for (i, (plane, page)) in planes_from(first, sizes, order).zip(start..start + count).enumerate() {
+            if i > 0 && !claims.take(*file) {
+                break;
+            }
             named.insert(plane, PageAt { file: *file, page });
         }
     }
     let mut filled = named.clone();
     for ((entry, file), &first) in entries.iter().zip(&firsts).filter(|((e, _), _)| e.plane_count.is_none()) {
+        let Some(most) = claims.most(*file, planes_left(first, sizes, order)) else { continue };
         let start = entry.ifd.unwrap_or(0);
-        for (plane, page) in planes_from(first, sizes, order).zip(start..most_pages(*file)).skip(1) {
-            if named.contains_key(&plane) {
+        for (plane, page) in planes_from(first, sizes, order).zip(start..most).skip(1) {
+            if named.contains_key(&plane) || kept_free.contains(&plane) || !claims.take(*file) {
                 break;
             }
             filled.insert(plane, PageAt { file: *file, page });
@@ -401,6 +509,13 @@ struct Naming<'a> {
     files: Vec<Named>,
     /// The file an identifier or a name stands for.
     known: HashMap<String, u32>,
+    /// The file at each path, from the first name that says a folder on. Such
+    /// a name is looked for by its last part too, so it can be a file that
+    /// another name is already. A plain name is the file of that name in the
+    /// folder, which no other plain name is.
+    found: Option<HashMap<PathBuf, u32>>,
+    /// Where the file opened is.
+    own: Option<&'a Path>,
     /// The identifiers that more than one file goes by, which tell nothing.
     shared: HashSet<String>,
     /// The file an element that names none means.
@@ -416,8 +531,26 @@ fn identifier(uuid: &str) -> String {
 impl<'a> Naming<'a> {
     fn add(&mut self, name: String, path: Option<PathBuf>) -> u32 {
         let bytes = path.as_deref().and_then(|p| p.metadata().ok()).map_or(0, |m| m.len());
+        let file = self.files.len() as u32;
+        if let (Some(found), Some(path)) = (&mut self.found, &path) {
+            found.insert(path.clone(), file);
+        }
         self.files.push(Named { name, path, bytes, asked: Vec::new() });
-        self.files.len() as u32 - 1
+        file
+    }
+
+    /// The file already known at `path`, where `name` was found.
+    fn known_at(&mut self, name: &str, path: Option<&Path>) -> Option<u32> {
+        let path = path?;
+        if self.found.is_none() && !name.contains(['/', '\\']) {
+            return None;
+        }
+        let (files, own) = (&self.files, self.own);
+        let found = self.found.get_or_insert_with(|| {
+            let known = files.iter().enumerate().filter_map(|(file, named)| Some((named.path.clone()?, file as u32)));
+            known.chain(own.map(|own| (own.to_owned(), HERE))).collect()
+        });
+        found.get(path).copied()
     }
 
     /// The file `entry` means, or `None` when it names none and the metadata
@@ -433,7 +566,10 @@ impl<'a> Naming<'a> {
                 Some(&file) => file,
                 None => {
                     let path = self.dir.and_then(|dir| sibling(dir, name));
-                    let file = self.add(name.clone(), path);
+                    let file = match self.known_at(name, path.as_deref()) {
+                        Some(file) => file,
+                        None => self.add(name.clone(), path),
+                    };
                     self.known.insert(name.clone(), file);
                     file
                 }
@@ -495,6 +631,8 @@ pub(crate) fn layout(
         dir: path.and_then(Path::parent),
         files: Vec::new(),
         known: HashMap::new(),
+        found: None,
+        own: path.filter(|_| here.is_some()),
         shared: goes_by.into_iter().filter(|(_, names)| names.len() > 1).map(|(id, _)| id).collect(),
         home: ours.then_some(HERE),
     };
@@ -548,8 +686,10 @@ pub(crate) fn layout(
     });
     let set = FileSet { here: here.clone(), files: naming.files, open: Mutex::default() };
     let mut maps: Vec<Option<PlaneMap>> = Vec::with_capacity(meant.len());
+    let most_pages = |file, counted| set.most_pages(file, counted);
+    let mut claims = Claims::new(&most_pages);
     for (image, entries) in ome.images.iter().zip(&meant) {
-        maps.push(map_image(image, entries, &set)?);
+        maps.push(map_image(image, entries, &set, &mut claims)?);
     }
 
     // Metadata that says no more than the order of the pages does.
@@ -587,7 +727,7 @@ pub(crate) fn layout(
 
 /// The map of `image`, whose elements and the files they mean are `entries`,
 /// or `None` when none of its planes is there.
-fn map_image(image: &OmeImage, entries: &[(&TiffData, u32)], set: &FileSet) -> Result<Option<PlaneMap>> {
+fn map_image(image: &OmeImage, entries: &[(&TiffData, u32)], set: &FileSet, claims: &mut Claims) -> Result<Option<PlaneMap>> {
     let there: Vec<(&TiffData, u32)> = entries.iter().copied().filter(|(_, file)| set.is_there(*file)).collect();
     // The samples a page holds say how many channels a plane has. The file
     // opened is asked first, so that no sibling is opened that is not needed.
@@ -620,7 +760,7 @@ fn map_image(image: &OmeImage, entries: &[(&TiffData, u32)], set: &FileSet) -> R
     let planes_c = if size_c.is_multiple_of(samples) { size_c / samples } else { (pixels.channels.len() as u32).max(1) };
     let sizes = [pixels.size_t.max(1), pixels.size_z.max(1), planes_c];
     let order = crate::scan::parse_dim_order(&pixels.dimension_order);
-    let pages = map_planes(&there, sizes, samples, order, |file| set.most_pages(file));
+    let pages = map_planes(entries, sizes, samples, order, claims);
     Ok((!pages.is_empty()).then(|| PlaneMap::compact(pages, sizes, model)))
 }
 
@@ -660,7 +800,8 @@ mod tests {
     /// page)`.
     fn map(entries: &[(TiffData, u32)], sizes: PlaneAt, samples: u32, order: DimensionOrder) -> Vec<(PlaneAt, u32, u32)> {
         let entries: Vec<_> = entries.iter().map(|(e, file)| (e, *file)).collect();
-        map_planes(&entries, sizes, samples, order, |_| 12).into_iter().map(|(at, page)| (at, page.file, page.page)).collect()
+        let mut claims = Claims::new(&|_, _| Some(12));
+        map_planes(&entries, sizes, samples, order, &mut claims).into_iter().map(|(at, page)| (at, page.file, page.page)).collect()
     }
 
     #[test]
@@ -734,5 +875,180 @@ mod tests {
         assert_eq!(map.left_out().unwrap(), "2 of 5 timepoints, 2 of 6 channel planes");
         let whole = PlaneMap::compact(BTreeMap::from([([0; 3], page(0))]), [1; 3], page(0));
         assert_eq!(whole.left_out(), None);
+    }
+
+    /// A file of `pages` pages of one grey pixel each, page `p` the sample
+    /// `tag + p`, whose first page holds `text`.
+    fn pages_of(pages: u32, tag: u8, text: &str) -> Vec<u8> {
+        let mut out = b"II*\0\0\0\0\0".to_vec();
+        let text = format!("{text}\0");
+        let (text_at, text_len) = (out.len() as u32, text.len() as u32);
+        out.extend_from_slice(text.as_bytes());
+        let mut link = 4;
+        for p in 0..pages {
+            let mut entries = vec![(256, 4, 1, 1), (257, 4, 1, 1), (258, 4, 1, 8), (259, 4, 1, 1), (262, 4, 1, 1), (273, 4, 1, 4), (278, 4, 1, 1), (279, 4, 1, 1)];
+            if p == 0 {
+                entries.push((270, 2, text_len, text_at));
+                entries.sort_unstable();
+            }
+            let at = out.len() as u32;
+            let strip = at as usize + 2 + 12 * entries.iter().position(|e| e.0 == 273).unwrap() + 8;
+            out[link..link + 4].copy_from_slice(&at.to_le_bytes());
+            out.extend((entries.len() as u16).to_le_bytes());
+            for (tag, kind, count, value) in entries {
+                out.extend([u16::to_le_bytes(tag), u16::to_le_bytes(kind)].concat());
+                out.extend([u32::to_le_bytes(count), u32::to_le_bytes(value)].concat());
+            }
+            link = out.len();
+            out.extend(0u32.to_le_bytes());
+            // The page's one sample, which its strip offset is set to.
+            let sample_at = out.len() as u32;
+            out.push(tag + p as u8);
+            out[strip..strip + 4].copy_from_slice(&sample_at.to_le_bytes());
+        }
+        out
+    }
+
+    /// A folder of its own for a test's files.
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("petunia-ome-tiff-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The channels of the image `path` opens on, the sample of each of its
+    /// two focal planes for every channel, and its notes as one text.
+    fn channels_of(path: &Path) -> (Vec<[u8; 2]>, String) {
+        let scan = crate::Scan::open(path).unwrap().to_scan();
+        let image = scan.default_image().unwrap();
+        let notes = scan.notes().iter().map(|n| n.message.clone()).collect::<Vec<_>>().join("; ");
+        assert_eq!(image.axes().z.size, 2, "{notes}");
+        let sample = |z, c: u32| {
+            let region = petunia_core::Region::all().level(0).plane(petunia_core::Plane { t: 0, z }).c(c..c + 1);
+            image.read(region).unwrap_or_else(|e| panic!("channel {c}, focal plane {z}: {e}; {notes}")).as_slice()[0]
+        };
+        let channels = (0..image.axes().c.size.max(1)).map(|c| [sample(0, c), sample(1, c)]).collect();
+        (channels, notes)
+    }
+
+    /// The planes of a file that is not there are left out, and no other
+    /// file's pages are read in their place, however many pages the others
+    /// hold.
+    #[test]
+    fn the_planes_of_a_file_that_is_not_there_are_no_other_files() {
+        let entry = |c: u32, name: &str| format!(r#"<TiffData FirstC="{c}"><UUID FileName="{name}.ome.tif">urn:uuid:{name}</UUID></TiffData>"#);
+        let text = format!(
+            r#"<OME><Image ID="Image:0"><Pixels DimensionOrder="XYZCT" Type="uint8" SizeX="1" SizeY="1" SizeZ="2" SizeC="3" SizeT="1">{}{}{}</Pixels></Image></OME>"#,
+            entry(0, "a"),
+            entry(1, "b"),
+            entry(2, "c")
+        );
+        // The file opened holds more pages than its planes, and its
+        // neighbour is not there.
+        let dir = folder("absent-after-ours");
+        std::fs::write(dir.join("a.ome.tif"), pages_of(6, 10, &text)).unwrap();
+        let (channels, notes) = channels_of(&dir.join("a.ome.tif"));
+        assert_eq!(channels, [[10, 11]], "{notes}");
+        assert!(notes.contains("1 of 3 channel planes") && notes.contains("b.ome.tif"), "{notes}");
+        // A sibling is there, whose pages are not counted, and the file
+        // after it is not.
+        std::fs::write(dir.join("b.ome.tif"), pages_of(2, 20, "")).unwrap();
+        let (channels, notes) = channels_of(&dir.join("a.ome.tif"));
+        assert_eq!(channels, [[10, 11], [20, 21]], "{notes}");
+        assert!(notes.contains("2 of 3 channel planes") && notes.contains("c.ome.tif"), "{notes}");
+        // All of them there.
+        std::fs::write(dir.join("c.ome.tif"), pages_of(2, 30, "")).unwrap();
+        assert_eq!(channels_of(&dir.join("a.ome.tif")), (vec![[10, 11], [20, 21], [30, 31]], String::new()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The planes of a set are no more than its entries and the pages of its
+    /// files together, however many planes each entry claims and whichever
+    /// image it is of.
+    #[test]
+    fn planes_are_no_more_than_the_entries_and_the_pages() {
+        let sizes = [5, 1, u32::MAX];
+        let all: Vec<(TiffData, u32)> = (0..5).map(|t| (entry(Some(0), [t, 0, 0], Some(u32::MAX)), 0)).collect();
+        let entries: Vec<_> = all.iter().map(|(e, file)| (e, *file)).collect();
+        let mut claims = Claims::new(&|_, _| Some(12));
+        let first = map_planes(&entries, sizes, 1, DimensionOrder::XYCZT, &mut claims);
+        // Each entry has its first plane, and twelve more planes have the
+        // twelve pages.
+        assert_eq!(first.len(), 5 + 12);
+        let of = |t: u32| first.keys().filter(|at| at[0] == t).count();
+        assert_eq!([of(0), of(1), of(2), of(3), of(4)], [12, 2, 1, 1, 1]);
+        // Another image finds its entries' first planes, and no page left.
+        let second = map_planes(&entries, sizes, 1, DimensionOrder::XYCZT, &mut claims);
+        assert_eq!(second.len(), 5);
+        // A file with no count of its own is asked for one before the planes
+        // on its word are too many.
+        let asked = std::cell::Cell::new(0);
+        let pages = |_, counted| {
+            asked.set(asked.get() + u32::from(counted));
+            Some(if counted { 3 } else { u32::MAX })
+        };
+        let mut claims = Claims::new(&pages);
+        let few = [(entry(Some(0), [0; 3], Some(UNCOUNTED)), 1)];
+        let few: Vec<_> = few.iter().map(|(e, file)| (e, *file)).collect();
+        assert_eq!(map_planes(&few, [1, 1, u32::MAX], 1, DimensionOrder::XYCZT, &mut claims).len(), UNCOUNTED as usize);
+        assert_eq!(asked.get(), 0);
+        let many = [(entry(Some(0), [0; 3], None), 1)];
+        let many: Vec<_> = many.iter().map(|(e, file)| (e, *file)).collect();
+        assert_eq!(map_planes(&many, [1, 1, u32::MAX], 1, DimensionOrder::XYCZT, &mut claims).len(), 1);
+        assert_eq!(asked.get(), 1);
+    }
+
+    #[test]
+    fn the_planes_left_are_counted_in_the_order_of_the_image() {
+        for order in [DimensionOrder::XYZCT, DimensionOrder::XYCTZ, DimensionOrder::XYTZC] {
+            for at in [[0; 3], [1, 0, 2], [1, 2, 3], [0, 2, 0]] {
+                assert_eq!(planes_left(at, [2, 3, 4], order), planes_from(at, [2, 3, 4], order).count() as u64, "{order} from {at:?}");
+            }
+        }
+        assert_eq!(planes_left([0, 3, 0], [2, 3, 4], DimensionOrder::XYZCT), 0);
+        assert_eq!(planes_left([0; 3], [u32::MAX; 3], DimensionOrder::XYZCT), u64::MAX);
+    }
+
+    /// A sibling is asked how many pages it holds before an entry is given
+    /// more planes of it than its size is taken at its word for.
+    #[test]
+    fn a_large_claim_on_a_sibling_is_cut_to_the_pages_it_holds() {
+        let dir = folder("large-claim");
+        let text = r#"<OME><Image ID="Image:0"><Pixels DimensionOrder="XYZCT" Type="uint8" SizeX="1" SizeY="1" SizeZ="1" SizeC="1" SizeT="200000"><TiffData><UUID FileName="b.ome.tif">urn:uuid:b</UUID></TiffData></Pixels></Image></OME>"#;
+        std::fs::write(dir.join("a.ome.tif"), pages_of(1, 10, text)).unwrap();
+        // Three pages, in a file large enough for many more.
+        let mut large = pages_of(3, 20, "");
+        large.resize(LEAST_PAGE as usize * 100_000, 0);
+        std::fs::write(dir.join("b.ome.tif"), large).unwrap();
+        let scan = crate::Scan::open(dir.join("a.ome.tif")).unwrap().to_scan();
+        let image = scan.default_image().unwrap();
+        assert_eq!(image.axes().t.size, 3, "{:?}", scan.notes());
+        for t in 0..3 {
+            let got = image.read(petunia_core::Region::all().level(0).plane(petunia_core::Plane { t, z: 0 })).unwrap();
+            assert_eq!(got.as_slice(), [20 + t as u8]);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A file that entries spell in several ways is one file.
+    #[test]
+    fn a_file_under_several_names_is_one_file() {
+        let dir = folder("several-names");
+        std::fs::write(dir.join("b.ome.tif"), pages_of(1, 0, "")).unwrap();
+        let mut naming = Naming { dir: Some(&dir), files: Vec::new(), known: HashMap::new(), found: None, own: None, shared: HashSet::new(), home: Some(HERE) };
+        naming.add("a.ome.tif".into(), None);
+        let named = |name: &str| TiffData { ifd: None, first: [0; 3], plane_count: None, uuid: None, file: Some(name.into()) };
+        let files: Vec<Option<u32>> = ["b.ome.tif", "/far/away/b.ome.tif", "C:\\data\\b.ome.tif", "gone.ome.tif", "elsewhere/gone.ome.tif"].into_iter().map(|name| naming.file_of(&named(name))).collect();
+        assert_eq!(files, [Some(1), Some(1), Some(1), Some(2), Some(3)]);
+        assert_eq!(naming.files.len(), 4);
+        // In the other order, and for the file opened under a name of
+        // another computer.
+        let own = dir.join("a.ome.tif");
+        std::fs::write(&own, pages_of(1, 0, "")).unwrap();
+        let mut naming = Naming { dir: Some(&dir), files: Vec::new(), known: HashMap::new(), found: None, own: Some(&own), shared: HashSet::new(), home: Some(HERE) };
+        naming.add("a.ome.tif".into(), None);
+        let files: Vec<Option<u32>> = ["sub/b.ome.tif", "b.ome.tif", "D:\\scans\\a.ome.tif"].into_iter().map(|name| naming.file_of(&named(name))).collect();
+        assert_eq!(files, [Some(1), Some(1), Some(HERE)]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -550,6 +550,11 @@ struct Painting {
 /// image starts in, and a band's placements are built on the first read whose
 /// rows its slots can reach, which the camera positions bound without placing
 /// anything.
+///
+/// A manifest may state any number of camera rows, far more than the index
+/// has entries. The bands are then only the rows that hold an entry, so what
+/// a level keeps and what a read looks through grow with the entries the
+/// index holds and not with the rows the manifest states.
 struct Placements {
     /// The level's index entries grouped by band, each with its position in
     /// the index, which orders the placements as they paint.
@@ -584,25 +589,50 @@ impl Placements {
             .map(|e| if u64::from(e.image) < grid { (u64::from(e.image) / per_band) as u32 } else { u32::MAX })
             .collect();
         let bands = band_of.iter().filter(|&&b| b != u32::MAX).max().map_or(0, |&b| b as usize + 1);
-        // A counting sort, one pass to count each band and one to place.
-        let mut band_start = vec![0u32; bands + 1];
-        for &b in band_of.iter().filter(|&&b| b != u32::MAX) {
-            band_start[b as usize + 1] += 1;
-        }
-        for b in 0..bands {
-            band_start[b + 1] += band_start[b];
-        }
-        let mut next = band_start.clone();
         let blank = HierEntry { image: 0, offset: 0, length: 0, file: 0 };
-        let mut grouped = vec![(0, blank); band_start[bands] as usize];
-        for (i, (e, &b)) in entries.iter().zip(&band_of).enumerate() {
-            if b != u32::MAX {
-                grouped[next[b as usize] as usize] = (i as u32, *e);
-                next[b as usize] += 1;
+        // The camera rows that are bands, ascending, and where each starts
+        // in the grouped entries, with one more start for the end.
+        let (rows, band_start, grouped) = if bands <= entries.len() {
+            // Every camera row down to the last with an entry is a band. A
+            // counting sort, one pass to count each band and one to place.
+            let mut band_start = vec![0u32; bands + 1];
+            for &b in band_of.iter().filter(|&&b| b != u32::MAX) {
+                band_start[b as usize + 1] += 1;
             }
-        }
-        let (reach, crosses) = placer.survey(bands as u32);
-        let built = (0..bands).map(|_| OnceValue::new()).collect();
+            for b in 0..bands {
+                band_start[b + 1] += band_start[b];
+            }
+            let mut next = band_start.clone();
+            let mut grouped = vec![(0, blank); band_start[bands] as usize];
+            for (i, (e, &b)) in entries.iter().zip(&band_of).enumerate() {
+                if b != u32::MAX {
+                    grouped[next[b as usize] as usize] = (i as u32, *e);
+                    next[b as usize] += 1;
+                }
+            }
+            ((0..bands as u32).collect::<Vec<u32>>(), band_start, grouped)
+        } else {
+            // The manifest states more camera rows than the index has
+            // entries, as many as it likes, so only the rows that hold an
+            // entry are bands. The sort keeps the entries of a row in the
+            // index's order.
+            let mut order: Vec<u32> = (0..entries.len() as u32).filter(|&i| band_of[i as usize] != u32::MAX).collect();
+            order.sort_by_key(|&i| band_of[i as usize]);
+            let (mut rows, mut band_start) = (Vec::new(), Vec::new());
+            let mut grouped = Vec::with_capacity(order.len());
+            for i in order {
+                let band = band_of[i as usize];
+                if rows.last() != Some(&band) {
+                    rows.push(band);
+                    band_start.push(grouped.len() as u32);
+                }
+                grouped.push((i, entries[i as usize]));
+            }
+            band_start.push(grouped.len() as u32);
+            (rows, band_start, grouped)
+        };
+        let (reach, crosses) = placer.survey(&rows);
+        let built = rows.iter().map(|_| OnceValue::new()).collect();
         Placements { entries: grouped, band_start, reach, built, crosses }
     }
 

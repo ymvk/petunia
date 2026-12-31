@@ -33,6 +33,13 @@ use level::{build_axes, open_all_levels};
 /// remote store.
 type Storage = Arc<dyn petunia_zarr::Store>;
 
+/// The error for what is wrong with the store at `url`. It names the address
+/// without the password or the signature it may carry.
+#[cfg(feature = "remote")]
+fn at_url(url: &str, why: &str) -> Error {
+    Error::InvalidFormat(format!("{}: {why}", petunia_remote::operator::shown(url)))
+}
+
 /// Whether a URL names a `.ozx` archive rather than a directory-backed store.
 ///
 /// The test is the extension alone, on the path segment with any query string
@@ -163,13 +170,11 @@ impl Scan {
         // to be wrong, and a message that describes the *store* without saying
         // which store reads like a format complaint about a typo.
         let contents = load_from_store_via_get(store.as_ref()).map_err(|e| match e {
-            Error::InvalidFormat(why) => Error::InvalidFormat(format!("{url}: {why}")),
+            Error::InvalidFormat(why) => at_url(url, &why),
             other => other,
         })?;
         if contents.images.is_empty() {
-            return Err(Error::InvalidFormat(format!(
-                "no multiscales defined at {url:?}"
-            )));
+            return Err(at_url(url, "no multiscales defined"));
         }
         Self::from_store(PathBuf::from(url), store, contents, false)
     }
@@ -272,6 +277,11 @@ impl Scan {
     /// Each spec's name is the label group's own last path component, so an
     /// ome-zarr to ome-zarr conversion reproduces the source's group names.
     ///
+    /// Each spec's metadata states the pixel size of the mask itself, read
+    /// from the mask's own `coordinateTransformations`, and no pixel size
+    /// when the mask states none. A mask may be stored at another resolution
+    /// than the image it belongs to, or without a unit.
+    ///
     /// ```no_run
     /// # use petunia_ome_zarr::Scan;
     /// let src = Scan::open("slide.ome.zarr")?;
@@ -284,10 +294,33 @@ impl Scan {
             .iter()
             .map(|l| crate::write::LabelSpec {
                 name: l.path.rsplit('/').next().unwrap_or(&l.path).to_string(),
-                source: l.pyramid.to_scan(self.metadata.clone()),
+                source: l.pyramid.to_scan(self.label_metadata(&l.pyramid)),
                 label: l.label.clone(),
             })
             .collect()
+    }
+
+    /// The store's metadata with the pixel size of `label` in place of the
+    /// image's.
+    ///
+    /// A writer takes the pixel size of what it writes from the metadata, so
+    /// the store's own would stamp the image's size on every mask.
+    #[cfg(feature = "write")]
+    fn label_metadata(&self, label: &SeriesPyramid) -> Metadata {
+        use petunia_core::metadata::{MPP_X, MPP_Y, MPP_Z};
+
+        let mut own = Metadata::new();
+        for (k, v) in self.metadata.iter() {
+            if ![MPP_X, MPP_Y, MPP_Z].contains(&k) {
+                own.insert(k, v);
+            }
+        }
+        for (key, um) in [(MPP_X, label.mpp_x()), (MPP_Y, label.mpp_y()), (MPP_Z, label.mpp_z())] {
+            if let Some(um) = um {
+                own.insert(key, format!("{um}"));
+            }
+        }
+        own
     }
 
     /// Borrow the concrete [`SeriesPyramid`] at `idx`, which carries the
@@ -303,7 +336,8 @@ impl Scan {
         &self.root
     }
 
-    /// Enable chunk caching on every level of every series.
+    /// Enable chunk caching on every level of every series and of every
+    /// label.
     ///
     /// Caching is off until this is called. Reads then go through a
     /// size-limited LRU of the level's chunks, so overlapping or revisited
@@ -323,7 +357,8 @@ impl Scan {
     /// ```
     #[must_use]
     pub fn with_chunk_cache(mut self, opts: ChunkCacheOptions) -> Self {
-        for pyramid in &mut self.pyramids {
+        let labels = self.labels.iter_mut().map(|l| &mut l.pyramid);
+        for pyramid in self.pyramids.iter_mut().chain(labels) {
             for level in &mut pyramid.levels {
                 Arc::make_mut(level).set_chunk_cache(opts);
             }

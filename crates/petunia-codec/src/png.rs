@@ -34,6 +34,16 @@ pub fn encode(img: &Array, mpp: Option<(f64, f64)>) -> Result<Vec<u8>> {
 /// pass `2^31 - 1`, so an image that deflates to more takes several chunks.
 const IDAT_MOST: usize = 1 << 30;
 
+/// The most pixels a side of a PNG has: its header holds a side in four
+/// bytes, of which the format leaves the top bit unused.
+const SIDE_MOST: u32 = i32::MAX as u32;
+
+/// Whether a PNG can be `width` by `height` pixels, which is neither none
+/// nor more than [`SIDE_MOST`] a side.
+fn sides_fit(width: u32, height: u32) -> bool {
+    (1..=SIDE_MOST).contains(&width) && (1..=SIDE_MOST).contains(&height)
+}
+
 /// [`encode`], with at most `most` bytes of image data to a chunk.
 fn encode_in_chunks(img: &Array, mpp: Option<(f64, f64)>, most: usize) -> Result<Vec<u8>> {
     let refuse = |reason: String| Error::InvalidOperation { operation: "png::encode", reason };
@@ -42,6 +52,13 @@ fn encode_in_chunks(img: &Array, mpp: Option<(f64, f64)>, most: usize) -> Result
             "a PNG holds one plane, and this image has {} timepoints and {} focal planes",
             img.t(),
             img.z()
+        )));
+    }
+    if !sides_fit(img.width(), img.height()) {
+        return Err(refuse(format!(
+            "a PNG is 1 to {SIDE_MOST} pixels a side, and this image is {} by {}",
+            img.width(),
+            img.height()
         )));
     }
     // PNG colour types: 0 grey, 2 RGB, 4 grey + alpha, 6 RGBA.
@@ -185,39 +202,37 @@ pub fn decode(bytes: &[u8]) -> Result<Option<Decoded>> {
     if filtered > idat_total.saturating_mul(1032).saturating_add(4096) {
         return Err(bad("the data is not the rows the header declares"));
     }
-    let mut pixels = petunia_kernels::mem::zeroed(line * rows);
-    let decode_stream = |stream: &[u8], pixels: &mut [u8]| -> Result<()> {
+    // The rows' buffer is made once the stream has inflated to the rows the
+    // header declares, so data that is no such stream takes no second buffer.
+    let unfiltered = |raw: &[u8]| -> Result<Vec<u8>> {
+        if raw.len() != filtered {
+            return Err(bad("the data is not the rows the header declares"));
+        }
+        let mut pixels = petunia_kernels::mem::zeroed(line * rows);
+        if !unfilter_all(raw, &mut pixels, line, channels) {
+            return Err(bad("a row filter PNG does not define"));
+        }
+        Ok(pixels)
+    };
+    let decode_stream = |stream: &[u8]| -> Result<Vec<u8>> {
         let possible = stream.len().saturating_mul(1032).saturating_add(4096);
         if filtered <= SCRATCH_CAP && filtered <= possible {
-            RAW_SCRATCH.with(|cell| -> Result<()> {
+            RAW_SCRATCH.with(|cell| -> Result<Vec<u8>> {
                 let mut raw = cell.borrow_mut();
                 if raw.len() < filtered {
                     raw.resize(filtered, 0);
                 }
                 let n = deflate::inflate_zlib_into(stream, &mut raw[..filtered])?;
-                if n != filtered {
-                    return Err(bad("the data is not the rows the header declares"));
-                }
-                if !unfilter_all(&raw[..filtered], pixels, line, channels) {
-                    return Err(bad("a row filter PNG does not define"));
-                }
-                Ok(())
+                unfiltered(&raw[..n])
             })
         } else {
-            let raw = deflate::inflate_zlib_sized(stream, filtered)?;
-            if raw.len() != filtered {
-                return Err(bad("the data is not the rows the header declares"));
-            }
-            if !unfilter_all(&raw, pixels, line, channels) {
-                return Err(bad("a row filter PNG does not define"));
-            }
-            Ok(())
+            unfiltered(&deflate::inflate_zlib_sized(stream, filtered)?)
         }
     };
-    if idat_count == 1 {
-        decode_stream(first, &mut pixels)?;
+    let pixels = if idat_count == 1 {
+        decode_stream(first)?
     } else {
-        JOINED_SCRATCH.with(|cell| -> Result<()> {
+        JOINED_SCRATCH.with(|cell| -> Result<Vec<u8>> {
             let mut joined = cell.borrow_mut();
             joined.clear();
             joined.reserve(idat_total);
@@ -231,13 +246,13 @@ pub fn decode(bytes: &[u8]) -> Result<Option<Decoded>> {
                 }
                 pos += 12 + len;
             }
-            let res = decode_stream(&joined, &mut pixels);
+            let res = decode_stream(&joined);
             if joined.capacity() > SCRATCH_CAP {
                 *joined = Vec::new();
             }
             res
-        })?;
-    }
+        })?
+    };
     Ok(Some(Decoded { pixels, width, height, channels: channels as u8 }))
 }
 
@@ -510,6 +525,18 @@ mod tests {
     fn crc32_matches_the_png_spec_vector() {
         // Every PNG ends in an empty IEND chunk with this CRC.
         assert_eq!(petunia_kernels::crc::crc32(b"IEND"), 0xAE42_6082);
+    }
+
+    /// A PNG has at least one pixel and at most `2^31 - 1` a side, and the
+    /// writer makes no file that says otherwise.
+    #[test]
+    fn an_image_of_no_pixels_or_of_a_side_past_the_formats_is_refused() {
+        for (h, w) in [(0, 5), (5, 0), (0, 0)] {
+            let img = Array::from_raw(Vec::new(), [1, 1, h, w, 3], ChannelStorage::Interleaved, SampleType::U8).unwrap();
+            assert!(encode(&img, None).is_err(), "{w} by {h}");
+        }
+        assert!(sides_fit(1, 1) && sides_fit(SIDE_MOST, SIDE_MOST));
+        assert!(!sides_fit(SIDE_MOST + 1, 1) && !sides_fit(1, u32::MAX));
     }
 
     #[test]

@@ -18,6 +18,11 @@ use crate::positions::Position;
 /// positions, so a level's images that span several camera frames are cut
 /// into one placement per frame; otherwise each image is placed whole.
 fn grid(divisions: u32, images: u32, side: u32, levels: u32, positioned: bool) -> Pyramid {
+    grid_of(divisions, (images, images), side, levels, positioned)
+}
+
+/// As [`grid`], of `across` x `down` stored images.
+fn grid_of(divisions: u32, (across, down): (u32, u32), side: u32, levels: u32, positioned: bool) -> Pyramid {
     let nonhier = if positioned {
         "NONHIER_COUNT = 1\nNONHIER_0_NAME = VIMSLIDE_POSITION_BUFFER\nNONHIER_0_COUNT = 1\n\
          NONHIER_0_SECTION = NONHIER_0_SECTION\nNONHIER_0_VAL_0 = default\n\
@@ -26,7 +31,7 @@ fn grid(divisions: u32, images: u32, side: u32, levels: u32, positioned: bool) -
         "NONHIER_COUNT = 0\n"
     };
     let mut ini = format!(
-        "[GENERAL]\nIMAGENUMBER_X = {images}\nIMAGENUMBER_Y = {images}\n\
+        "[GENERAL]\nIMAGENUMBER_X = {across}\nIMAGENUMBER_Y = {down}\n\
          CameraImageDivisionsPerSide = {divisions}\n\n\
          [HIERARCHICAL]\nINDEXFILE = Index.dat\nPAGEELEMENTCOUNT = 128\nPAGELENGTH = 2048\n\
          HIER_COUNT = 1\n{nonhier}HIER_0_NAME = Slide zoom level\n\
@@ -54,6 +59,11 @@ fn record(pyramid: &Pyramid, level: &PyramidLevel) -> Vec<HierEntry> {
         .flat_map(|y| (0..n).step_by(c as usize).map(move |x| (x, y)))
         .map(|(x, y)| HierEntry { image: y * n + x, offset: 0, length: 0, file: 0 })
         .collect()
+}
+
+/// The first `count` camera rows, each a band.
+fn camera_rows(count: u32) -> Vec<u32> {
+    (0..count).collect()
 }
 
 /// Every placement of a level's `entries`, in the order they paint.
@@ -117,7 +127,7 @@ fn cuts_a_fraction_of_a_pixel_wide_paint_their_image_whole() {
             let mut canvas = vec![0; w * h * 3];
             let mut rows: Vec<&mut [u8]> = canvas.chunks_mut(w * 3).collect();
             let mut scratch = Scratch::default();
-            let (_, crosses) = Placer::new(&pyramid, level, side, side, None).survey(images / divisions);
+            let (_, crosses) = Placer::new(&pyramid, level, side, side, None).survey(&camera_rows(images / divisions));
             for p in &placed {
                 paint(p, &src, (0, 0, w as i64, h as i64), (0, 0), crosses, &mut rows, &mut scratch);
             }
@@ -178,6 +188,235 @@ fn bands_find_what_a_whole_level_places() {
             assert_eq!(bands.count(&placer).expect("count"), whole.len());
         }
     }
+}
+
+/// What [`Placer::survey`] finds for `bands`, worked out one camera row and
+/// one camera at a time over every row down to the last band's reach, with a
+/// table as long as the rows and one as long as the columns.
+fn survey_row_by_row(
+    pyramid: &Pyramid,
+    level: &PyramidLevel,
+    side: u32,
+    positions: Option<&PositionBuffer>,
+    bands: &[u32],
+) -> (Vec<(i64, i64)>, (bool, bool)) {
+    let divisions = pyramid.image_divisions.max(1);
+    let cameras_x = pyramid.images_across / divisions;
+    let tiles = level.tiles_per_image.max(1);
+    let step = (level.image_concat.max(1) / tiles).max(1);
+    let beyond = tiles - 1 + step.div_ceil(divisions);
+    let rows = bands.last().map_or(0, |&b| b + 1) + beyond;
+    let cols = cameras_x.max(pyramid.images_across.div_ceil(divisions));
+    let frame = f64::from(side) * f64::from(divisions);
+    // A camera's row in level-0 pixels, from its record or, past the
+    // records, from the grid, and whether a record told it.
+    let camera = |xp: u32, yp: u32| {
+        let cp = yp as usize * cameras_x as usize + xp as usize;
+        match positions.and_then(|buf| buf.positions.get(cp)) {
+            Some(p) => (p.x != 0 || p.y != 0 || (xp == 0 && yp == 0)).then_some((p.x, f64::from(p.y), true)),
+            None => Some((0, (cp as f64 / f64::from(cameras_x).max(1.0)).floor() * frame, false)),
+        }
+    };
+    let mut extent = vec![(f64::INFINITY, f64::NEG_INFINITY); rows as usize];
+    // The row and height of each column's first recorded camera and of its
+    // last so far.
+    type Ends = ((u32, f64), (u32, f64));
+    let mut columns: Vec<Option<Ends>> = vec![None; cameras_x as usize];
+    let (mut across, mut down) = ((0i64, 0i64), (0.0, 0i64));
+    for yp in 0..rows {
+        let mut ends: Option<((u32, i32), (u32, i32))> = None;
+        for xp in 0..cols {
+            let Some((x, y, recorded)) = camera(xp, yp) else { continue };
+            extent[yp as usize] = (extent[yp as usize].0.min(y), extent[yp as usize].1.max(y));
+            if recorded && xp < cameras_x {
+                ends = Some((ends.map_or((xp, x), |e| e.0), (xp, x)));
+                let column = &mut columns[xp as usize];
+                *column = Some((column.map_or((yp, y), |e| e.0), (yp, y)));
+            }
+        }
+        if let Some(((a, xa), (b, xb))) = ends {
+            across = (across.0 + i64::from(xb) - i64::from(xa), across.1 + i64::from(b - a));
+        }
+    }
+    for ((a, ya), (b, yb)) in columns.into_iter().flatten() {
+        down = (down.0 + (yb - ya), down.1 + i64::from(b - a));
+    }
+    let concat = f64::from(level.image_concat.max(1));
+    let reach = bands
+        .iter()
+        .map(|&b| {
+            let b = b as usize;
+            let top = extent[b..b + tiles as usize].iter().map(|e| e.0).fold(f64::INFINITY, f64::min);
+            let bottom = extent[b..=b + beyond as usize].iter().map(|e| e.1).fold(f64::NEG_INFINITY, f64::max);
+            if top.is_finite() {
+                ((top / concat).floor() as i64 - 2, ((bottom + frame) / concat).ceil() as i64 + i64::from(level.image_height) + 2)
+            } else {
+                (0, 0)
+            }
+        })
+        .collect();
+    let crosses = |span: f64, steps: i64| {
+        let overlap = if steps == 0 { 0.0 } else { frame - span / steps as f64 };
+        tiles > 1 && (overlap / concat).abs() < 1.0
+    };
+    (reach, (crosses(across.0 as f64, across.1), crosses(down.0, down.1)))
+}
+
+/// A survey finds for each band what a walk of every camera row and every
+/// camera finds, though it keeps nothing as long as the grid. The grids
+/// are square or not, a whole number of frames or not, and narrower than
+/// one frame. The position records are none, all, cut short in a row or
+/// between two, or more than the grid has cameras, and some cameras took
+/// nothing. The bands are every row, a few of them, or rows far past the
+/// grid.
+#[test]
+fn a_survey_finds_what_a_walk_of_every_camera_finds() {
+    let side = 48;
+    let mut checked = 0;
+    for divisions in [1, 2, 3, 4] {
+        for (across, down) in [(8, 8), (13, 9), (3, 17), (2, 5), (16, 7), (1, 6), (12, 1)] {
+            let pyramid = grid_of(divisions, (across, down), side, 5, true);
+            let (cameras_x, cameras_y) = (across / divisions, down / divisions);
+            let cameras = (cameras_x * cameras_y).max(3);
+            let step = (side * divisions - 7) as i32;
+            let off = |k: u32| (k * 7919 % 23) as i32 - 11;
+            let record = |cp: u32| Position {
+                flag: 1,
+                x: (cp % cameras_x.max(1)) as i32 * step + off(cp),
+                y: (cp / cameras_x.max(1)) as i32 * step + off(cp + 5),
+            };
+            let all: Vec<Position> = (0..cameras + 4).map(record).collect();
+            let mut buffers: Vec<Option<PositionBuffer>> = vec![None];
+            for len in [0, 1, cameras_x as usize, cameras_x as usize + 1, (cameras / 2) as usize, cameras as usize - 1, cameras as usize, all.len()] {
+                for ghosts in [0, 5, 2] {
+                    let mut positions = all[..len.min(all.len())].to_vec();
+                    for cp in (ghosts..positions.len()).step_by(ghosts.max(1) * 3).filter(|_| ghosts > 0) {
+                        positions[cp] = Position { flag: 0, x: 0, y: 0 };
+                    }
+                    buffers.push(Some(PositionBuffer { positions, compressed: false, has_meaningful_flags: true }));
+                }
+            }
+            let last = cameras_y + 2;
+            let lists: [Vec<u32>; 6] =
+                [(0..last).collect(), vec![0], vec![last], vec![1, 5, 6, 3 * last + 7], (0..3 * last).step_by(3).collect(), Vec::new()];
+            for level in &pyramid.levels {
+                for buf in &buffers {
+                    let placer = Placer::new(&pyramid, level, side, side, buf.as_ref());
+                    for bands in &lists {
+                        let want = survey_row_by_row(&pyramid, level, side, buf.as_ref(), bands);
+                        assert_eq!(
+                            placer.survey(bands),
+                            want,
+                            "{across} x {down} images, {divisions} to a frame, level {}, {:?} records, bands {bands:?}",
+                            level.level,
+                            buf.as_ref().map(|b| b.positions.len()),
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(checked, 4 * 7 * 5 * 25 * 6);
+}
+
+/// An index entry of the image numbered `image`.
+fn entry(image: u32) -> HierEntry {
+    HierEntry { image, offset: 0, length: 0, file: 0 }
+}
+
+/// A manifest may state any number of camera rows and columns, and a level
+/// keeps a band for each row that holds an index entry and none for the
+/// rows between, however many the manifest states. Each entry is found
+/// where its row lies, and the entries paint in the index's order.
+#[test]
+fn bands_are_the_camera_rows_that_hold_entries() {
+    // Three million rows of one image each, and three entries, one of them
+    // past the grid.
+    let down = 3_000_000;
+    let pyramid = grid_of(1, (1, down), 4, 1, false);
+    let placer = Placer::new(&pyramid, &pyramid.levels[0], 4, 4, None);
+    let bands = Placements::new(&placer, &[entry(down - 1), entry(5), entry(down)]);
+    assert_eq!((bands.entries.len(), bands.band_start.len(), bands.reach.len(), bands.built.len()), (2, 3, 2, 2));
+    let rows = |from: u32, to: u32| (0, 4 * i64::from(from), 4, 4 * i64::from(to));
+    let at = |rect| bands.meeting(&placer, rect).expect("meeting").iter().map(|p| p.pos_y).collect::<Vec<i32>>();
+    assert_eq!(at(rows(down - 1, down)), [4 * (down as i32 - 1)]);
+    assert_eq!(at(rows(5, 6)), [20]);
+    assert_eq!(at(rows(6, down - 1)), [] as [i32; 0]);
+    assert_eq!(at(rows(0, down)), [4 * (down as i32 - 1), 20]);
+    assert_eq!(bands.count(&placer).expect("count"), 2);
+
+    // The same at as many rows, and then as many columns, as fit a level
+    // whose pixels a placement can still number.
+    let far = 500_000_000;
+    for (across, down) in [(1, far), (far, 1)] {
+        let pyramid = grid_of(1, (across, down), 4, 1, false);
+        let placer = Placer::new(&pyramid, &pyramid.levels[0], 4, 4, None);
+        let bands = Placements::new(&placer, &[entry(far - 1), entry(0)]);
+        assert_eq!(bands.reach.len(), down.min(2) as usize);
+        let found = bands.meeting(&placer, (0, 0, 4 * i64::from(across), 4 * i64::from(down))).expect("meeting");
+        let end = 4 * (far as i32 - 1);
+        assert_eq!(found.iter().map(|p| (p.pos_x, p.pos_y)).collect::<Vec<_>>(), [if down > 1 { (0, end) } else { (end, 0) }, (0, 0)]);
+    }
+
+    // A level whose every image is cut into a million pieces across and
+    // down, over a grid of four million cameras each way, places the few
+    // pieces that are a pixel of its image.
+    let pyramid = grid_of(1, (1 << 22, 1 << 22), 4, 21, true);
+    let level = &pyramid.levels[20];
+    assert_eq!((level.tiles_per_image, level.width, level.height), (1 << 20, 16, 16));
+    let placer = Placer::new(&pyramid, level, 4, 4, None);
+    let bands = Placements::new(&placer, &[entry(0)]);
+    assert_eq!(bands.reach, [(-2, 5 + 4 + 2)]);
+    let found = bands.meeting(&placer, (0, 0, 16, 16)).expect("meeting");
+    let mut pieces: Vec<_> = found.iter().map(|p| (p.pos_y, p.pos_x, p.src_y, p.src_x, p.src_width, p.src_height)).collect();
+    pieces.sort_unstable();
+    let pixels: Vec<_> = (0..4).flat_map(|y| (0..4).map(move |x| (y, x, y as u16, x as u16, 1, 1))).collect();
+    assert_eq!(pieces, pixels);
+}
+
+/// A run of empty cuts ends at the cut that stepping through them one at a
+/// time comes to, for images of fewer pixels than cuts, of as many, and of
+/// more.
+#[test]
+fn a_run_of_empty_cuts_ends_where_stepping_through_it_does() {
+    let mut runs = 0;
+    for count in [1u32, 2, 3, 7, 8, 64, 100, 1000] {
+        for bound in [0u32, 1, 2, 3, 4, 5, 17, 255, 256, 999, 1000, 3000] {
+            let size = f64::from(bound) / f64::from(count);
+            let empty = |i: u32| placer::cut(i + 1, size, bound) == placer::cut(i, size, bound);
+            for i in (0..count).filter(|&i| empty(i)) {
+                let want = (i + 1..count).find(|&j| !empty(j)).unwrap_or(count);
+                assert_eq!(placer::next_cut(i, count, size, bound), want, "cut {i} of {count} in {bound} px");
+                runs += 1;
+            }
+        }
+    }
+    assert!(runs > 5000);
+}
+
+/// A level may cut each image into five hundred million pieces across and
+/// down, the most a manifest can state. The one that holds its one pixel is
+/// placed and the rest are stepped over, so placing an image does not take
+/// a step for each.
+#[test]
+fn an_image_cut_finer_than_its_pixels_is_placed_by_its_pixels() {
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let pyramid = grid_of(1, (1 << 29, 1 << 29), 1, 30, true);
+        let level = &pyramid.levels[29];
+        assert_eq!((level.tiles_per_image, level.width, level.height), (1 << 29, 1, 1));
+        let placer = Placer::new(&pyramid, level, 1, 1, None);
+        let bands = Placements::new(&placer, &[entry(0); 64]);
+        // The piece is half a pixel along its image and half a pixel down,
+        // so it lands at the level's one pixel or the next.
+        let found = bands.meeting(&placer, (0, 0, 2, 2)).expect("meeting");
+        assert_eq!(found.len(), 64);
+        assert!(found.iter().all(|p| (p.src_x, p.src_y, p.src_width, p.src_height, p.dst_width, p.dst_height) == (0, 0, 1, 1, 1, 1)));
+        assert_eq!(bands.count(&placer).expect("count"), 64);
+        done.send(()).expect("the test waits");
+    });
+    wait.recv_timeout(std::time::Duration::from_secs(20)).expect("every piece of every image was stepped through, or one was misplaced");
 }
 
 /// A `w` x `h` RGB source whose pixel at column `x`, row `y` is `px(x, y)`.
@@ -318,11 +557,11 @@ fn frames_cross_where_they_overlap_by_under_a_pixel() {
     }
     let buf = PositionBuffer { positions, compressed: false, has_meaningful_flags: true };
     for level in &pyramid.levels {
-        let (_, crosses) = Placer::new(&pyramid, level, side, side, Some(&buf)).survey(cameras);
+        let (_, crosses) = Placer::new(&pyramid, level, side, side, Some(&buf)).survey(&camera_rows(cameras));
         let cut = level.tiles_per_image > 1;
         let concat = f64::from(level.image_concat);
         assert_eq!(crosses, (cut && 10.0 / concat < 1.0, cut && 40.0 / concat < 1.0), "level {}", level.level);
-        let (_, crosses) = Placer::new(&pyramid, level, side, side, None).survey(cameras);
+        let (_, crosses) = Placer::new(&pyramid, level, side, side, None).survey(&camera_rows(cameras));
         assert_eq!(crosses, (cut, cut), "level {}", level.level);
     }
 }

@@ -242,11 +242,21 @@ impl Czi {
 fn entry_layout(entry: &DirEntry) -> Result<(crate::decode::PixelType, crate::decode::Compression, u32, u32)> {
     let pt = crate::decode::PixelType::from_i32(entry.pixel_type)?;
     let comp = crate::decode::Compression::from_i32(entry.compression);
-    let sx = entry.stored_size(b'X');
-    let sy = entry.stored_size(b'Y');
-    let w = if sx > 0 { sx } else { entry.size(b'X') } as u32;
-    let h = if sy > 0 { sy } else { entry.size(b'Y') } as u32;
+    let w = stored_extent(entry.stored_size(b'X'), entry.size(b'X'))?;
+    let h = stored_extent(entry.stored_size(b'Y'), entry.size(b'Y'))?;
     Ok((pt, comp, w, h))
+}
+
+/// How many pixels a subblock stores along an axis, which is its stored size
+/// where the directory gives one and its size otherwise.
+///
+/// # Errors
+///
+/// When the size that counts is negative. Cast to an unsigned number it would
+/// claim four thousand million pixels.
+pub(crate) fn stored_extent(stored: i32, size: i32) -> Result<u32> {
+    let extent = if stored > 0 { stored } else { size };
+    u32::try_from(extent).map_err(|_| Error::InvalidFormat(format!("CZI subblock with a size of {extent} pixels")))
 }
 
 fn read_metadata(source: &dyn Source, pos: u64) -> Result<String> {
@@ -264,21 +274,27 @@ fn read_metadata(source: &dyn Source, pos: u64) -> Result<String> {
 fn read_directory(source: &dyn Source, pos: u64) -> Result<Vec<DirEntry>> {
     // ZISRAWDIRECTORY: EntryCount(i32) spare[124] -> 128 fixed, then entries.
     // The segment header's UsedSize covers them all, so they are read in one
-    // call, the header reading the whole rest of the file when it declares
-    // less.
+    // call. A header that leaves UsedSize zero means its AllocatedSize, and
+    // one whose size does not reach the entries has them read to the end of
+    // the file.
+    let past = || Error::InvalidFormat("CZI directory segment lies past the end of the file".into());
     let head = source.range(pos, SEG_HEADER + 4)?;
     let count = i32_at(&head, SEG_HEADER).max(0) as usize;
-    let used = u64_at(&head, 24);
-    let start = pos + SEG_HEADER as u64 + 128;
-    let declared = (pos + SEG_HEADER as u64).saturating_add(used).min(source.len());
+    let (allocated, used) = (u64_at(&head, 16), u64_at(&head, 24));
+    let data = pos.checked_add(SEG_HEADER as u64).ok_or_else(past)?;
+    let start = data.checked_add(128).filter(|start| *start <= source.len()).ok_or_else(past)?;
+    let size = if used > 0 { used } else { allocated };
+    let declared = data.saturating_add(size).min(source.len());
     let end = if declared > start { declared } else { source.len() };
-    let all = source.range(start, (end - start) as usize)?;
+    let len = usize::try_from(end - start)
+        .map_err(|_| Error::InvalidFormat("CZI directory larger than this target can address".into()))?;
+    let all = source.range(start, len)?;
     let mut entries = Vec::with_capacity(count.min(all.len() / 32));
     let mut off = 0usize;
     let short = || Error::InvalidFormat("CZI directory runs past its segment".into());
     for _ in 0..count {
         // DirectoryEntryDV fixed part = 32 bytes, then DimensionCount * 20.
-        let fixed = all.get(off..off + 32).ok_or_else(short)?;
+        let fixed = all.get(off..).and_then(|rest| rest.get(..32)).ok_or_else(short)?;
         if &fixed[..2] != b"DV" {
             return Err(Error::InvalidFormat("CZI directory entry not 'DV'".into()));
         }
@@ -287,7 +303,10 @@ fn read_directory(source: &dyn Source, pos: u64) -> Result<Vec<DirEntry>> {
         let compression = i32_at(fixed, 18);
         let pyramid_type = fixed[22];
         let dim_count = i32_at(fixed, 28).max(0) as usize;
-        let dims_bytes = all.get(off + 32..off + 32 + dim_count * 20).ok_or_else(short)?;
+        // The count is the file's claim, and twenty times it may pass what
+        // the target counts to.
+        let dims_len = dim_count.checked_mul(20).ok_or_else(short)?;
+        let dims_bytes = all.get(off + 32..).and_then(|rest| rest.get(..dims_len)).ok_or_else(short)?;
         let mut dims = Vec::with_capacity(dim_count);
         for k in 0..dim_count {
             let d = &dims_bytes[k * 20..k * 20 + 20];
@@ -306,7 +325,198 @@ fn read_directory(source: &dyn Source, pos: u64) -> Result<Vec<DirEntry>> {
             pyramid_type,
             dims,
         });
-        off += 32 + dim_count * 20;
+        off += 32 + dims_len;
     }
     Ok(entries)
+}
+
+/// Made-up CZI files for tests, as bytes.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::SEG_HEADER;
+
+    /// One subblock, as its directory entry and its stored bytes.
+    pub(crate) struct Block {
+        pub pixel_type: i32,
+        pub compression: i32,
+        /// Each dimension's letter, start, size and stored size.
+        pub dims: Vec<(u8, i32, i32, i32)>,
+        pub data: Vec<u8>,
+    }
+
+    /// A segment of `id` holding `data`, with the sizes its header declares.
+    fn segment(id: &[u8], allocated: u64, used: u64, data: &[u8]) -> Vec<u8> {
+        let mut seg = vec![0u8; SEG_HEADER];
+        seg[..id.len()].copy_from_slice(id);
+        seg[16..24].copy_from_slice(&allocated.to_le_bytes());
+        seg[24..32].copy_from_slice(&used.to_le_bytes());
+        seg.extend_from_slice(data);
+        seg
+    }
+
+    /// The directory entry of `block`, whose subblock segment is at `at`.
+    fn entry(block: &Block, at: u64) -> Vec<u8> {
+        let mut e = vec![0u8; 32];
+        e[..2].copy_from_slice(b"DV");
+        e[2..6].copy_from_slice(&block.pixel_type.to_le_bytes());
+        e[6..14].copy_from_slice(&at.to_le_bytes());
+        e[18..22].copy_from_slice(&block.compression.to_le_bytes());
+        e[28..32].copy_from_slice(&(block.dims.len() as i32).to_le_bytes());
+        for &(dim, start, size, stored) in &block.dims {
+            let mut d = [0u8; 20];
+            d[0] = dim;
+            d[4..8].copy_from_slice(&start.to_le_bytes());
+            d[8..12].copy_from_slice(&size.to_le_bytes());
+            d[16..20].copy_from_slice(&stored.to_le_bytes());
+            e.extend_from_slice(&d);
+        }
+        e
+    }
+
+    /// The file's parts in order, which are the header, the metadata, the
+    /// directory and the subblocks, and where the directory segment starts.
+    ///
+    /// `sizes` gives the allocated and used size the directory's header
+    /// declares, from the size its data has.
+    pub(crate) fn file_with(xml: &str, blocks: &[Block], sizes: impl Fn(u64) -> (u64, u64)) -> (Vec<u8>, u64) {
+        let mut meta = vec![0u8; 256];
+        meta[..4].copy_from_slice(&(xml.len() as i32).to_le_bytes());
+        meta.extend_from_slice(xml.as_bytes());
+        let meta_pos = (SEG_HEADER + 512) as u64;
+        let dir_pos = meta_pos + (SEG_HEADER + meta.len()) as u64;
+        let dir_len: usize = 128 + blocks.iter().map(|b| 32 + 20 * b.dims.len()).sum::<usize>();
+
+        let mut at = dir_pos + (SEG_HEADER + dir_len) as u64;
+        let mut dir = vec![0u8; 128];
+        dir[..4].copy_from_slice(&(blocks.len() as i32).to_le_bytes());
+        let mut subblocks = Vec::new();
+        for block in blocks {
+            dir.extend_from_slice(&entry(block, at));
+            let mut data = vec![0u8; 256];
+            data[8..16].copy_from_slice(&(block.data.len() as u64).to_le_bytes());
+            data.extend_from_slice(&block.data);
+            let seg = segment(b"ZISRAWSUBBLOCK", data.len() as u64, data.len() as u64, &data);
+            at += seg.len() as u64;
+            subblocks.extend_from_slice(&seg);
+        }
+
+        let mut head = vec![0u8; 512];
+        head[52..60].copy_from_slice(&dir_pos.to_le_bytes());
+        head[60..68].copy_from_slice(&meta_pos.to_le_bytes());
+        let mut file = segment(b"ZISRAWFILE", 512, 512, &head);
+        file.extend_from_slice(&segment(b"ZISRAWMETADATA", meta.len() as u64, meta.len() as u64, &meta));
+        let (allocated, used) = sizes(dir.len() as u64);
+        file.extend_from_slice(&segment(b"ZISRAWDIRECTORY", allocated, used, &dir));
+        file.extend_from_slice(&subblocks);
+        (file, dir_pos)
+    }
+
+    /// [`file_with`] with a directory whose header declares its true size.
+    pub(crate) fn file(xml: &str, blocks: &[Block]) -> Vec<u8> {
+        file_with(xml, blocks, |n| (n, n)).0
+    }
+
+    /// An uncompressed 8-bit gray subblock of `w x h` pixels at `(x, y)`.
+    pub(crate) fn gray8(x: i32, y: i32, w: i32, h: i32) -> Block {
+        Block {
+            pixel_type: 0,
+            compression: 0,
+            dims: vec![(b'X', x, w, w), (b'Y', y, h, h)],
+            data: (0..w.max(0) as usize * h.max(0) as usize).map(|i| i as u8).collect(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use petunia_core::source::MemSource;
+
+    use super::testing::{file, file_with, gray8};
+    use super::*;
+
+    fn open(bytes: Vec<u8>) -> Result<Czi> {
+        Czi::from_source(Arc::new(MemSource::new(bytes)))
+    }
+
+    #[test]
+    fn a_made_up_file_opens_and_decodes() {
+        let czi = open(file("<x/>", &[gray8(0, 0, 4, 3), gray8(4, 0, 2, 3)])).unwrap();
+        assert_eq!(czi.directory().len(), 2);
+        let img = czi.decode_entry(&czi.directory()[1]).unwrap();
+        assert_eq!((img.width(), img.height()), (2, 3));
+        assert_eq!(img.as_slice(), [0, 1, 2, 3, 4, 5]);
+    }
+
+    /// A file that ends inside its directory segment, wherever it ends, is an
+    /// error. The cuts below end it inside the fixed part, before any entry.
+    #[test]
+    fn a_file_cut_inside_its_directory_is_an_error() {
+        let (bytes, dir_pos) = file_with("<x/>", &[gray8(0, 0, 4, 3)], |n| (n, n));
+        let dir_pos = dir_pos as usize;
+        for cut in [36, 37, 100, 159, 160, 161, 191] {
+            let short = bytes[..dir_pos + cut].to_vec();
+            assert!(open(short).is_err(), "cut {cut} bytes into the directory segment");
+        }
+    }
+
+    /// A source that notes the longest range asked of it.
+    struct Longest(MemSource, AtomicUsize);
+
+    impl Source for Longest {
+        fn len(&self) -> u64 {
+            self.0.len()
+        }
+        fn range(&self, offset: u64, len: usize) -> Result<Cow<'_, [u8]>> {
+            self.1.fetch_max(len, Ordering::Relaxed);
+            self.0.range(offset, len)
+        }
+    }
+
+    /// A segment header may leave its used size zero, and then the allocated
+    /// size is the size. The directory is read by it, and the megabyte of
+    /// pixels after the directory is not.
+    #[test]
+    fn a_directory_with_no_used_size_is_read_by_its_allocated_size() {
+        let blocks = [gray8(0, 0, 1024, 1024)];
+        let (bytes, _) = file_with("<x/>", &blocks, |n| (n + 64, 0));
+        let source = Arc::new(Longest(MemSource::new(bytes), AtomicUsize::new(0)));
+        let czi = Czi::from_source(Arc::clone(&source) as Arc<dyn Source>).unwrap();
+        assert_eq!(czi.directory().len(), 1);
+        assert_eq!(czi.directory()[0].size(b'X'), 1024);
+        let longest = source.1.load(Ordering::Relaxed);
+        assert!(longest < 4096, "a read of {longest} bytes");
+    }
+
+    /// A header that declares no size at all still has its entries found,
+    /// which then lie somewhere before the end of the file.
+    #[test]
+    fn a_directory_with_no_size_at_all_is_read_to_the_end() {
+        let (bytes, _) = file_with("<x/>", &[gray8(0, 0, 4, 3)], |_| (0, 0));
+        assert_eq!(open(bytes).unwrap().directory().len(), 1);
+    }
+
+    /// An entry that claims more dimensions than the directory has bytes for
+    /// is an error, whatever the product of the count comes to.
+    #[test]
+    fn an_entry_with_more_dimensions_than_bytes_is_an_error() {
+        for count in [3i32, 1 << 20, i32::MAX] {
+            let (mut bytes, dir_pos) = file_with("<x/>", &[gray8(0, 0, 4, 3)], |n| (n, n));
+            let at = dir_pos as usize + SEG_HEADER + 128 + 28;
+            bytes[at..at + 4].copy_from_slice(&count.to_le_bytes());
+            assert!(open(bytes).is_err(), "{count} dimensions");
+        }
+    }
+
+    /// A subblock whose size is negative has no pixels to decode, and is not
+    /// one of four thousand million.
+    #[test]
+    fn a_subblock_of_negative_size_is_an_error() {
+        let mut block = gray8(0, 0, 4, 3);
+        block.dims[0] = (b'X', 0, -4, 0);
+        let czi = open(file("<x/>", &[block])).unwrap();
+        let err = czi.decode_entry(&czi.directory()[0]).unwrap_err().to_string();
+        assert!(err.contains("-4"), "{err}");
+    }
 }

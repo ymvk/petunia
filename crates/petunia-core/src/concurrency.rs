@@ -32,7 +32,6 @@
 //! read once, on first use.
 
 use std::cell::Cell;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub use petunia_kernels::pool::{blocked, cores, forked};
@@ -107,10 +106,31 @@ pub fn set_num_threads(n: usize) {
 /// is what [`set_num_threads`] set, or else `PETUNIA_NUM_THREADS` when it
 /// holds a positive number, or else every core.
 pub fn num_threads() -> usize {
-    static DEFAULT: OnceLock<usize> = OnceLock::new();
     match CHOSEN.load(Ordering::Relaxed) {
-        0 => *DEFAULT
-            .get_or_init(|| threads_from(std::env::var("PETUNIA_NUM_THREADS").ok().as_deref()).unwrap_or_else(cores)),
+        0 => default_threads(),
+        n => n,
+    }
+}
+
+/// `PETUNIA_NUM_THREADS` when it holds a positive number, or else every core.
+///
+/// Threads that ask together before there is an answer each work it out, and
+/// all get the one that was kept first. None waits for another, since a
+/// forked process may not get past such a wait. On macOS a thread that has
+/// waited so and then forks ends its child at the child's next wait of the
+/// kind, and anywhere a child copied while another thread was working the
+/// answer out would wait for it for good.
+fn default_threads() -> usize {
+    /// The answer, or zero before there is one.
+    static DEFAULT: AtomicUsize = AtomicUsize::new(0);
+    match DEFAULT.load(Ordering::Relaxed) {
+        0 => {
+            let found = threads_from(std::env::var("PETUNIA_NUM_THREADS").ok().as_deref()).unwrap_or_else(cores).max(1);
+            match DEFAULT.compare_exchange(0, found, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => found,
+                Err(first) => first,
+            }
+        }
         n => n,
     }
 }
@@ -211,7 +231,7 @@ impl UnitThreads {
             return Share { threads: 1, sharing: 1 };
         }
         let round = self.units.saturating_sub(before - before % self.budget).clamp(1, self.budget);
-        Share { threads: self.budget, sharing: self.sharing * round }
+        Share { threads: self.budget, sharing: self.sharing.saturating_mul(round) }
     }
 }
 
@@ -278,6 +298,16 @@ mod tests {
         let inside = UnitThreads::new(2, 8).of(0).pin(|| given(4, 8));
         assert_eq!(inside, [1; 4]);
         assert_eq!(pin(8, || inner_parallelism_at_cost(1.5)), 8, "a pin starts afresh");
+    }
+
+    /// Calls nested deep enough multiply the units that share the threads
+    /// past any number, which is then as many as can be counted.
+    #[test]
+    fn units_shared_past_counting_split_nothing() {
+        let deep = Share { threads: 8, sharing: usize::MAX / 2 };
+        let inner = deep.pin(|| UnitThreads::new(4, 8).of(0));
+        assert_eq!(inner, Share { threads: 8, sharing: usize::MAX });
+        assert_eq!(inner.pin(|| inner_parallelism_at_cost(1.5)), 1);
     }
 
     #[test]

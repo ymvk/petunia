@@ -66,8 +66,18 @@ pub(crate) fn resolve_store(
     Ok(StoreContents { images, labels, labels_left_out })
 }
 
+/// The images and labels of the store in the directory `root`.
+///
+/// A document names its series and its labels by path. A key that such a
+/// path leads out of the directory with is read as absent, as the store of
+/// the arrays refuses it too.
 pub fn load_from_store(root: &Path) -> Result<StoreContents> {
-    let mut fetch = |key: &str| fs::read(root.join(key)).ok();
+    let mut fetch = |key: &str| {
+        if !petunia_zarr::store::key_is_safe(key) {
+            return None;
+        }
+        fs::read(root.join(key)).ok()
+    };
     resolve_store(&mut fetch).map_err(|why| {
         // Common pitfall worth keeping ahead of the structural reason: a URL
         // passed to the local-FS API becomes a relative path whose every key

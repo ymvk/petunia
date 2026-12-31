@@ -96,7 +96,12 @@ impl petunia_zarr::Store for OpendalSyncStore {
                 None => Ok(false),
             };
         };
-        let opts = opendal::options::ReadOptions { range: (start..start + len).into(), ..Default::default() };
+        // The range may be a shard index's, which a damaged shard fills
+        // with any numbers.
+        let Some(end) = start.checked_add(len) else {
+            return Err(Error::InvalidFormat(format!("{key}: bytes {start}..+{len} run past any value's end")));
+        };
+        let opts = opendal::options::ReadOptions { range: (start..end).into(), ..Default::default() };
         let op = self.op()?;
         match blocked(|| op.read_options(key, opts)) {
             Ok(buf) => {
@@ -113,5 +118,31 @@ impl petunia_zarr::Store for OpendalSyncStore {
             Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(map_opendal(key, e)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A shard's index gives each inner chunk an offset and a length, and a
+    /// damaged one may give any. A range whose end is past what an offset can
+    /// be is an error, and a range inside the value still reads.
+    #[test]
+    fn a_range_that_ends_past_any_offset_is_an_error() {
+        let dir = std::env::temp_dir().join(format!("petunia-remote-range-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("v"), b"0123456789").unwrap();
+        let store = build_store_with(&format!("file://{}", dir.display()), &RemoteOptions::default()).unwrap();
+        let mut got = Vec::new();
+        let mut keep = |b: &[u8]| {
+            got.extend_from_slice(b);
+            Ok(())
+        };
+        assert!(store.read("v", Some((2, 3)), &mut keep).unwrap());
+        let past = store.read("v", Some((u64::MAX - 1, 16)), &mut keep);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(matches!(past, Err(Error::InvalidFormat(_))), "{past:?}");
+        assert_eq!(got, b"234");
     }
 }

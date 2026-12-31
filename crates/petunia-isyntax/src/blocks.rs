@@ -63,7 +63,7 @@ use std::collections::BTreeMap;
 use petunia_core::{Error, Result};
 
 use crate::Version;
-use crate::codec::{BLOCK_DIM, Compressor};
+use crate::codec::{BLOCK_DIM, Compressor, check_block_bound};
 use crate::header::ImageKind;
 use crate::xml::{self, Node};
 
@@ -249,7 +249,7 @@ impl Stored {
 }
 
 impl BlockIndex {
-    fn new(
+    pub(crate) fn new(
         blocks: Vec<Codeblock>,
         templates: Vec<BlockTemplate>,
         version: Compressor,
@@ -258,6 +258,11 @@ impl BlockIndex {
         let count = blocks.len();
         let top_scale = blocks.iter().map(|b| b.scale).max().unwrap_or(0);
         check_scale(top_scale)?;
+        // Before any block is read: a block is decoded into planes of its
+        // template's size, however few bytes it is.
+        for t in &templates {
+            check_block_bound(t.width, t.height)?;
+        }
         let mut bands: BTreeMap<(u32, u32, bool), Band> = BTreeMap::new();
         for b in blocks {
             let too_large = |what: &str| {
@@ -346,7 +351,7 @@ impl<'a> Item<'a> {
         let (mut p, mut found) = (0, None);
         while p + 8 <= b.len() {
             let field = (u16_at(b, p), u16_at(b, p + 2));
-            let vend = (p + 8 + u32_at(b, p + 4) as usize).min(b.len());
+            let vend = value_end(p, u32_at(b, p + 4), b.len());
             if field == *tag {
                 found = Some(&b[p + 8..vend]);
             }
@@ -363,12 +368,25 @@ fn items(raw: &[u8], start: usize, end: usize) -> impl Iterator<Item = Item<'_>>
         if at + 8 > end || (u16_at(raw, at), u16_at(raw, at + 2)) != ITEM {
             return None;
         }
-        let len = u32_at(raw, at + 4) as usize;
-        let body_end = (at + 8 + len).min(end);
+        let body_end = value_end(at, u32_at(raw, at + 4), end);
         let item = Item(&raw[at + 8..body_end]);
         at = body_end;
         Some(item)
     })
+}
+
+/// Where the value of a field or item ends, whose tag is at `at` and whose
+/// length word says `len`, and `end` at most.
+///
+/// Summed as `u64`: where a `usize` is 32 bits, a length near `u32::MAX`
+/// would wrap the sum to a place before the value.
+pub(crate) fn value_end(at: usize, len: u32, end: usize) -> usize {
+    (at as u64 + 8 + u64::from(len)).min(end as u64) as usize
+}
+
+/// Where a table's items end, whose first four bytes are their length.
+pub(crate) fn table_end(raw: &[u8]) -> usize {
+    (4 + u64::from(u32_at(raw, 0))).min(raw.len() as u64) as usize
 }
 
 fn u16_at(b: &[u8], o: usize) -> u16 {
@@ -389,12 +407,14 @@ fn u32s(b: &[u8]) -> impl Iterator<Item = u32> + '_ {
     b.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c))
 }
 
-/// `start step end` inclusive, as a count.
+/// `start step end` inclusive, as a count, and the largest count there is
+/// for a range that spans more.
 fn range_count(r: &[i64]) -> usize {
     if r.len() != 3 || r[1] <= 0 || r[2] < r[0] {
         return 1;
     }
-    ((r[2] - r[0]) / r[1] + 1) as usize
+    let steps = r[2].abs_diff(r[0]) / r[1].unsigned_abs();
+    usize::try_from(steps).map_or(usize::MAX, |n| n.saturating_add(1))
 }
 
 /// Read the block templates.
@@ -512,7 +532,10 @@ impl SlotLayout {
     pub fn new(padded_w: u64, padded_h: u64, top: u32, components: usize) -> SlotLayout {
         // One scale halves the grid, and the wavelet splits each axis in two, so
         // the top scale's subband is the image over 2^(top + 1).
-        let subband = |v: u64| v.div_ceil(1 << (top + 1)).div_ceil(BLOCK_DIM as u64) as usize;
+        let subband = |v: u64| {
+            let coefficients = 1u64.checked_shl(top.saturating_add(1)).map_or(1, |step| v.div_ceil(step));
+            usize::try_from(coefficients.div_ceil(BLOCK_DIM as u64)).unwrap_or(usize::MAX)
+        };
         SlotLayout {
             top,
             grid_w: subband(padded_w).max(1),
@@ -522,20 +545,26 @@ impl SlotLayout {
     }
 
     /// The block grid at `scale`, in blocks.
+    ///
+    /// A header may state a slide larger than any, whose grids are more than a
+    /// count holds. Each count here is then the largest there is, and so is
+    /// [`total`](Self::total), which no sequence is as long as.
     pub fn grid(&self, scale: u32) -> (usize, usize) {
         let shift = self.top.saturating_sub(scale);
-        (self.grid_w << shift, self.grid_h << shift)
+        let doubled = |n: usize| 1usize.checked_shl(shift).map_or(usize::MAX, |by| n.saturating_mul(by));
+        (doubled(self.grid_w), doubled(self.grid_h))
     }
 
     /// Slots one component occupies, being every scale's grid then the `LL`
     /// grid.
     pub fn per_component(&self) -> usize {
-        (0..=self.top).map(|s| self.cells(s)).sum::<usize>() + self.grid_w * self.grid_h
+        let grids = (0..=self.top).fold(0usize, |sum, s| sum.saturating_add(self.cells(s)));
+        grids.saturating_add(self.grid_w.saturating_mul(self.grid_h))
     }
 
     fn cells(&self, scale: u32) -> usize {
         let (w, h) = self.grid(scale);
-        w * h
+        w.saturating_mul(h)
     }
 
     /// The number of slots the sequence should hold.
@@ -543,10 +572,11 @@ impl SlotLayout {
     /// Checking this against the sequence's real length is what stops a slide
     /// whose shape this model does not describe from being read as if it did.
     pub fn total(&self) -> usize {
-        self.components * self.per_component()
+        self.components.saturating_mul(self.per_component())
     }
 
-    /// The slot holding a block, from its place in its own band.
+    /// The slot holding a block, from its place in its own band, or `None`
+    /// for a block outside the layout or a slot past what a count holds.
     ///
     /// `gx` and `gy` are block indices within the band's grid, not coefficients
     /// and not pixels.
@@ -558,14 +588,14 @@ impl SlotLayout {
         if gx >= w || gy >= h {
             return None;
         }
-        let mut at = component as usize * self.per_component();
+        let mut at = (component as usize).checked_mul(self.per_component())?;
         // An LL block sits past every scale's grid; a high-pass block past the
         // grids of the scales finer than its own.
         let below = if is_ll { self.top + 1 } else { scale };
         for s in 0..below {
-            at += self.cells(s);
+            at = at.checked_add(self.cells(s))?;
         }
-        Some(at + gy * w + gx)
+        at.checked_add(gy.checked_mul(w)?.checked_add(gx)?)
     }
 }
 
@@ -684,8 +714,7 @@ fn v2_blocks(
         .ok_or_else(|| {
             Error::InvalidFormat("iSyntax: a v2 slide with no UFS_IMAGE_CLUSTER_HEADER_TABLE".into())
         })?;
-    let total = u32_at(&raw, 0) as usize;
-    let end = (4 + total).min(raw.len());
+    let end = table_end(&raw);
 
     let mut out = Vec::new();
     for (ci, f) in items(&raw, 4, end).enumerate() {
@@ -723,11 +752,11 @@ fn v2_blocks(
                     at[axis] += rel.get(k).copied().unwrap_or(0);
                 }
             }
-            let offset = base + u64::from(off);
-            if offset + u64::from(size) > file_len {
-                return Err(Error::InvalidFormat(format!(
-                    "iSyntax: cluster {ci} block {i} runs past the file"
-                )));
+            // Checked sums: a wrapped one would pass for a place in the file.
+            let past = || Error::InvalidFormat(format!("iSyntax: cluster {ci} block {i} runs past the file"));
+            let offset = base.checked_add(u64::from(off)).ok_or_else(past)?;
+            if offset.checked_add(u64::from(size)).is_none_or(|end| end > file_len) {
+                return Err(past());
             }
             out.push(Codeblock {
                 offset,
@@ -776,8 +805,7 @@ fn v1_blocks(
         .ok_or_else(|| {
             Error::InvalidFormat("iSyntax: a v1 slide with no UFS_IMAGE_BLOCK_HEADER_TABLE".into())
         })?;
-    let total = u32_at(&raw, 0) as usize;
-    let end = (4 + total).min(raw.len());
+    let end = table_end(&raw);
     // A coordinate lists one value per dimension, in the header's order.
     let entries: Vec<([i64; 5], usize)> = items(&raw, 4, end)
         .filter_map(|f| {
@@ -892,8 +920,7 @@ fn v1_slots(bytes: &[u8], data_start: u64) -> Result<Vec<(u64, u64)>> {
                 .into(),
         ));
     }
-    let len = u32_at(bytes, at + 4) as usize;
-    let end = (at + 8 + len).min(bytes.len());
+    let end = value_end(at, u32_at(bytes, at + 4), bytes.len());
     Ok(items(bytes, at + 8, end)
         .map(|f| {
             let offset = f.get(&OFFSET).map(|v| u64_at(v, 0)).unwrap_or(0);
@@ -1102,6 +1129,12 @@ mod tests {
     /// (`order[p]` being the axis at position `p`), with every range list and
     /// axis list written to match.
     fn v2_slide(order: [usize; 5]) -> Vec<u8> {
+        v2_slide_of(order, 4096, "0 2 254", ["0 1 1023", "0 1 767", "0 1 2", "0 1 1", "0 1 3"])
+    }
+
+    /// [`v2_slide`] with its cluster at file offset `base`, its high-pass
+    /// template's x range `template_x` and its general ranges `general`.
+    fn v2_slide_of(order: [usize; 5], base: u64, template_x: &str, general: [&str; 5]) -> Vec<u8> {
         use base64::Engine as _;
         let pos = |axis: usize| order.iter().position(|&a| a == axis).unwrap();
         let listed = |ranges: [&str; 5]| -> String {
@@ -1138,7 +1171,7 @@ mod tests {
         let mut body = Vec::new();
         field(&mut body, 0x2019, &words(&[1, 1, 0]));
         field(&mut body, 0x201A, &words(&[0]));
-        field(&mut body, 0x201B, &4096u64.to_le_bytes());
+        field(&mut body, 0x201B, &base.to_le_bytes());
         field(&mut body, 0x201D, &words(&[0, 100, 150]));
         field(&mut body, 0x201E, &words(&[100, 50, 25]));
         let mut table = Vec::new();
@@ -1162,6 +1195,7 @@ mod tests {
         };
         let s = format!(
             r#"<DataObject ObjectType="DPUfsImport">
+<Attribute Name="PIM_DP_UFS_INTERFACE_VERSION" PMSVR="IString">100.4</Attribute>
 <Attribute Name="PIM_DP_SCANNED_IMAGES" PMSVR="IDataObjectArray"><Array>
 <DataObject ObjectType="DPScannedImage">
 <Attribute Name="PIM_DP_IMAGE_TYPE" PMSVR="IString">WSI</Attribute>
@@ -1181,10 +1215,10 @@ mod tests {
 <Attribute Name="UFS_IMAGE_CLUSTER_HEADER_TABLE" PMSVR="IString">{table}</Attribute>
 </DataObject>
 </Array></Attribute></DataObject>"#,
-            t0 = template(["0 2 254", "0 2 254", "1 1 1", "0 1 0", "1 1 3"]),
+            t0 = template([template_x, "0 2 254", "1 1 1", "0 1 0", "1 1 3"]),
             t1 = template(["0 2 254", "0 2 254", "0 1 0", "1 1 1", "0 1 0"]),
             over = indices(&[AXIS_X, AXIS_Y, AXIS_SCALE]),
-            general = listed(["0 1 1023", "0 1 767", "0 1 2", "0 1 1", "0 1 3"]),
+            general = listed(general),
             inside = indices(&[AXIS_X, AXIS_Y, AXIS_SCALE, AXIS_COMPONENT]),
             b0 = block([0, 0, 0, 0], 0),
             b1 = block([256, 0, 0, 0], 0),
@@ -1208,6 +1242,99 @@ mod tests {
             let other = index(&v2_slide(order), Version::V2, 1 << 20).unwrap();
             assert_eq!(other.blocks().collect::<Vec<_>>(), canonical.blocks().collect::<Vec<_>>(), "order {order:?}");
             assert_eq!(other.templates, canonical.templates, "order {order:?}");
+        }
+    }
+
+    const GENERAL: [&str; 5] = ["0 1 1023", "0 1 767", "0 1 2", "0 1 1", "0 1 3"];
+
+    /// A template sizes the planes of every block of its kind, and an empty
+    /// block is six bytes, so one past the format's block size is refused with
+    /// the index and no block of it is decoded.
+    #[test]
+    fn a_template_past_the_formats_block_size_is_refused() {
+        for (x, said) in [("0 2 256", "129 x 128"), ("0 2 131070", "65536 x 128"), ("0 1 9223372036854775807", "x 128")] {
+            let slide = v2_slide_of([0, 1, 2, 3, 4], 4096, x, GENERAL);
+            let why = index(&slide, Version::V2, 1 << 20).expect_err("too large a block").to_string();
+            assert!(why.contains(said) && why.contains("128 x 128"), "{x}: {why}");
+        }
+        let small = v2_slide_of([0, 1, 2, 3, 4], 4096, "0 2 126", GENERAL);
+        assert_eq!(index(&small, Version::V2, 1 << 20).unwrap().templates[0].width, 64);
+    }
+
+    /// A cluster's offset is a `u64` of the file's and its blocks' offsets are
+    /// added to it. A sum past what a `u64` holds is past the file too.
+    #[test]
+    fn a_block_whose_offset_wraps_is_past_the_file() {
+        // The blocks lie 0, 100 and 150 bytes into the cluster, 100, 50 and 25 long.
+        for base in [u64::MAX, u64::MAX - 99, u64::MAX - 120, u64::MAX - 174, (1 << 20) - 174] {
+            let slide = v2_slide_of([0, 1, 2, 3, 4], base, "0 2 254", GENERAL);
+            let why = index(&slide, Version::V2, 1 << 20).expect_err("past the file").to_string();
+            assert!(why.contains("runs past the file"), "{base}: {why}");
+        }
+        let fits = v2_slide_of([0, 1, 2, 3, 4], (1 << 20) - 175, "0 2 254", GENERAL);
+        assert!(index(&fits, Version::V2, 1 << 20).is_ok());
+    }
+
+    #[test]
+    fn a_range_wider_than_any_axis_is_counted_without_wrapping() {
+        assert_eq!(range_count(&[i64::MIN, 1, i64::MAX]), usize::MAX);
+        assert_eq!(range_count(&[-2, 1, i64::MAX]), usize::try_from(i64::MAX as u64 + 3).unwrap_or(usize::MAX));
+        assert_eq!(range_count(&[i64::MIN, i64::MAX, i64::MAX]), 3);
+        assert_eq!(range_count(&[5, 1, 4]), 1);
+    }
+
+    /// The slots of a slide larger than any are more than a count holds. They
+    /// then come to the largest count there is, which no sequence is as long
+    /// as, where a wrapped count could match a short one.
+    #[test]
+    fn a_slot_layout_past_what_a_count_holds_matches_no_sequence() {
+        for (w, h, top, components) in [
+            (u64::MAX, u64::MAX, 0, 3),
+            (1 << 40, 1 << 40, 30, 3),
+            (1 << 20, 1 << 20, 30, usize::MAX),
+            (u64::MAX, 1, 30, 1),
+        ] {
+            let layout = SlotLayout::new(w, h, top, components);
+            assert_eq!(layout.total(), usize::MAX, "{w} x {h}, {top}, {components}");
+            assert_eq!(layout.per_component().min(layout.total()), layout.per_component());
+            assert_eq!(layout.slot(0, 0, false, 0, 0), Some(0));
+            // The last slot of all is past what a count holds, or at it.
+            let last = layout.slot(components as u32 - 1, top, true, layout.grid_w - 1, layout.grid_h - 1);
+            assert!(last.is_none() || last == Some(usize::MAX), "{last:?}");
+        }
+        // Of a real slide, they are counted as before: test_001's.
+        let real = SlotLayout::new(38912, 74752, 7, 3);
+        assert_eq!((real.grid_w, real.grid_h), (2, 3));
+        assert_eq!(real.per_component(), 6 * (4f64.powi(8) as usize - 1) / 3 + 6);
+        assert_eq!(real.slot(2, 7, true, 1, 2), Some(real.total() - 1));
+    }
+
+    /// A v1 slide whose axes state such a size is refused by its slot count.
+    #[test]
+    fn a_v1_slide_larger_than_any_is_refused_by_its_slot_count() {
+        use base64::Engine as _;
+
+        let field = |tag: (u16, u16), value: &[u8]| {
+            let mut out = [tag.0.to_le_bytes(), tag.1.to_le_bytes()].concat();
+            out.extend((value.len() as u32).to_le_bytes());
+            out.extend(value);
+            out
+        };
+        let slot = field(ITEM, &[field((0x301D, 0x2010), &9u64.to_le_bytes()), field((0x301D, 0x2011), &1u64.to_le_bytes())].concat());
+        let bytes = field((0x301D, 0x2015), &slot);
+        let coords: Vec<u8> = [0u32, 0, 0, 30, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let entry = field(ITEM, &[field((0x301D, 0x200E), &coords), field((0x301D, 0x2012), &[0; 4])].concat());
+        let table = [&(entry.len() as u32).to_le_bytes()[..], &entry].concat();
+        let doc = format!(
+            r#"<DataObject ObjectType="DPScannedImage"><Attribute Name="UFS_IMAGE_BLOCK_HEADER_TABLE" PMSVR="IString">{}</Attribute></DataObject>"#,
+            base64::engine::general_purpose::STANDARD.encode(table)
+        );
+        let wsi = xml::parse(doc.as_bytes()).unwrap();
+        for wide in [vec![i64::MIN, 1, i64::MAX], vec![0, 1, i64::MAX], vec![0, 1, 1 << 50]] {
+            let ranges = [wide.clone(), wide.clone(), vec![0, 1, i64::MAX], vec![0, 1, 30], vec![0, 1, 3]];
+            let got = v1_blocks(&wsi, doc.as_bytes(), &[], (&ranges, AxisMap::CANONICAL), &bytes, 0);
+            let why = got.expect_err("no such slide").to_string();
+            assert!(why.contains("block slots"), "{why}");
         }
     }
 

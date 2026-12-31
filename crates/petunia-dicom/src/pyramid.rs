@@ -345,8 +345,9 @@ fn path_labels(probe: &SopProbe, paths: u32) -> Vec<Option<String>> {
 /// address depend on (matrix and tile size, focal planes, pixel layout,
 /// transfer syntax, organisation), every one names its paths, no path appears
 /// twice, and, under `TILED_FULL`, each holds exactly its paths' frames, so
-/// the joined sequence lines up with the grid. Anything else stays one level
-/// per image, as before.
+/// the joined sequence lines up with the grid. A frame's number is 32 bits
+/// wide, so the joined frames must be few enough for one to count them.
+/// Anything else stays one level per image, as before.
 fn join_optical_paths(groups: Vec<Vec<SopProbe>>) -> Vec<Image> {
     // Same-geometry images, in first-seen order, which keeps the levels
     // largest first.
@@ -390,6 +391,9 @@ fn same_geometry(a: &SopProbe, b: &SopProbe) -> bool {
 /// path (or set of paths). See [`join_optical_paths`].
 fn paths_split_across(images: &[Vec<SopProbe>]) -> bool {
     let mut seen: Vec<&str> = Vec::new();
+    // The frames of every image, and the furthest any part starts into its
+    // own image, which bound every frame number of the joined sequence.
+    let (mut frames, mut furthest) = (0u64, 0u64);
     for parts in images {
         let head = &parts[0];
         let ids = &head.optical_path_identifiers;
@@ -412,8 +416,10 @@ fn paths_split_across(images: &[Vec<SopProbe>]) -> bool {
         if !sparse && declared != expected {
             return false;
         }
+        frames += declared;
+        furthest = parts.iter().map(|p| u64::from(p.concatenation_frame_offset)).fold(furthest, u64::max);
     }
-    true
+    frames + furthest <= u64::from(u32::MAX)
 }
 
 fn join(mut images: Vec<Vec<SopProbe>>) -> Image {
@@ -787,6 +793,34 @@ mod tests {
                 [Some("stain 1".to_string()), Some("stain 2".to_string())]
             );
         }
+    }
+
+    /// Images whose frames together are more than a frame number counts are
+    /// not joined, and each stays a level of its own.
+    #[test]
+    fn paths_of_more_frames_than_a_number_counts_are_not_joined() {
+        let sparse = |idx, id: &str, frames, starts_at| {
+            let mut probe = path_probe(idx, id, 1024, 512);
+            probe.dimension_organization_type = "TILED_SPARSE".into();
+            probe.number_of_frames = frames;
+            probe.concatenation_frame_offset = starts_at;
+            probe
+        };
+        // The second path would start past the last frame number.
+        let p = Pyramid::from_probes(vec![sparse(0, "1", 3_000_000_000, 0), sparse(1, "2", 8, 2_000_000_000)]).expect("pyramid");
+        assert_eq!(p.levels.iter().map(|l| l.optical_paths).collect::<Vec<_>>(), [1, 1]);
+        // The frames of one path's two pieces are more than a number counts.
+        let piece = |idx, number, starts_at| {
+            let mut probe = sparse(idx, "2", 3_000_000_000, starts_at);
+            probe.concatenation_uid = Some("1.2.9".into());
+            probe.in_concatenation_number = Some(number);
+            probe
+        };
+        let p = Pyramid::from_probes(vec![sparse(0, "1", 8, 0), piece(1, 1, 0), piece(2, 2, 3_000_000_000)]).expect("pyramid");
+        assert_eq!(p.levels.iter().map(|l| l.optical_paths).collect::<Vec<_>>(), [1, 1]);
+        // Fewer frames join as before.
+        let p = Pyramid::from_probes(vec![sparse(0, "1", 8, 0), sparse(1, "2", 8, 0)]).expect("pyramid");
+        assert_eq!(p.levels.iter().map(|l| l.optical_paths).collect::<Vec<_>>(), [2]);
     }
 
     #[test]

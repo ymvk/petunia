@@ -65,6 +65,12 @@ impl Default for TagTree {
 }
 
 impl TagTree {
+    /// Whether this is the empty tree of [`TagTree::default`], which stands
+    /// in a precinct until a packet has data for it.
+    pub(crate) fn is_unbuilt(&self) -> bool {
+        self.depth == 0
+    }
+
     pub fn new(leaf_w: u32, leaf_h: u32) -> Self {
         // Level sizes leaves first, then flipped so index 0 is the root.
         let mut dims = [(0u32, 0u32); MAX_DEPTH];

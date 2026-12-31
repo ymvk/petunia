@@ -303,7 +303,6 @@ fn more_precincts_than_the_packet_headers_have_bytes_are_refused() {
 fn resolutions_without_packets_need_no_data() {
     let grey = [(64, 64)];
     let small = |body| Flat { precincts: SMALLEST.to_vec(), body: vec![0; body], ..Flat::default() };
-    Flat { layers: 0, ..small(0) }.is_grey("no layers", &grey);
     // RS, CS, LYE, RE, CE and the order: the lowest resolution alone.
     let poc = |order| segment(crate::markers::POC, &[0, 0, 0, 1, 1, 1, order]);
     for order in 0..=4 {
@@ -312,11 +311,66 @@ fn resolutions_without_packets_need_no_data() {
         Flat { tile: poc(order), ..small(256) }.is_grey(&what, &grey);
         Flat { main: poc(order), ..small(255) }.is_refused(&what);
     }
-    // Packets are read for as many levels as the COD has.
+}
+
+/// A tile has one layer or more, in the main header and in a tile-part's.
+#[test]
+fn a_coding_style_of_no_layers_is_refused() {
+    let cod = |layers: u16| segment(crate::markers::COD, &[&[0, 0][..], &layers.to_be_bytes(), &[0, 2, 4, 4, 0, 1]].concat());
+    Flat { layers: 0, ..Flat::default() }.is_refused("no layers");
+    Flat { layers: 0, body: vec![], ..Flat::default() }.is_refused("no layers and no data");
+    Flat { tile: cod(0), ..Flat::default() }.is_refused("no layers in a tile-part");
+    Flat { tile: cod(1), ..Flat::default() }.is_grey("one layer in a tile-part", &[(64, 64)]);
+}
+
+/// The packets run over the resolutions of the component with the most
+/// levels, which a component's own coding style can give more of than the
+/// tile's.
+#[test]
+fn packets_are_read_for_the_resolutions_a_component_adds() {
+    let grey = [(64, 64)];
+    // One level in the tile and two in its component: 256, 256 and 1,024
+    // precincts.
     let coc = [&[0, 1, 2, 4, 4, 0, 1][..], &SMALLEST].concat();
-    let stream = |body| Flat { levels: 1, precincts: vec![0xFF; 2], main: segment(crate::markers::COC, &coc), ..small(body) };
-    stream(512).is_grey("a component of more levels", &grey);
-    stream(511).is_refused("a component of more levels");
+    let stream = |body| Flat {
+        levels: 1,
+        precincts: vec![0xFF; 2],
+        main: segment(crate::markers::COC, &coc),
+        body: vec![0; body],
+        ..Flat::default()
+    };
+    stream(1536).is_grey("a component of more levels", &grey);
+    stream(1535).is_refused("a component of more levels");
+    // No level in the tile and one in its component, in each order: an empty
+    // packet for the lowest resolution, and one for the next whose first
+    // band has a block of one pass in one byte.
+    let coc = segment(crate::markers::COC, &[0, 0, 1, 4, 4, 0, 1]);
+    let packets = [vec![0], packet_header("1110000100"), vec![0x55]].concat();
+    for order in 0..=4 {
+        let of = |main: Vec<u8>, body: &[u8]| {
+            let stream = Flat { grid: [16, 16, 0, 0, 16, 16, 0, 0], levels: 0, order, main, body: body.to_vec(), ..Flat::default() };
+            decode_any(&stream.bytes())
+        };
+        let flat = of(vec![], &packets).unwrap();
+        assert!(flat.components[0].samples.iter().all(|&s| s == 128), "order {order}");
+        let img = of(coc.clone(), &packets).unwrap();
+        assert!(img.components[0].samples.iter().any(|&s| s != 128), "order {order}: the block's samples are missing");
+        // The packet that holds the block is read to its end.
+        let cut = of(coc.clone(), &packets[..packets.len() - 1]).unwrap_err().to_string();
+        assert!(cut.contains("code-block segment body"), "order {order}: {cut}");
+    }
+}
+
+/// A tile's data of 4 GiB or more is refused, since its segments are kept
+/// as 32-bit offsets.
+#[test]
+fn a_tile_of_more_bytes_than_an_offset_counts_is_refused() {
+    assert!(offsets_fit(0).is_ok());
+    assert!(offsets_fit(u32::MAX as usize).is_ok());
+    #[cfg(target_pointer_width = "64")]
+    for body in [1usize << 32, usize::MAX] {
+        assert!(matches!(offsets_fit(body), Err(DecodeError::Unsupported(_))), "{body}");
+    }
 }
 
 /// The bytes of a packet header of `bits`, with a zero stuffed after each

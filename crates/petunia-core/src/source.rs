@@ -436,6 +436,11 @@ impl<'a> HeaderWalk<'a> {
 /// name that is not a plain relative path is looked for by its last part. Only
 /// `dir` and folders within it are looked in, so a slide cannot name a file
 /// that is not its own. A `\` separates folders on every system.
+///
+/// A link in `dir` is followed to wherever it leads, since the files of a
+/// slide are often links to where they are kept. So the names in a slide's
+/// metadata are not trusted, and the folder the slide lies in is: whoever can
+/// put a link there decides what is read through it.
 pub fn sibling(dir: &Path, name: &str) -> Option<PathBuf> {
     let plain = |p: &Path| p.components().next().is_some() && p.components().all(|c| matches!(c, Component::Normal(_)));
     let folders = name.replace('\\', "/");

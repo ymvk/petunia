@@ -479,7 +479,10 @@ impl FrameTable {
                     })
                 }
                 ElementData::Native(range) => {
-                    if frame_size > 0 && range.length < frame_size * n_frames {
+                    // Frames of more bytes together than a number holds are
+                    // more than any element holds.
+                    let needed = frame_size.checked_mul(n_frames);
+                    if frame_size > 0 && needed.is_none_or(|needed| range.length < needed) {
                         return Err(Error::InvalidFormat(format!(
                             "DICOM: native PixelData {} bytes < {} frames * {} \
                              bytes/frame",
@@ -1103,6 +1106,24 @@ mod tests {
             assert_eq!(place, wrong.bytes(0).unwrap_err().to_string());
         }
         std::fs::remove_file(&path).ok();
+    }
+
+    /// Uncompressed frames that state more bytes together than a number holds
+    /// are refused as any that state more than their element holds.
+    #[test]
+    fn native_frames_of_more_bytes_than_a_number_holds_are_refused() {
+        let source: Arc<dyn Source> = Arc::new(petunia_core::MemSource::new(vec![0; 64]));
+        let data = ElementData::Native(FrameRange { offset: 0, length: 64 });
+        let built = |n_frames, frame_size| {
+            let spec = PartSpec { source: source.clone(), path: None, pixel_data: &data, first_frame: 0, n_frames, frame_size };
+            FrameTable::build(vec![spec]).map(|_| ())
+        };
+        built(4, 16).expect("four frames of 16 bytes fill 64");
+        assert!(matches!(built(5, 16), Err(Error::InvalidFormat(_))));
+        // The product comes round to 32, which the element does hold.
+        let frame_size = (usize::MAX / 4 + 1) | 8;
+        assert_eq!(frame_size.wrapping_mul(4), 32);
+        assert!(matches!(built(4, frame_size), Err(Error::InvalidFormat(_))));
     }
 
     #[test]

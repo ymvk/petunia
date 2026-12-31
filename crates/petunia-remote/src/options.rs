@@ -31,6 +31,10 @@
 //! the instance, are searched only when [`S3Options::credential_chain`] is set.
 //! A public bucket is not read with a user's own credential that way, which the
 //! bucket may refuse.
+//!
+//! A key that is empty counts as not given, here and in the environment. An
+//! access key without its secret key is an error, and without an access key
+//! the open is anonymous.
 
 use std::time::Duration;
 
@@ -125,9 +129,11 @@ fn redacted(secret: &Option<String>) -> &'static str {
 /// S3 and S3-compatible settings.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct S3Options {
-    /// Access key. Falls back to `AWS_ACCESS_KEY_ID`.
+    /// Access key. Without one here, the key, the secret key and the token
+    /// are those of `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and
+    /// `AWS_SESSION_TOKEN`.
     pub access_key_id: Option<String>,
-    /// Secret key. Falls back to `AWS_SECRET_ACCESS_KEY`.
+    /// Secret key, which an access key here needs beside it.
     pub secret_access_key: Option<String>,
     /// STS session token, for temporary credentials.
     pub session_token: Option<String>,

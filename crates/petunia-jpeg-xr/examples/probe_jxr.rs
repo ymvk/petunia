@@ -9,12 +9,12 @@
 //! Dump the image-layer headers of a JPEG XR file or bare codestream.
 //!
 //! ```text
-//! cargo run -p petunia-jpeg-xr --example probe -- path/to/image.jxr
+//! cargo run -p petunia-jpeg-xr --example probe_jxr -- path/to/image.jxr
 //! ```
 
 fn main() {
     let Some(path) = std::env::args().nth(1) else {
-        eprintln!("usage: probe <file.jxr>");
+        eprintln!("usage: probe_jxr <file.jxr>");
         std::process::exit(2);
     };
     let data = std::fs::read(&path).expect("read input");

@@ -357,8 +357,9 @@ fn detect_remote_backend(url: &str) -> Result<Backend> {
         Some("jpg") | Some("jpeg") | Some("jpe") | Some("jfif") => Ok(Backend::Jpeg),
         Some("png") => Ok(Backend::Png),
         _ => Err(Error::UnsupportedFormat(format!(
-            "cannot tell the format of {url:?} from its name; \
-             remote opens dispatch on the URL's extension"
+            "cannot tell the format of {:?} from its name; \
+             remote opens dispatch on the URL's extension",
+            petunia_remote::operator::shown(url)
         ))),
     }
 }
@@ -1109,6 +1110,19 @@ mod tests {
         assert!(refused("file", "slide.czi").contains("requires the `czi` Cargo feature"));
         #[cfg(not(feature = "isyntax"))]
         assert!(refused("FILE", "slide.isyntax").contains("requires the `isyntax` Cargo feature"));
+    }
+
+    /// A URL whose name tells no format is named in the error without the
+    /// password or the signature it carries.
+    #[cfg(feature = "remote")]
+    #[test]
+    fn a_url_of_no_known_format_is_named_without_its_secrets() {
+        for url in ["https://ada:hunter2@example.org/slides/a.bin", "https://example.org/slides/a.bin?sig=hunter2"] {
+            let Err(Error::UnsupportedFormat(why)) = detect_remote_backend(url) else {
+                panic!("{url} named a format");
+            };
+            assert!(why.contains("example.org/slides/a.bin") && !why.contains("hunter2"), "{why}");
+        }
     }
 
     /// A path with no extension a reader claims is sniffed, and one that

@@ -216,7 +216,7 @@ impl Running {
                         )
                         .changed();
                     if dragged || typed {
-                        set_budget = Some((budget_mib * 1024 * 1024).max(MIN_CACHE_BYTES));
+                        set_budget = Some(cache_budget_bytes(budget_mib));
                     }
                 });
 

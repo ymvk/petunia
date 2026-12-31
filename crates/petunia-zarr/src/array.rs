@@ -723,11 +723,20 @@ impl Ctx<'_> {
     }
 
     /// The unit's chunk of `len` bytes in a buffer of its own, or `None` when
-    /// the store has no such value. The buffer is made once the store has, as
-    /// an absent chunk needs none, whatever size its `zarr.json` claims.
+    /// the store has no such value. The buffer is made once the store has
+    /// given bytes that can fill it, as an absent chunk needs none, and one
+    /// whose bytes cannot decode to `len` is an error, whatever size its
+    /// `zarr.json` claims.
     fn decoded(&self, u: &Unit, len: usize) -> Result<Option<Vec<u8>>> {
         let mut chunk = Vec::new();
         let held = self.stored(u, &mut |stored| {
+            if self.codecs.most_decoded(stored).is_some_and(|most| most < len) {
+                return Err(Error::InvalidFormat(format!(
+                    "zarr chunk {}: the {} bytes stored cannot fill the {len} its metadata gives it",
+                    u.key,
+                    stored.len()
+                )));
+            }
             chunk = pool::zeroed(len)?;
             self.decode(stored, &mut chunk)
         })?;
@@ -1079,9 +1088,25 @@ mod tests {
         let refused = |chunk, codecs: &str, stored: &[u8]| {
             [false, true].map(|cached| crafted(chunk, codecs, Some(stored), cached).unwrap_err().to_string())
         };
-        for said in refused([1 << 31, 1 << 31], bytes, &[1; 64]) {
-            assert!(said.contains("does not fit in memory"), "{said}");
+        // Stored bytes that cannot decode to the chunk are refused before a
+        // buffer is asked for, whatever codec they are in.
+        let zstd = r#"{"name": "bytes"}, {"name": "zstd", "configuration": {"level": 3, "checksum": false}}"#;
+        let gzip = r#"{"name": "bytes"}, {"name": "gzip", "configuration": {"level": 1}}"#;
+        let blosc = r#"{"name": "bytes"}, {"name": "blosc", "configuration": {"cname": "lz4", "clevel": 5, "shuffle": "noshuffle", "blocksize": 0}}"#;
+        let transposed = r#"{"name": "transpose", "configuration": {"order": [1, 0]}}, {"name": "bytes"}, {"name": "crc32c"}"#;
+        let frame = petunia_blosc::encode(&[1; 64], &petunia_blosc::Options {
+            compressor: petunia_blosc::Compressor::Lz4,
+            level: 5,
+            shuffle: petunia_blosc::Shuffle::None,
+            typesize: 1,
+            block_size: 0,
+        });
+        for (codecs, stored) in [(bytes, &[1u8; 64][..]), (zstd, &[1; 64]), (gzip, &[1; 64]), (blosc, &frame), (transposed, &[1; 64])] {
+            for said in refused([1 << 31, 1 << 31], codecs, stored) {
+                assert!(said.contains("stored cannot fill"), "{codecs}: {said}");
+            }
         }
+        assert!(pool::zeroed(usize::MAX / 2).unwrap_err().to_string().contains("does not fit in memory"));
         for said in refused([1 << 32, 1 << 32], bytes, &[1; 64]) {
             assert!(said.contains("is too large"), "{said}");
         }
@@ -1093,6 +1118,39 @@ mod tests {
             }
             for said in refused([1 << 62, 4], &sharded([1, 1], index_at), &[1; 64]) {
                 assert!(said.contains("too large"), "{said}");
+            }
+        }
+    }
+
+    /// A chunk of 16 MiB that holds one value throughout is a few hundred
+    /// bytes in any codec, and still reads, with and without the cache whose
+    /// chunks get buffers of their own.
+    #[test]
+    fn a_large_chunk_of_one_value_still_decodes() {
+        use crate::codec::{Blosc, BloscShuffleMode, BytesCodec, ToBytes};
+        let side = 4096u64;
+        let blank = vec![5u8; (side * side) as usize];
+        let blosc = |cname: &str| BytesCodec::Blosc(Blosc { cname: cname.into(), clevel: 5, shuffle: BloscShuffleMode::Shuffle, typesize: Some(1), blocksize: 0 });
+        for bytes in [
+            vec![BytesCodec::Zstd { level: 3, checksum: false }],
+            vec![BytesCodec::Zstd { level: 19, checksum: true }, BytesCodec::Crc32c],
+            vec![BytesCodec::Gzip { level: 9 }],
+            vec![BytesCodec::Zlib { level: 9 }],
+            vec![blosc("zstd")],
+            vec![blosc("lz4")],
+            vec![BytesCodec::Zstd { level: 3, checksum: false }, BytesCodec::Gzip { level: 9 }],
+        ] {
+            let chain = CodecChain { transpose: None, to_bytes: ToBytes::Bytes(None), bytes };
+            let stored = chain.encode(&blank, DataType::UInt8).unwrap();
+            assert!(stored.len() < blank.len() / 200, "{:?}: {} bytes", chain.bytes, stored.len());
+            let meta = ArrayMeta::new_v3(vec![side, side], vec![side, side], DataType::UInt8, chain.clone(), None).unwrap();
+            let store = crate::MemStore::new();
+            crate::WritableStore::set(&store, "c/0/0", &stored).unwrap();
+            let store: Arc<dyn Store> = Arc::new(store);
+            for cached in [false, true] {
+                let cache = cached.then(|| Arc::new(ChunkCache::new(CacheMode::Decoded, 1 << 20)));
+                let array = Array::from_meta(Arc::clone(&store), "", meta.clone()).with_cache(cache);
+                assert_eq!(array.read(&[7, 9], &[3, 5], 1).unwrap(), [5; 15], "{:?}", chain.bytes);
             }
         }
     }

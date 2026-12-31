@@ -426,7 +426,9 @@ fn bitunshuffle_fused<K: Tiles>(t: usize, src: &[u8], dst: &mut [u8]) {
 fn check(typesize: usize, group: usize, src: &[u8], dst: &[u8]) {
     assert!(typesize > 0, "shuffle: element width 0");
     assert_eq!(src.len(), dst.len(), "shuffle: source and destination differ in length");
-    assert_eq!(src.len() % (typesize * group), 0, "shuffle: not whole groups of {group} elements of {typesize} bytes");
+    // A width so large that a group of it has no length holds no whole group.
+    let whole = typesize.checked_mul(group).is_some_and(|bytes| src.len().is_multiple_of(bytes));
+    assert!(whole, "shuffle: not whole groups of {group} elements of {typesize} bytes");
 }
 
 /// Elements `from..` of `src` into their planes in `dst`.
@@ -1527,5 +1529,13 @@ mod tests {
     #[should_panic(expected = "whole groups")]
     fn a_partial_group_is_refused() {
         bitshuffle(2, &[0; 18], &mut [0; 18], &mut [0; 18]);
+    }
+
+    /// Eight elements of this width come to sixteen bytes once the product
+    /// has wrapped, which would pass for a whole group.
+    #[test]
+    #[should_panic(expected = "whole groups")]
+    fn a_width_whose_group_has_no_length_is_refused() {
+        bitshuffle(usize::MAX / 8 + 3, &[0; 16], &mut [0; 16], &mut [0; 16]);
     }
 }

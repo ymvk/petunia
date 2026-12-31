@@ -111,8 +111,8 @@ vsi = ["dep:petunia-vsi"]
 # KFBio: a single-file container of JPEG tiles. The header names its codec in
 # ASCII, so this pulls in the shared JPEG decoder and nothing else.
 kfbio = ["dep:petunia-kfbio"]
-# Philips iSyntax. Metadata, macro and label read; the WSI's own wavelet codec
-# is not built yet, so a WSI pixel read returns a typed error naming it.
+# Philips iSyntax, both versions of its wavelet codec. The slide, macro and
+# label read.
 isyntax = ["dep:petunia-isyntax"]
 ome-zarr = ["dep:petunia-ome-zarr"]
 dicom = ["dep:petunia-dicom"]

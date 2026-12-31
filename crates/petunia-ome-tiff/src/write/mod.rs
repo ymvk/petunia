@@ -208,8 +208,8 @@ impl OmeTiffWriter {
     ) -> Result<WriteReport> {
         let plans = petunia_core::plan(src, opts)?;
         let tile = (
-            round_tile(self.encode.tile.0),
-            round_tile(self.encode.tile.1),
+            round_tile(self.encode.tile.0)?,
+            round_tile(self.encode.tile.1)?,
         );
 
         let mut w = TiffWriter::create(dst)?;
@@ -436,6 +436,16 @@ impl OmeTiffWriter {
                 &vec![sample_format(s); samples as usize],
             ),
         ];
+        // A page says what each sample past those of its colour is. The
+        // fourth of a colour image is its alpha, which is not multiplied
+        // into the colour, and any after it are unspecified.
+        if photometric == 2 && samples > 3 {
+            let mut extra = vec![0u16; samples as usize - 3];
+            if pyramid.desc().photometric == Photometric::Rgba {
+                extra[0] = 2;
+            }
+            fields.push(Field::short(tags::EXTRA_SAMPLES, &extra));
+        }
         // Baseline TIFF resolution tags alongside the OME-XML physical size.
         // Redundant for a reader that parses the XML, but they are what a plain
         // TIFF viewer or an image-analysis tool with no OME support reads, and
@@ -464,6 +474,10 @@ impl OmeTiffWriter {
         let (width, height) = (strip.width() as usize, strip.height() as usize);
         let cols = width.div_ceil(tw);
         let px = strip.channels() as usize * strip.sample_type().bytes();
+        // A tile is one buffer, so its bytes must be a size a buffer can have.
+        if tw.checked_mul(th).and_then(|n| n.checked_mul(px)).is_none_or(|n| n > isize::MAX as usize) {
+            return Err(too_large(tile));
+        }
         let pixels = strip.as_slice();
         let threads = petunia_core::concurrency::inner_parallelism();
         let encoded = petunia_kernels::pool::map_units(cols * height.div_ceil(th), threads, |i| {
@@ -500,8 +514,17 @@ fn cut_tile(pixels: &[u8], (width, height): (usize, usize), px: usize, (x0, y0):
     tile
 }
 
-fn round_tile(n: u32) -> u32 {
-    n.max(16).div_ceil(16) * 16
+/// A tile side as TIFF wants it, a multiple of 16 and at least 16. A side
+/// with no multiple of 16 at or above it in 32 bits is an error.
+fn round_tile(n: u32) -> Result<u32> {
+    n.max(16).checked_next_multiple_of(16).ok_or_else(|| too_large((n, n)))
+}
+
+fn too_large(tile: (u32, u32)) -> Error {
+    Error::InvalidOperation {
+        operation: "ome-tiff write",
+        reason: format!("a tile of {}x{} pixels is larger than a TIFF tile can be", tile.0, tile.1),
+    }
 }
 
 fn image_of(src: &petunia_core::Scan, idx: usize) -> Result<&petunia_core::Image> {
@@ -727,10 +750,17 @@ mod tests {
 
     #[test]
     fn tile_size_rounds_up_to_a_multiple_of_sixteen() {
-        assert_eq!(round_tile(0), 16);
-        assert_eq!(round_tile(500), 512);
-        assert_eq!(round_tile(512), 512);
-        assert_eq!(round_tile(513), 528);
+        assert_eq!(round_tile(0).unwrap(), 16);
+        assert_eq!(round_tile(500).unwrap(), 512);
+        assert_eq!(round_tile(512).unwrap(), 512);
+        assert_eq!(round_tile(513).unwrap(), 528);
+    }
+
+    #[test]
+    fn a_tile_side_with_no_multiple_of_sixteen_above_it_is_an_error() {
+        assert_eq!(round_tile(u32::MAX - 15).unwrap(), u32::MAX - 15);
+        assert!(matches!(round_tile(u32::MAX - 14), Err(Error::InvalidOperation { .. })));
+        assert!(matches!(round_tile(u32::MAX), Err(Error::InvalidOperation { .. })));
     }
 
     #[test]
@@ -818,5 +848,57 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A page of colour with a fourth sample says what that sample is, as a
+    /// page must of every sample past those its colour needs, and a page of
+    /// three says nothing.
+    #[test]
+    fn a_page_says_what_its_fourth_sample_is() {
+        let dir = std::env::temp_dir().join(format!("petunia-ome-tiff-extra-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (channels, extra) in [(4u32, Some(vec![2u64])), (3, None), (1, None)] {
+            let pixels: Vec<u8> = (0..40 * 24 * channels).map(|i| (i * 7 + i / 5) as u8).collect();
+            let array = Array::from_raw(pixels.clone(), [1, 1, 24, 40, channels], petunia_core::ChannelStorage::Interleaved, SampleType::U8).unwrap();
+            let scan = petunia_core::Scan::from_array(array, petunia_core::Metadata::new());
+            let path = dir.join(format!("{channels}.ome.tiff"));
+            OmeTiffWriter::default().write(&scan, &path, &WriteOptions::default()).unwrap();
+
+            let (reader, ifds) = crate::tiff::TiffReader::open(&path).unwrap();
+            let mut pages = 0;
+            for ifd in ifds.iter().filter(|ifd| ifd.get(256).is_some()) {
+                let samples = reader.entry_scalar_u32(ifd.get(277).unwrap()).unwrap();
+                assert_eq!(samples, channels);
+                let said = ifd.get(338).map(|e| reader.entry_u64(e).unwrap());
+                assert_eq!(said, extra, "{channels} samples");
+                pages += 1;
+            }
+            assert!(pages > 0);
+            // And the file reads back as what was written.
+            let back = crate::Scan::open(&path).unwrap().to_scan();
+            let image = back.default_image().unwrap();
+            assert_eq!(image.level_info(0).unwrap().photometric, Photometric::from_samples(channels));
+            let got = image.read(petunia_core::Region::all().level(0).interleaved()).unwrap();
+            assert!(got.as_slice() == pixels, "{channels} samples");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A tile whose bytes no buffer can hold is refused, and nothing is left
+    /// behind under the name asked for.
+    #[test]
+    fn a_tile_of_more_bytes_than_a_buffer_holds_is_refused() {
+        let dir = std::env::temp_dir().join(format!("petunia-ome-tiff-tile-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let array = Array::from_raw(vec![7u8; 40 * 24 * 3], [1, 1, 24, 40, 3], petunia_core::ChannelStorage::Interleaved, SampleType::U8).unwrap();
+        let scan = petunia_core::Scan::from_array(array, petunia_core::Metadata::new());
+        for side in [u32::MAX - 15, u32::MAX] {
+            let path = dir.join(format!("{side}.ome.tiff"));
+            let writer = OmeTiffWriter::default().with_encoding(TiffEncodeOptions { tile: (side, side), ..TiffEncodeOptions::default() });
+            let refused = writer.write(&scan, &path, &WriteOptions::default());
+            assert!(matches!(refused, Err(Error::InvalidOperation { .. })), "a side of {side}");
+            assert!(!path.exists());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

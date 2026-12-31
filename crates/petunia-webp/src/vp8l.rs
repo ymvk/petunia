@@ -114,6 +114,23 @@ const PAIR_SIZE: usize = 1 << PAIR_BITS;
 /// takes its count.
 const PAIR_FOUND: u32 = 0x80;
 
+/// Red and blue when the codes whose first 256 entries are `red` and `blue`
+/// both end within the [`PAIR_BITS`] bits `i`, as
+/// `red << 16 | blue << 8 | PAIR_FOUND | bits`, and zero when they do not.
+fn pair_entry(red: &[u32], blue: &[u32], i: u32) -> u32 {
+    let r = red[(i & 0xff) as usize];
+    let r_bits = r & 0xff;
+    if r_bits > huffman::ROOT_BITS {
+        return 0;
+    }
+    let b = blue[((i >> r_bits) & 0xff) as usize];
+    let b_bits = b & 0xff;
+    if b_bits > huffman::ROOT_BITS || r_bits + b_bits > PAIR_BITS {
+        return 0;
+    }
+    (r >> 16) << 16 | (b >> 16) << 8 | PAIR_FOUND | (r_bits + b_bits)
+}
+
 struct Stream<'a> {
     bits: Bits<'a>,
     /// Whether this is an alpha chunk's stream, whose end the format's
@@ -241,11 +258,19 @@ impl<'a> Stream<'a> {
             }
             index = meta.iter().map(|&p| renumber[((p >> 8) & 0xffff) as usize]).collect();
         }
+        // A pair table has an entry for each value of [`PAIR_BITS`] bits, and
+        // saves a lookup a pixel. Groups that code fewer pixels than their
+        // tables have entries get none: filling them would take longer than
+        // the lookups, and a stream of a few bytes a group, of which an image
+        // may have 65,536, would hold four kilobytes for each.
+        let paired = groups.len().saturating_mul(PAIR_SIZE) <= row_width * h;
         for group in &mut groups {
-            self.pair_table(group);
+            if paired {
+                self.pair_table(group);
+            }
             // A first entry that takes no bits means red and blue take none:
             // every entry is the same.
-            let first = self.pairs[group.pairs];
+            let first = pair_entry(self.root(group.at[1]), self.root(group.at[2]), 0);
             if first & (PAIR_FOUND | 63) == PAIR_FOUND {
                 group.settled = group.alpha.map(|a| a | (first & 0x00ff_0000) | (first >> 8) & 0xff);
             }
@@ -360,27 +385,19 @@ impl<'a> Stream<'a> {
         group.at[1..4].iter().all(|&t| self.tables[t] & 0xff == 0)
     }
 
-    /// Build a group's pair table: for each value of the next [`PAIR_BITS`]
-    /// bits, red and blue when both codes end within them, as
-    /// `red << 16 | blue << 8 | PAIR_FOUND | bits`, and zero when they do
-    /// not.
+    /// The first 256 entries of the table at `at` in the arena, which every
+    /// table has.
+    fn root(&self, at: usize) -> &[u32] {
+        &self.tables[at..at + 256]
+    }
+
+    /// Build a group's pair table: [`pair_entry`] for each value of the next
+    /// [`PAIR_BITS`] bits.
     fn pair_table(&mut self, group: &mut Group) {
         let at = self.pairs.len();
         let red = &self.tables[group.at[1]..group.at[1] + 256];
         let blue = &self.tables[group.at[2]..group.at[2] + 256];
-        self.pairs.extend((0..PAIR_SIZE as u32).map(|i| {
-            let r = red[(i & 0xff) as usize];
-            let r_bits = r & 0xff;
-            if r_bits > huffman::ROOT_BITS {
-                return 0;
-            }
-            let b = blue[((i >> r_bits) & 0xff) as usize];
-            let b_bits = b & 0xff;
-            if b_bits > huffman::ROOT_BITS || r_bits + b_bits > PAIR_BITS {
-                return 0;
-            }
-            (r >> 16) << 16 | (b >> 16) << 8 | PAIR_FOUND | (r_bits + b_bits)
-        }));
+        self.pairs.extend((0..PAIR_SIZE as u32).map(|i| pair_entry(red, blue, i)));
         group.pairs = at;
     }
 
@@ -914,6 +931,95 @@ mod tests {
         file.extend(&body);
         file.resize(20 + padded, 0);
         file
+    }
+
+    /// The body of a `VP8L` chunk of `side` pixels a side in 256 groups, one
+    /// to each of 16 by 16 blocks of `2^block_bits` pixels a side. A group's
+    /// green is its number and takes no bits, like its blue of 0 and alpha
+    /// of 255. Red is 0 or 1 in a bit a pixel: `(x ^ y) & 1`.
+    fn a_body_of_256_groups(side: u32, block_bits: u32) -> Vec<u8> {
+        assert_eq!(side >> block_bits, 16);
+        let mut bits: Vec<u8> = Vec::new();
+        let mut put = |n: u32, value: u32| bits.extend((0..n).map(|i| (value >> i & 1) as u8));
+        // A code of one symbol, in one bit or eight.
+        let one = |put: &mut dyn FnMut(u32, u32), symbol: u32| {
+            put(2, 0b01);
+            put(1, u32::from(symbol > 1));
+            put(if symbol > 1 { 8 } else { 1 }, symbol);
+        };
+        put(8, 0x2f);
+        put(14, side - 1);
+        put(14, side - 1);
+        put(4, 0); // no alpha hint, version 0
+        put(1, 0); // no transform
+        put(1, 0); // no colour cache
+        put(1, 1); // meta prefix codes...
+        put(3, block_bits - 2); // ...for blocks of this size
+        // The image of group numbers, 16 by 16: no colour cache, and a green
+        // code of eight bits for each of 256 values. Its code-length code
+        // has one bit for a length of 8 and one for a run of zeros.
+        put(1, 0);
+        put(1, 0);
+        put(4, 12 - 4);
+        for len in [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1] {
+            put(3, len);
+        }
+        put(1, 0); // every symbol
+        // 256 lengths of 8, and the 24 length symbols unused.
+        for _ in 0..256 {
+            put(1, 0);
+        }
+        put(1, 1);
+        put(7, 24 - 11);
+        for _ in 0..4 {
+            one(&mut put, 0);
+        }
+        for group in 0..256u32 {
+            // A code goes in from its highest bit.
+            put(8, group.reverse_bits() >> 24);
+        }
+        // The groups: green, red, blue, alpha and distance.
+        for group in 0..256 {
+            one(&mut put, group);
+            put(2, 0b11); // two symbols, of one bit each...
+            put(1, 0);
+            put(1, 0); // ...0...
+            put(8, 1); // ...and 1
+            one(&mut put, 0);
+            one(&mut put, 255);
+            one(&mut put, 0);
+        }
+        for y in 0..side {
+            for x in 0..side {
+                put(1, (x ^ y) & 1);
+            }
+        }
+        bits.chunks(8).map(|b| b.iter().rev().fold(0, |v, &bit| v << 1 | bit)).collect()
+    }
+
+    /// An image of many groups and few pixels is decoded without a pair table
+    /// for each group, and one with pixels enough with them, to the same
+    /// pixels.
+    #[test]
+    fn groups_of_few_pixels_get_no_pair_tables() {
+        for (side, block_bits, tables) in [(64u32, 2, 0), (512, 5, 256)] {
+            let body = a_body_of_256_groups(side, block_bits);
+            let (w, h, _) = super::header(&body).unwrap();
+            assert_eq!((w, h), (side, side));
+            let n = (side * side) as usize;
+            let mut rgba = vec![0u8; 4 * n];
+            let mut stream = super::Stream::new(&body[5..], false);
+            stream.image(side as usize, side as usize, crate::Out::Rgba(&mut rgba)).unwrap();
+            assert_eq!(stream.pairs.len(), tables * super::PAIR_SIZE, "{side} pixels a side");
+            let mut rgb = vec![0u8; 3 * n];
+            super::decode(&body, crate::Out::Rgb(&mut rgb)).unwrap();
+            for (i, (px, opaque)) in rgba.as_chunks::<4>().0.iter().zip(rgb.as_chunks::<3>().0).enumerate() {
+                let (x, y) = (i as u32 % side, i as u32 / side);
+                let group = (y >> block_bits) * 16 + (x >> block_bits);
+                assert_eq!(*px, [((x ^ y) & 1) as u8, group as u8, 0, 255], "{side} pixels a side, at ({x}, {y})");
+                assert_eq!(px[..3], opaque[..]);
+            }
+        }
     }
 
     /// RGB output keeps no alpha while it decodes, and is the RGBA output

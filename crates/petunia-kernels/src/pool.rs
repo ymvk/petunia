@@ -84,7 +84,7 @@
 #![allow(unsafe_code)]
 
 use std::any::Any;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
@@ -92,7 +92,7 @@ use std::ops::Range;
 use std::panic::{self, AssertUnwindSafe};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// The most threads the pool keeps, however wide the calls are.
@@ -170,6 +170,9 @@ struct Job {
     /// thread that joins such a job is counted into the team then. The seats
     /// of the others are counted from the start.
     nested: bool,
+    /// Whether the job's seats were counted into its team when it was queued,
+    /// which is so for a team's job that is not nested.
+    seats_counted: bool,
     /// True while this job sits in `Queue::jobs`. Lets `EndOnDrop` skip locking
     /// the queue once `Queue::seat` has already popped the job.
     queued: AtomicBool,
@@ -224,6 +227,7 @@ impl Job {
             seats: CachePadded(AtomicUsize::new(seats)),
             team: place.map(|p| Arc::clone(&p.team)),
             nested: place.is_some_and(|p| p.in_piece),
+            seats_counted: place.is_some_and(|p| !p.in_piece),
             queued: AtomicBool::new(false),
             waiter_sleeping: AtomicBool::new(false),
             panicked: AtomicBool::new(false),
@@ -316,6 +320,53 @@ impl Job {
         }
     }
 
+    /// [`Job::claim`] for a thread that goes on to run the piece. When the
+    /// piece is the job's last, the seats still open at it are of no use to
+    /// it, and jobs nested in it may be waiting for them.
+    #[inline]
+    fn claim_at_work(&self) -> Option<Range<usize>> {
+        let piece = self.claim()?;
+        if self.seats_counted && piece.end >= self.len {
+            self.give_up_open_seats();
+        }
+        Some(piece)
+    }
+
+    /// Give the seats nobody took at this job, whose pieces are all claimed,
+    /// to the jobs nested in it that are queued, and call threads to them.
+    ///
+    /// A nested job queued after the last claim does this itself
+    /// ([`Queue::push`]). One queued before finds pieces left here and the
+    /// seats kept for them, so with the team full it calls no thread. Left at
+    /// that, it would run without the threads those seats stand for until one
+    /// came to the queue for another reason.
+    #[cold]
+    #[inline(never)]
+    fn give_up_open_seats(&self) {
+        let Some(team) = &self.team else { return };
+        // Off the queue already when a thread took its last seat, as it
+        // mostly is, and then no seat is open.
+        if !self.queued.load(Ordering::Acquire) {
+            return;
+        }
+        // The claim came before this fence and the look at the team's queued
+        // jobs comes after it. `Queue::push` counts a nested job and then
+        // looks for claims, both sequentially consistent. So either this
+        // thread sees the job counted, or the push sees the last claim and
+        // gives up the seats itself.
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if team.queued.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        let wakes = {
+            let mut q = pool().lock();
+            q.give_up_seats(team);
+            q.counted();
+            q.call_threads(None, (1, usize::MAX))
+        };
+        wakes.send();
+    }
+
     /// Record the first panic raised by any piece of this job.
     fn record_panic(&self, p: Box<dyn Any + Send>) {
         let mut first = self.panic.lock().unwrap_or_else(PoisonError::into_inner);
@@ -335,7 +386,7 @@ impl Job {
     /// Run pieces until none is left to claim, and say whether this thread
     /// ran any.
     fn work(&self) -> bool {
-        let Some(first) = self.claim() else {
+        let Some(first) = self.claim_at_work() else {
             return false;
         };
         // `drive` returns the length of its last claimed piece while still
@@ -358,6 +409,10 @@ impl Job {
             if self.waiter_sleeping.load(Ordering::Acquire) {
                 *self.done.lock().unwrap_or_else(PoisonError::into_inner) = true;
                 self.finished.notify_all();
+                // The thread that made a team sleeps at the team's door.
+                if let Some(team) = self.team.as_ref().filter(|_| self.seats_counted) {
+                    team.ring();
+                }
             }
         }
     }
@@ -396,12 +451,55 @@ struct Team {
     queued: AtomicUsize,
     /// Members one pass of [`Queue::short_of_threads`] has found work for.
     wanted: AtomicUsize,
+    /// Whether the thread that made the team sleeps until its job ends or a
+    /// nested job is queued ([`Team::sleep`]).
+    asleep: AtomicBool,
+    /// Held to tell that thread, and by it from its last look to its sleep.
+    door: Mutex<()>,
+    bell: Condvar,
 }
 
 impl Team {
+    fn new(limit: usize) -> Arc<Team> {
+        Arc::new(Team {
+            limit,
+            members: AtomicUsize::new(1),
+            queued: AtomicUsize::new(0),
+            wanted: AtomicUsize::new(0),
+            asleep: AtomicBool::new(false),
+            door: Mutex::new(()),
+            bell: Condvar::new(),
+        })
+    }
+
     /// How many more threads may join.
     fn room(&self) -> usize {
         self.limit.saturating_sub(self.members.load(Ordering::Relaxed))
+    }
+
+    /// Sleep until every piece of `job`, the team's own, has finished or one
+    /// of its nested jobs is queued. Only the thread that made the team
+    /// sleeps here.
+    fn sleep(&self, job: &Job) {
+        let mut door = self.door.lock().unwrap_or_else(PoisonError::into_inner);
+        // Sequentially consistent, as the looks below and those of the
+        // threads that wake this one are. `Job::finish` takes the last piece
+        // from `left` and then looks at the job's flag, and a thread that
+        // queues a nested job counts it and then looks at the team's. So
+        // either a look below sees what they did, or they see the flag and
+        // ring, which waits for the door this thread holds until it sleeps.
+        job.waiter_sleeping.store(true, Ordering::SeqCst);
+        self.asleep.store(true, Ordering::SeqCst);
+        while job.left.0.load(Ordering::SeqCst) != 0 && self.queued.load(Ordering::SeqCst) == 0 {
+            door = self.bell.wait(door).unwrap_or_else(PoisonError::into_inner);
+        }
+        self.asleep.store(false, Ordering::SeqCst);
+    }
+
+    /// Wake the thread that made the team, if it sleeps.
+    fn ring(&self) {
+        let _door = self.door.lock().unwrap_or_else(PoisonError::into_inner);
+        self.bell.notify_all();
     }
 }
 
@@ -473,12 +571,7 @@ pub fn team<R>(limit: usize, f: impl FnOnce() -> R) -> R {
     if limit <= 1 || place().is_some() {
         return f();
     }
-    let team = Arc::new(Team {
-        limit,
-        members: AtomicUsize::new(1),
-        queued: AtomicUsize::new(0),
-        wanted: AtomicUsize::new(0),
-    });
+    let team = Team::new(limit);
     let _back = PutBack::after(&team, false);
     f()
 }
@@ -499,11 +592,23 @@ pub fn blocked<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+thread_local! {
+    /// Whether this thread is inside [`blocked`].
+    static WAITING: Cell<bool> = const { Cell::new(false) };
+}
+
 /// A thread inside [`blocked`], until dropped, and the team it works in.
 struct Blocked(Option<Arc<Team>>);
 
 impl Blocked {
-    fn enter() -> Self {
+    /// Count this thread as waiting, or `None` when it already is. A wait
+    /// inside a wait is one thread waiting. Counted twice, it would take two
+    /// members from its team, which for a team of one wraps the count and
+    /// leaves the team no room.
+    fn enter() -> Option<Self> {
+        if WAITING.try_with(|w| w.replace(true)).unwrap_or(true) {
+            return None;
+        }
         let team = place().map(|p| p.team);
         let pool = pool();
         let wakes = {
@@ -518,12 +623,13 @@ impl Blocked {
         };
         let blocked = Blocked(team);
         wakes.send();
-        blocked
+        Some(blocked)
     }
 }
 
 impl Drop for Blocked {
     fn drop(&mut self) {
+        let _ = WAITING.try_with(|w| w.set(false));
         let mut q = pool().lock();
         q.blocked = q.blocked.saturating_sub(1);
         if let Some(team) = &self.0 {
@@ -707,8 +813,12 @@ impl Queue {
     fn push(&mut self, job: &Arc<Job>) {
         if let Some(team) = &job.team {
             if job.nested {
+                // Counted before the look for claims, and both sequentially
+                // consistent, for the thread that claims the last piece of
+                // the team's own job meanwhile (`Job::give_up_open_seats`),
+                // and for the one that made the team (`Team::sleep`).
+                team.queued.fetch_add(1, Ordering::SeqCst);
                 self.give_up_seats(team);
-                team.queued.fetch_add(1, Ordering::Relaxed);
                 self.nested += 1;
             } else {
                 team.members.fetch_add(job.seats.0.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -722,8 +832,11 @@ impl Queue {
     /// Take the team's own job off the queue once its pieces are all claimed.
     /// The seats nobody took at it then go to the jobs nested in it.
     fn give_up_seats(&mut self, team: &Arc<Team>) {
+        // Sequentially consistent for `Job::give_up_open_seats`.
         let spent = |j: &Arc<Job>| {
-            !j.nested && j.unclaimed() == 0 && j.team.as_ref().is_some_and(|t| Arc::ptr_eq(t, team))
+            !j.nested
+                && j.next.0.load(Ordering::SeqCst) >= j.len
+                && j.team.as_ref().is_some_and(|t| Arc::ptr_eq(t, team))
         };
         if let Some(at) = self.jobs.iter().position(spent) {
             self.remove(at);
@@ -864,8 +977,27 @@ pub fn forked() -> bool {
 /// On Linux the answer comes from reading the process's control groups, a
 /// dozen system calls.
 pub fn cores() -> usize {
-    static CORES: OnceLock<usize> = OnceLock::new();
-    *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+    match CORES.load(Ordering::Relaxed) {
+        0 => count_cores(),
+        cores => cores,
+    }
+}
+
+/// What [`cores`] found, or zero before it has asked.
+static CORES: AtomicUsize = AtomicUsize::new(0);
+
+/// Ask the system for [`cores`] and keep the answer.
+///
+/// Threads that ask together each ask the system, and none waits for
+/// another, since a forked process may not get past such a wait. On macOS a
+/// thread that has waited so and then forks ends its child at the child's
+/// next wait of the kind, and anywhere a child copied while another thread
+/// was asking would find the answer on its way for good.
+#[cold]
+fn count_cores() -> usize {
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    CORES.store(cores, Ordering::Relaxed);
+    cores
 }
 
 /// What the callers and the pool's threads share.
@@ -946,7 +1078,9 @@ mod fork {
     use super::{Ordering, PLACE, POOL, Place, Pool, Queue};
     use std::cell::{Cell, RefCell};
     use std::ffi::c_int;
-    use std::sync::{MutexGuard, Once};
+    use std::mem::ManuallyDrop;
+    use std::sync::MutexGuard;
+    use std::sync::atomic::AtomicU32;
 
     type Handler = Option<unsafe extern "C" fn()>;
 
@@ -958,9 +1092,19 @@ mod fork {
     /// The queue's lock, and the forking thread's place in a team.
     type Kept = (MutexGuard<'static, Queue>, Option<Place>);
 
+    /// Where a thread keeps them. Nothing is ever dropped where it lies here,
+    /// so a thread keeps no destructor for it.
+    type Held = Cell<ManuallyDrop<Option<Kept>>>;
+
+    // A thread-local value with a destructor has it entered in the thread's
+    // list at its first use, which allocates and takes locks. The child's
+    // handler may be the first to use this one, in a thread that forked when
+    // there was no pool, and must do neither.
+    const _: () = assert!(!std::mem::needs_drop::<Held>());
+
     thread_local! {
         /// What a thread that forks holds from before the fork until after it.
-        static HELD: Cell<Option<Kept>> = const { Cell::new(None) };
+        static HELD: Held = const { Cell::new(ManuallyDrop::new(None)) };
     }
 
     unsafe extern "C" fn before() {
@@ -982,11 +1126,12 @@ mod fork {
         };
         // The place goes here, so that the child has only to leave it out.
         let place = PLACE.try_with(RefCell::take).unwrap_or(None);
-        let _ = HELD.try_with(|held| held.set(Some((queue, place))));
+        let _ = HELD.try_with(|held| held.set(ManuallyDrop::new(Some((queue, place)))));
     }
 
     unsafe extern "C" fn in_parent() {
-        if let Ok(Some((queue, place))) = HELD.try_with(Cell::take) {
+        let kept = HELD.try_with(Cell::take).map(ManuallyDrop::into_inner);
+        if let Ok(Some((queue, place))) = kept {
             drop(queue);
             let _ = PLACE.try_with(|p| p.replace(place));
         }
@@ -994,21 +1139,58 @@ mod fork {
 
     /// Only stores, which are safe in a child of a process with several
     /// threads, where little else is. The lock goes with the pool and is not
-    /// released, and the place goes with the team.
+    /// released, and the place goes with the team. What the thread held is
+    /// taken and left undropped, and taking it enters no destructor.
     unsafe extern "C" fn in_child() {
-        let _ = HELD.try_with(|held| std::mem::forget(held.take()));
+        let _ = HELD.try_with(Cell::take);
         POOL.store(std::ptr::null_mut(), Ordering::Release);
         super::FORKED.store(true, Ordering::Relaxed);
+        // This handler runs, so the handlers are there, whatever a thread of
+        // the parent was doing about them when the copy was made.
+        HANDLERS.store(THERE, Ordering::Release);
     }
 
+    /// Zero before any thread has set out to add the handlers, [`THERE`] once
+    /// they are added, and between the two the number of the process whose
+    /// thread is adding them.
+    static HANDLERS: AtomicU32 = AtomicU32::new(0);
+
+    /// No process has this number.
+    const THERE: u32 = u32::MAX;
+
+    /// Add the handlers, once in a process and once more in a child that was
+    /// copied before they were there.
+    ///
+    /// No thread sleeps here until another is done, as it would in the
+    /// standard library's `Once`. On macOS a thread that has slept so and
+    /// then forks ends its child at the child's next such sleep. A child
+    /// copied while another thread was adding the handlers would also find a
+    /// `Once` under way for good, and hang at its first call. Here it finds
+    /// its parent's number, which is not its own, and adds them itself.
     pub(super) fn forget_the_pool_in_a_child() {
-        static ONCE: Once = Once::new();
-        // SAFETY: the handlers take and return nothing and do not unwind, as
-        // `pthread_atfork` asks. A failure, for want of memory, leaves a
-        // child with the copy it had.
-        ONCE.call_once(|| {
-            let _ = unsafe { pthread_atfork(Some(before), Some(in_parent), Some(in_child)) };
-        });
+        if HANDLERS.load(Ordering::Acquire) == THERE {
+            return;
+        }
+        let me = std::process::id();
+        loop {
+            match HANDLERS.load(Ordering::Acquire) {
+                THERE => return,
+                // Another thread of this process is adding them, which takes
+                // it a moment.
+                at if at == me => std::thread::yield_now(),
+                at => {
+                    if HANDLERS.compare_exchange(at, me, Ordering::AcqRel, Ordering::Acquire).is_err() {
+                        continue;
+                    }
+                    // SAFETY: the handlers take and return nothing and do not
+                    // unwind, as `pthread_atfork` asks. A failure, for want
+                    // of memory, leaves a child with the copy it had.
+                    let _ = unsafe { pthread_atfork(Some(before), Some(in_parent), Some(in_child)) };
+                    HANDLERS.store(THERE, Ordering::Release);
+                    return;
+                }
+            }
+        }
     }
 }
 
@@ -1201,7 +1383,7 @@ pub fn for_units_with<S: Send, Init: Fn() -> S + Sync, F: Fn(&mut S, usize) + Sy
                 Err(p) => job.record_panic(p),
             }
             tally::piece_done(claimed);
-            match job.claim() {
+            match job.claim_at_work() {
                 Some(next) => {
                     job.finish(size);
                     piece = next;
@@ -2018,7 +2200,7 @@ fn drive_piece<F: Fn(Range<usize>) + Sync>(ctx: *const (), job: &Job, first: Ran
             job.record_panic(p);
         }
         tally::piece_done(claimed);
-        match job.claim() {
+        match job.claim_at_work() {
             Some(next) => {
                 job.finish(size);
                 piece = next;
@@ -2077,6 +2259,15 @@ fn run_driver(
         q.call_threads(Some(&job), (1, usize::MAX))
     };
     wakes.send();
+    // The thread that made the team helps with nested jobs, and sleeps when
+    // none has come for a while. The job was counted in `push` before this
+    // look, and that thread sets the flag before it looks at the count.
+    if job.nested
+        && let Some(team) = &job.team
+        && team.asleep.load(Ordering::SeqCst)
+    {
+        team.ring();
+    }
     match &place {
         None => {
             job.work();
@@ -2108,9 +2299,29 @@ fn run_driver(
 /// what `job` waits for, and helping never holds it up. A thread waiting
 /// inside a piece must not do the same. It may hold a borrow or a lock that a
 /// piece of the job it joined would want.
+///
+/// When no nested job comes while it lingers, the thread sleeps until one is
+/// queued or `job` ends. Were it to wait for the end alone from then on,
+/// counted in the team all the while, a piece that splits its work later
+/// would have one thread fewer than the limit, and none but its own in a team
+/// of two. Before its first sleep it lingers twice as long as a pool thread
+/// does, as a caller that helps and then waits for its last pieces
+/// ([`Job::wait`]).
 fn help_team(pool: &Pool, job: &Job, team: &Arc<Team>) {
+    let something = || job.ended() || team.queued.load(Ordering::Relaxed) > 0;
     let mut until = Instant::now() + LINGER;
-    while linger_until(until, || job.ended() || team.queued.load(Ordering::Relaxed) > 0) && !job.ended() {
+    let mut slept = false;
+    loop {
+        if !linger_until(until, something) {
+            if slept || !linger(something) {
+                team.sleep(job);
+                slept = true;
+            }
+            until = Instant::now() + LINGER;
+        }
+        if job.ended() {
+            return;
+        }
         let (other, wakes) = {
             let mut q = pool.lock();
             let Some(other) = q.seat(Some(team)) else { continue };
@@ -2651,6 +2862,10 @@ mod tests {
     #[test]
     fn callers_side_by_side_share_the_threads_of_one() {
         let _alone = quiet();
+        // A test before this one may have left the pool more threads than
+        // calls alone start: a thread that waits has another started for it,
+        // and the pool keeps its threads.
+        let before = pool().lock().threads;
         std::thread::scope(|s| {
             for _ in 0..rounds(12, 3) {
                 s.spawn(|| {
@@ -2661,7 +2876,8 @@ mod tests {
             }
         });
         let q = pool().lock();
-        assert!(q.threads <= q.most_threads(), "{} threads, at most {}", q.threads, q.most_threads());
+        let most = q.most_threads().max(before);
+        assert!(q.threads <= most, "{} threads, at most {most}", q.threads);
         assert_eq!(q.most_threads(), (cores() - 1).max(q.widest));
     }
 
@@ -2717,12 +2933,7 @@ mod tests {
     #[test]
     fn seats_nobody_took_go_to_the_nested_jobs() {
         let f = |_: Range<usize>| ();
-        let team = Arc::new(Team {
-            limit: 4,
-            members: AtomicUsize::new(1),
-            queued: AtomicUsize::new(0),
-            wanted: AtomicUsize::new(0),
-        });
+        let team = Team::new(4);
         let job = |len, seats, in_piece| {
             let place = Place { team: Arc::clone(&team), in_piece };
             // SAFETY: `f` outlives every job here, and none runs a piece.
@@ -2761,6 +2972,105 @@ mod tests {
         }
         assert_eq!((q.nested, team.queued.load(Ordering::Relaxed)), (0, 0));
         assert_eq!(team.members.load(Ordering::Relaxed), 4, "the maker and the three seats taken");
+    }
+
+    /// Wait until `ready` holds, for ten seconds at most, and say whether it did.
+    fn seen(ready: impl Fn() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::yield_now();
+        }
+        true
+    }
+
+    /// One of two pieces that must run at once. `helped` is set when they do.
+    /// A piece that waits in vain leaves, so that one thread running them in
+    /// turn is never taken for two.
+    fn together(at_once: &AtomicUsize, helped: &AtomicBool) {
+        at_once.fetch_add(1, Ordering::SeqCst);
+        if seen(|| at_once.load(Ordering::SeqCst) == 2) {
+            helped.store(true, Ordering::SeqCst);
+        } else {
+            at_once.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// The thread that made the team has run its own piece and gone to sleep
+    /// when the other piece, long after, splits its work. The limit of two
+    /// leaves that work no thread but the sleeping one.
+    #[test]
+    fn the_thread_that_made_a_team_wakes_for_a_late_nested_job() {
+        let _alone = quiet();
+        for_units(2, 2, |_| ());
+        for _ in 0..rounds(3, 1) {
+            let (began, at_once, helped) = (AtomicBool::new(false), AtomicUsize::new(0), AtomicBool::new(false));
+            team(2, || {
+                for_units(2, 2, |i| {
+                    if i == 0 {
+                        // Leave the other piece to a thread of the pool.
+                        seen(|| began.load(Ordering::SeqCst));
+                        return;
+                    }
+                    began.store(true, Ordering::SeqCst);
+                    std::thread::sleep(LINGER * 8);
+                    for_units(2, 2, |_| together(&at_once, &helped));
+                });
+            });
+            assert!(helped.into_inner(), "the nested job ran on one thread of a team of two");
+        }
+    }
+
+    /// The last piece of a team's first job is claimed while a seat at it is
+    /// still open and a nested job waits. The seat nobody took goes to the
+    /// nested job then, and not only when the next one is queued.
+    #[test]
+    fn a_seat_nobody_took_goes_to_a_nested_job_already_waiting() {
+        let _alone = quiet();
+        for_units(3, 3, |_| ());
+        for _ in 0..rounds(3, 1) {
+            settle();
+            let (at_once, helped, over) = (AtomicUsize::new(0), AtomicBool::new(false), AtomicBool::new(false));
+            team(3, || {
+                for_units(3, 3, |i| match i {
+                    // Done at once, so that this thread claims the next too.
+                    0 => {}
+                    1 => {
+                        for_units(2, 3, |_| together(&at_once, &helped));
+                        over.store(true, Ordering::SeqCst);
+                    }
+                    // Held by the one thread that came, until the rest is over.
+                    _ => {
+                        seen(|| over.load(Ordering::SeqCst));
+                    }
+                });
+            });
+            assert!(helped.into_inner(), "a seat no thread held kept the nested job to one thread");
+        }
+    }
+
+    /// A wait inside a wait is one wait.
+    #[test]
+    fn a_wait_inside_a_wait_is_counted_once() {
+        let _alone = quiet();
+        team(3, || {
+            let team = place().expect("inside a team").team;
+            let members = || team.members.load(Ordering::Relaxed);
+            blocked(|| {
+                assert_eq!((members(), pool().lock().blocked), (0, 1));
+                blocked(|| assert_eq!((members(), pool().lock().blocked), (0, 1), "inside the second wait"));
+                assert_eq!((members(), pool().lock().blocked), (0, 1), "after the second wait");
+            });
+            assert_eq!((members(), pool().lock().blocked), (1, 0));
+        });
+        // A panic in the inner wait leaves the outer one counted.
+        let r = panic::catch_unwind(|| blocked(|| blocked(|| panic!("while waiting"))));
+        assert!(r.is_err());
+        assert_eq!(pool().lock().blocked, 0);
+        blocked(|| assert_eq!(pool().lock().blocked, 1, "a wait after one that panicked counts"));
+        settle();
     }
 
     #[test]

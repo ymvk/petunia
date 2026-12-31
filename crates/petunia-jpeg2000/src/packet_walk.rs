@@ -70,9 +70,18 @@ pub(crate) struct BandState {
     /// Total code-block grid width / height for the whole band.
     pub(crate) nbx_total: u32,
     pub(crate) nby_total: u32,
-    /// Flat per-block state keyed by (by_total * nbx_total + bx_total).
+    /// Flat per-block state keyed by (by_total * nbx_total + bx_total), or
+    /// nothing until a packet with data reaches the band.
     pub(crate) blocks: Vec<BlockEntry>,
     pub(crate) coeffs: Vec<i32>,
+}
+
+impl BandState {
+    /// Whether a layer included block `bidx`. A band that no packet with
+    /// data has reached holds no state, and none of its blocks is included.
+    pub(crate) fn included(&self, bidx: usize) -> bool {
+        self.blocks.get(bidx).is_some_and(|b| b.state.first_layer_included.is_some())
+    }
 }
 
 /// One code-block's packet-header state and its segments, kept together so
@@ -529,6 +538,20 @@ fn read_packet_header_in_place(
         let by0 = pb.cblk_by_start;
         let cw = pb.cw;
         let ch = pb.ch;
+        if cw == 0 || ch == 0 {
+            continue;
+        }
+        // The first packet with data to reach a precinct makes its tag
+        // trees, and the first to reach a band the state of its blocks. A
+        // tile whose packets are empty, which is every tile of a blank
+        // image, needs neither.
+        if pb.inclusion_tree.is_unbuilt() {
+            pb.inclusion_tree = TagTree::new(cw, ch);
+            pb.zerobp_tree = TagTree::new(cw, ch);
+        }
+        if band.blocks.is_empty() {
+            band.blocks = vec![BlockEntry::default(); (band.nbx_total * band.nby_total) as usize];
+        }
         for by in 0..ch {
             let row_base = (by0 + by) * nbx + bx0;
             for bx in 0..cw {
@@ -629,5 +652,81 @@ fn decode_one_packet(
         br.advance_bytes(len)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A resolution of one band of three by two code-blocks in one precinct,
+    /// as a tile holds it before its packets are read.
+    fn resolution() -> ResolutionState {
+        let band = BandState {
+            orientation: Orientation::Ll,
+            sb_box: ResolutionBox { trx0: 0, try0: 0, trx1: 48, try1: 32 },
+            nbx_total: 3,
+            nby_total: 2,
+            blocks: Vec::new(),
+            coeffs: Vec::new(),
+        };
+        let in_precinct = PrecinctBandState {
+            cblk_bx_start: 0,
+            cblk_by_start: 0,
+            cw: 3,
+            ch: 2,
+            inclusion_tree: TagTree::default(),
+            zerobp_tree: TagTree::default(),
+        };
+        ResolutionState {
+            bands: vec![band],
+            precincts: vec![PrecinctState { bands: smallvec::smallvec![in_precinct] }],
+            pw: 1,
+            ph: 1,
+            cblk_x_exp: 4,
+            cblk_y_exp: 4,
+            cblksty: 0,
+            ppx: 15,
+            ppy: 15,
+            tl_prc_x: 0,
+            tl_prc_y: 0,
+        }
+    }
+
+    /// Empty packets make no state for the blocks of their precinct, whose
+    /// number is the header's word. The first packet with data makes it, and
+    /// the packets after it find it.
+    #[test]
+    fn the_first_packet_with_data_makes_the_state_of_its_blocks() {
+        let mut res = resolution();
+        let mut parts = Vec::new();
+        let built = |res: &ResolutionState| {
+            let trees = &res.precincts[0].bands[0];
+            assert_eq!(trees.inclusion_tree.is_unbuilt(), trees.zerobp_tree.is_unbuilt());
+            (res.bands[0].blocks.len(), !trees.inclusion_tree.is_unbuilt())
+        };
+        // Two empty packets. Then one with data and no block: its first tag
+        // says that no block is in the first three layers. Then one whose
+        // first block has one pass in one byte, with no bit-plane of zeros,
+        // and whose other blocks are not in it.
+        let body = [0x00, 0x00, 0b1000_0000, 0b1111_1110, 0b0001_0000, 0xAB];
+        let mut br = BitReader::new(&body);
+        let mut packet = |layer, res: &mut ResolutionState| {
+            decode_one_packet(&mut br, &body, None, &[], layer, 0, res, false, false, &mut parts).unwrap();
+        };
+        packet(0, &mut res);
+        packet(1, &mut res);
+        assert_eq!(built(&res), (0, false));
+        assert!((0..6).all(|bidx| !res.bands[0].included(bidx)));
+        packet(2, &mut res);
+        assert_eq!(built(&res), (6, true));
+        assert!((0..6).all(|bidx| !res.bands[0].included(bidx)));
+        packet(3, &mut res);
+        assert_eq!(built(&res), (6, true));
+        assert_eq!((0..6).filter(|&bidx| res.bands[0].included(bidx)).collect::<Vec<_>>(), [0]);
+        let block = &res.bands[0].blocks[0];
+        assert_eq!(block.state.first_layer_included, Some(3));
+        assert_eq!(block.segs.len(), 1);
+        assert_eq!((block.segs[0].parts.as_slice(), block.segs[0].passes), (&[(5, 6)][..], 1));
+    }
 }
 }

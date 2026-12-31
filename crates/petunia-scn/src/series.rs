@@ -39,7 +39,7 @@ pub struct Series {
     /// fluorescence with its per-channel IFDs.
     pub n_channels: u32,
     /// `true` when the underlying TIFF stores all channels in a single chunky
-    /// IFD per level (brightfield with SamplesPerPixel >= 3).
+    /// IFD per level (brightfield with SamplesPerPixel >= 2).
     ///
     /// `false` when each channel lives in its own IFD (fluorescence). Drives
     /// how the level builder treats `SeriesLevel::ifds`.
@@ -239,7 +239,8 @@ fn build_series(
     // - is_multi_channel == false (brightfield): one <dimension>
     //   per resolution. The IFD's SamplesPerPixel tells us
     //   whether it's chunky-RGB (=3) or grayscale (=1).
-    //   n_channels = SamplesPerPixel; chunky_rgb = (samples >= 3).
+    //   n_channels = SamplesPerPixel; chunky_rgb = (samples >= 2),
+    //   as any page of several samples keeps them together.
     let (n_channels, chunky_rgb) = if img.is_multi_channel() {
         (img.max_channel().saturating_add(1), false)
     } else {
@@ -261,7 +262,7 @@ fn build_series(
                 "SCN main image {idx}: SamplesPerPixel = 0 on probe IFD"
             )));
         }
-        (samples, samples >= 3)
+        (samples, samples >= 2)
     };
     if n_channels == 0 {
         return Err(Error::InvalidFormat(format!(

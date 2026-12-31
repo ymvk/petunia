@@ -78,7 +78,9 @@ impl SrgbTransform {
     /// The transform runs with the GIL released. As with numpy's own `out=`,
     /// no other thread may read or write the array until the call returns.
     fn apply(&self, py: Python<'_>, mut array: PyReadwriteArray3<'_, u8>) -> PyResult<()> {
-        let channels = array.shape().get(2).copied().unwrap_or(0) as u32;
+        let across = array.shape().get(2).copied().unwrap_or(0);
+        // More channels than the number holds are not three or four either.
+        let channels = u32::try_from(across).unwrap_or(u32::MAX);
         // `as_slice_mut` also takes an array in Fortran order.
         let in_order = array.is_c_contiguous();
         let data = array.as_slice_mut().ok().filter(|_| in_order).ok_or_else(|| {
@@ -89,7 +91,7 @@ impl SrgbTransform {
         let inner = &self.inner;
         if !py.detach(|| inner.apply_rgb8(data, channels)) {
             return Err(crate::PetuniaError::new_err(format!(
-                "srgb apply expects a (H, W, 3) or (H, W, 4) uint8 array, got channel dim {channels}"
+                "srgb apply expects a (H, W, 3) or (H, W, 4) uint8 array, got channel dim {across}"
             )));
         }
         Ok(())

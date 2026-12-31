@@ -7,6 +7,8 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
 // Quick structural probe over a directory of CZI files (dev tool).
+//
+// cargo run -p petunia-czi --example probe_czi -- path/to/folder
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 

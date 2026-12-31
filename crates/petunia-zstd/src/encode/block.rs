@@ -262,14 +262,23 @@ struct Coded {
     of: (u8, u32, u8),
 }
 
-/// The predefined tables, literal length, offset and match length, built
-/// once.
-fn predefined_tables() -> &'static [Table; 3] {
-    static TABLES: std::sync::OnceLock<[Table; 3]> = std::sync::OnceLock::new();
-    TABLES.get_or_init(|| {
+/// The predefined tables, literal length, offset and match length, which a
+/// thread builds the first time it codes a block and keeps.
+///
+/// They are a thread's own, some two kilobytes, and not one set for all: with
+/// one set, the threads that first code a block at the same time wait for the
+/// one that builds it, and a process copied by `fork` while it is being built
+/// would wait for it without end.
+fn predefined_tables() -> std::rc::Rc<[Table; 3]> {
+    fn build() -> std::rc::Rc<[Table; 3]> {
         let table = |probs: &[i16], log| Table::new(&Normalized { probs: probs.to_vec(), log });
-        [table(&LL_DEFAULT, 6), table(&OF_DEFAULT, 5), table(&ML_DEFAULT, 6)]
-    })
+        std::rc::Rc::new([table(&LL_DEFAULT, 6), table(&OF_DEFAULT, 5), table(&ML_DEFAULT, 6)])
+    }
+    thread_local! {
+        static TABLES: std::rc::Rc<[Table; 3]> = build();
+    }
+    // A thread that is ending has given its own up.
+    TABLES.try_with(std::rc::Rc::clone).unwrap_or_else(|_| build())
 }
 
 /// The compressed block of `seqs` over `lits`, appended to `out`. False,

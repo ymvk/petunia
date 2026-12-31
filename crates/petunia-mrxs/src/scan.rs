@@ -604,6 +604,11 @@ mod tests {
 
     /// The index of a slide whose one level is the one image of [`data`].
     fn index() -> Vec<u8> {
+        index_of(0)
+    }
+
+    /// As [`index`], for a slide that numbers its one image `image`.
+    fn index_of(image: u32) -> Vec<u8> {
         let mut out = vec![0; 45];
         out[..5].copy_from_slice(b"01.02");
         let mut put = |at: usize, value: u32| {
@@ -614,7 +619,7 @@ mod tests {
         for (at, value) in [(37, 64), (41, 72), (64, 80), (72, 0), (80, 1), (84, 0)] {
             put(at, value);
         }
-        for (i, value) in [0, crate::data_files::DATA_FILE_HEADER_LEN as u32, 54 + 48, 0].into_iter().enumerate() {
+        for (i, value) in [image, crate::data_files::DATA_FILE_HEADER_LEN as u32, 54 + 48, 0].into_iter().enumerate() {
             put(88 + 4 * i, value);
         }
         out
@@ -623,18 +628,77 @@ mod tests {
     /// Open the slide in `dir` whose manifest names its data file `data` and
     /// its index `index`, and return the first sample of its pixels.
     fn first_sample(dir: &Path, data: &str, index: &str) -> Result<u8> {
+        first_sample_of(dir, data, index, 4)
+    }
+
+    /// As [`first_sample`], for a slide whose manifest says its images are
+    /// `side` pixels wide and high.
+    fn first_sample_of(dir: &Path, data: &str, index: &str, side: u32) -> Result<u8> {
         let ini = format!(
             "[GENERAL]\nIMAGENUMBER_X = 1\nIMAGENUMBER_Y = 1\nCameraImageDivisionsPerSide = 1\n\
              [HIERARCHICAL]\nINDEXFILE = {index}\nPAGEELEMENTCOUNT = 1\nHIER_COUNT = 1\nNONHIER_COUNT = 0\n\
              HIER_0_NAME = Slide zoom level\nHIER_0_COUNT = 1\nHIER_0_SECTION = LAYER_0_SECTION\n\
              HIER_0_VAL_0_SECTION = LAYER_0_LEVEL_0_SECTION\n\
              [DATAFILE]\nFILE_COUNT = 1\nFILE_0 = {data}\n\
-             [LAYER_0_LEVEL_0_SECTION]\nDIGITIZER_WIDTH = 4\nDIGITIZER_HEIGHT = 4\nIMAGE_FORMAT = BMP24\n\
+             [LAYER_0_LEVEL_0_SECTION]\nDIGITIZER_WIDTH = {side}\nDIGITIZER_HEIGHT = {side}\nIMAGE_FORMAT = BMP24\n\
              IMAGE_CONCAT_FACTOR = 0\n"
         );
         std::fs::write(dir.join("slide").join(SLIDEDAT_INI), ini).unwrap();
         let scan = Scan::open(dir.join("slide.mrxs"))?.to_scan();
         Ok(scan.read(petunia_core::Region::all())?.as_slice()[0])
+    }
+
+    /// A stored image smaller or larger than its level says is an error of
+    /// the read, so nothing is painted from pixels the image does not have.
+    #[test]
+    fn a_stored_image_of_another_size_than_its_level_says_is_an_error() {
+        let dir = Folder(std::env::temp_dir().join(format!("petunia-mrxs-sizes-{}", std::process::id())));
+        let slide = dir.0.join("slide");
+        std::fs::create_dir_all(&slide).unwrap();
+        for (path, bytes) in [(dir.0.join("slide.mrxs"), Vec::new()), (slide.join("Index.dat"), index()), (slide.join("Data0000.dat"), data(10))] {
+            std::fs::write(path, bytes).unwrap();
+        }
+        assert_eq!(first_sample_of(&dir.0, "Data0000.dat", "Index.dat", 4).unwrap(), 10);
+        for side in [2, 8, 300] {
+            let why = first_sample_of(&dir.0, "Data0000.dat", "Index.dat", side).unwrap_err().to_string();
+            assert!(why.contains("4x4") && why.contains(&format!("{side}x{side}")), "{why}");
+        }
+    }
+
+    /// A manifest of a few hundred bytes may state millions of camera rows.
+    /// The slide opens and reads its one image where the index puts it, in
+    /// the last of them, and its fill colour everywhere else.
+    #[test]
+    fn a_slide_that_states_millions_of_rows_reads_its_one_image() {
+        let dir = Folder(std::env::temp_dir().join(format!("petunia-mrxs-rows-{}", std::process::id())));
+        let slide = dir.0.join("slide");
+        std::fs::create_dir_all(&slide).unwrap();
+        let rows = 3_000_000u32;
+        let ini = format!(
+            "[GENERAL]\nIMAGENUMBER_X = 1\nIMAGENUMBER_Y = {rows}\nCameraImageDivisionsPerSide = 1\n\
+             [HIERARCHICAL]\nINDEXFILE = Index.dat\nPAGEELEMENTCOUNT = 1\nHIER_COUNT = 1\nNONHIER_COUNT = 0\n\
+             HIER_0_NAME = Slide zoom level\nHIER_0_COUNT = 1\nHIER_0_SECTION = LAYER_0_SECTION\n\
+             HIER_0_VAL_0_SECTION = LAYER_0_LEVEL_0_SECTION\n\
+             [DATAFILE]\nFILE_COUNT = 1\nFILE_0 = Data0000.dat\n\
+             [LAYER_0_LEVEL_0_SECTION]\nDIGITIZER_WIDTH = 4\nDIGITIZER_HEIGHT = 4\nIMAGE_FORMAT = BMP24\n\
+             IMAGE_CONCAT_FACTOR = 0\n"
+        );
+        for (path, bytes) in [
+            (dir.0.join("slide.mrxs"), Vec::new()),
+            (slide.join(SLIDEDAT_INI), ini.into_bytes()),
+            (slide.join("Index.dat"), index_of(rows - 1)),
+            (slide.join("Data0000.dat"), data(10)),
+        ] {
+            std::fs::write(path, bytes).unwrap();
+        }
+        let scan = Scan::open(dir.0.join("slide.mrxs")).unwrap().to_scan();
+        assert_eq!(scan.default_image().unwrap().dimensions(), (4, 4 * rows));
+        let read = |y: u32, h: u32| scan.read(petunia_core::Region::bbox(0, y, 4, h)).unwrap();
+        assert!(read(4 * (rows - 1), 4).as_slice().iter().all(|&sample| sample == 10));
+        let above = read(4 * (rows - 2) + 1, 6);
+        let (fill, image) = above.as_slice().split_at(3 * 4 * 3);
+        assert!(fill.iter().all(|&sample| sample == 0) && image.iter().all(|&sample| sample == 10));
+        assert!(read(0, 8).as_slice().iter().all(|&sample| sample == 0));
     }
 
     /// A slide's manifest names its files, and only the ones in the slide's

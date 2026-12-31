@@ -856,10 +856,11 @@ impl Scan {
     /// bytes or None
     ///     The raw profile, or `None` when the image carries none.
     fn icc_profile<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyBytes>> {
-        self.inner
-            .image(self.image_idx)
-            .and_then(|img| img.icc_profile())
-            .map(|bytes| PyBytes::new(py, bytes))
+        let image = self.inner.image(self.image_idx)?;
+        // The first call reads the profile from the file, which for a slide
+        // behind a URL is a request to its server.
+        let bytes = py.detach(|| image.icc_profile())?;
+        Some(PyBytes::new(py, bytes))
     }
 
     /// A transform from the addressed image's device RGB to sRGB.
@@ -871,10 +872,12 @@ impl Scan {
     /// -------
     /// SrgbTransform or None
     ///     The transform, or `None` when the image has no usable ICC profile.
-    fn srgb_transform(&self) -> Option<crate::icc::SrgbTransform> {
-        let profile = self.inner.image(self.image_idx)?.icc_profile()?;
-        petunia_core::SrgbTransform::from_icc(profile)
-            .map(|inner| crate::icc::SrgbTransform { inner })
+    fn srgb_transform(&self, py: Python<'_>) -> Option<crate::icc::SrgbTransform> {
+        let image = self.inner.image(self.image_idx)?;
+        // The profile is read as in `icc_profile`, and a transform takes
+        // milliseconds to build.
+        let inner = py.detach(|| petunia_core::SrgbTransform::from_icc(image.icc_profile()?))?;
+        Some(crate::icc::SrgbTransform { inner })
     }
 
     /// The label, macro and thumbnail images, as a list of dicts.

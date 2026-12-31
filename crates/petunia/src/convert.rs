@@ -137,7 +137,9 @@ pub struct ConvertOptions {
     /// Named here rather than added afterwards so a mask can ride in a `.ozx`,
     /// which is written in one pass and cannot be appended to. Ignored for a
     /// bare `.zarr`, which has no group to hang a `labels/` index off, and
-    /// which reports what it dropped.
+    /// which reports what it dropped. Refused for an OME-TIFF, which has no
+    /// such group either, so a caller that passes a source's own masks on
+    /// leaves them out for that target.
     ///
     /// A source store's own masks do not arrive here on their own, because
     /// [`petunia_core::Scan`] has no label concept. An OME-Zarr source's
@@ -291,6 +293,32 @@ mod tests {
         assert_eq!(o.images, ImageSelection::All);
         assert_eq!(o.levels, LevelPolicy::SourcePyramid);
         assert_eq!(o.detail, MetadataDetail::Standard);
+    }
+
+    /// Labels a caller names are a request an OME-TIFF cannot meet, so the
+    /// conversion fails and writes nothing. A caller that carries a source's
+    /// own labels over decides what to do with them before it calls.
+    #[cfg(feature = "ome-tiff-write")]
+    #[test]
+    fn an_ome_tiff_refuses_the_labels_a_caller_names() {
+        use petunia_core::{Array, ChannelStorage, InMemoryImage, SampleType, Scan};
+
+        let image = || Scan::from_memory(InMemoryImage::new(Array::new([1, 1, 1, 16, 16], ChannelStorage::Planar, SampleType::U8)));
+        let dst = std::env::temp_dir().join(format!("petunia-convert-labels-{}.ome.tiff", std::process::id()));
+        let _ = std::fs::remove_file(&dst);
+        let labelled = ConvertOptions {
+            labels: vec![LabelSpec { name: "nuclei".into(), source: image(), label: Default::default() }],
+            ..Default::default()
+        };
+        let refused = convert(&image(), &dst, &labelled).expect_err("an OME-TIFF holds no labels");
+        assert!(matches!(refused, Error::InvalidOperation { .. }), "{refused}");
+        assert!(refused.to_string().contains("labels"), "{refused}");
+        assert!(!dst.exists(), "a refused conversion writes nothing");
+
+        // The same image with no labels named converts.
+        convert(&image(), &dst, &ConvertOptions::default()).expect("an unlabelled image converts");
+        assert!(dst.exists());
+        let _ = std::fs::remove_file(&dst);
     }
 
     #[cfg(feature = "ome-tiff-write")]

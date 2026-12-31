@@ -128,7 +128,7 @@ Every feature but `remote` is on by default, and `all` names the same set.
 petunia = { version = "0.1", features = ["remote"] }
 ```
 
-A smaller build turns the default off and names its formats, as in `default-features = false, features = ["svs", "ndpi"]`. Leaving out `ome-zarr` also leaves out the C compression libraries its codecs build.
+A smaller build turns the default off and names its formats, as in `default-features = false, features = ["svs", "ndpi"]`.
 
 ## Dependencies
 

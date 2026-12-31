@@ -284,12 +284,20 @@ fn try_image_as<T: NativeSample>(array: &Bound<'_, PyAny>, stack: bool) -> PyRes
             }));
         }
     };
+    // An axis is a 32-bit number. A longer one is refused here, before its
+    // samples are copied: cut down to 32 bits it would name another shape.
+    let mut sides = [0u32; 5];
+    for (side, &n) in sides.iter_mut().zip(&dims) {
+        *side = u32::try_from(n).map_err(|_| {
+            crate::PetuniaError::new_err(format!("an axis of {n} is longer than petunia reads, in an array shaped {shape:?}"))
+        })?;
+    }
     // `as_slice` also takes an array in Fortran order, such as a transposed
     // one, and gives its samples column by column.
     let samples = view.as_slice().ok().filter(|_| view.is_c_contiguous()).ok_or_else(|| {
         crate::PetuniaError::new_err("expected a C-contiguous array (use numpy.ascontiguousarray)")
     })?;
-    Array::from_raw(T::to_bytes(samples), dims.map(|d| d as u32), layout, T::SAMPLE_TYPE)
+    Array::from_raw(T::to_bytes(samples), sides, layout, T::SAMPLE_TYPE)
     .map(Some)
     .map_err(|e| crate::PetuniaError::new_err(e.to_string()))
 }

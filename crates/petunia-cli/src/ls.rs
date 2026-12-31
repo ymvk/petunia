@@ -61,6 +61,14 @@ pub fn run(args: LsArgs) -> Result<(), Box<dyn std::error::Error>> {
         print_keys(&store.keys().map_err(|e| format!("list ozx: {e}"))?);
         return Ok(());
     }
+    // A file that is not an archive holds no keys. Walking it would print its
+    // path relative to itself, an empty line, and report success.
+    if path.is_file() {
+        return Err(format!(
+            "{input}: not a Zarr store; `ls` lists a `.zarr` or `.ome.zarr` folder or a `.ozx` archive"
+        )
+        .into());
+    }
     // Filesystem-backed Zarr / OME-Zarr: walk the directory.
     walk_dir(&path, &path)?;
     Ok(())
@@ -73,9 +81,19 @@ pub fn run(args: LsArgs) -> Result<(), Box<dyn std::error::Error>> {
 /// archive.
 #[cfg(feature = "remote")]
 fn remote_ozx_keys(url: &str) -> Result<Vec<String>, Box<dyn std::error::Error>> {
-    let store = petunia::ome_zarr::ozx::OzxStore::open_url(url)
-        .map_err(|e| format!("open ozx {url}: {e}"))?;
-    Ok(store.keys().map_err(|e| format!("list ozx {url}: {e}"))?)
+    let store = petunia::ome_zarr::ozx::OzxStore::open_url_with(url, &remote_options())
+        .map_err(|e| format!("open ozx {}: {e}", petunia::remote::operator::shown(url)))?;
+    Ok(store.keys().map_err(|e| format!("list ozx {}: {e}", petunia::remote::operator::shown(url)))?)
+}
+
+/// The options `ls` reaches a URL with.
+///
+/// They are the retries and timeouts every other subcommand opens a URL with,
+/// so a request the server sheds is asked again and one it never answers ends
+/// in an error.
+#[cfg(feature = "remote")]
+fn remote_options() -> petunia::remote::options::RemoteOptions {
+    petunia::OpenOptions::resilient().remote
 }
 
 #[cfg(not(feature = "remote"))]
@@ -96,11 +114,6 @@ fn print_keys(keys: &[String]) {
 }
 
 fn walk_dir(root: &Path, here: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    if here.is_file() {
-        let rel = here.strip_prefix(root).unwrap_or(here);
-        println!("{}", rel.display());
-        return Ok(());
-    }
     let entries = match std::fs::read_dir(here) {
         Ok(e) => e,
         Err(e) => return Err(format!("read_dir {}: {e}", here.display()).into()),
@@ -116,4 +129,60 @@ fn walk_dir(root: &Path, here: &Path) -> Result<(), Box<dyn std::error::Error>> 
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    /// An archive that cannot be opened is named without the password or
+    /// the signature of its address. The address is one no request is made
+    /// for: a query is not part of an `s3://` address.
+    #[cfg(feature = "remote")]
+    #[test]
+    fn an_archive_that_does_not_open_is_named_without_its_secrets() {
+        for url in ["s3://ada:hunter2@bucket/a.ozx?sig=hunter2", "s3://bucket/a.ozx?X-Amz-Signature=hunter2"] {
+            let why = super::remote_ozx_keys(url).unwrap_err().to_string();
+            assert!(why.contains("bucket/a.ozx"), "{why}");
+            assert!(!why.contains("hunter2"), "{why}");
+        }
+    }
+
+    use super::*;
+
+    /// A file that is no archive holds no keys. An empty listing and a
+    /// success would read as an empty store, so it is an error.
+    #[test]
+    fn a_file_that_is_not_an_archive_is_refused() {
+        let file = std::env::temp_dir().join(format!("petunia-ls-test-{}.svs", std::process::id()));
+        std::fs::write(&file, b"not a store").expect("write the file");
+        let refused = run(LsArgs { input: file.to_string_lossy().into_owned() });
+        let _ = std::fs::remove_file(&file);
+        let message = refused.expect_err("a slide file is not a store").to_string();
+        assert!(message.contains("not a Zarr store"), "{message}");
+    }
+
+    /// The listing of a remote archive is a handful of requests, each of which
+    /// can be shed or left unanswered like any other.
+    #[cfg(feature = "remote")]
+    #[test]
+    fn a_url_is_listed_with_retries_and_timeouts() {
+        let options = remote_options();
+        assert!(options.retry.is_some(), "a shed request must be asked again");
+        assert!(options.timeout.is_some(), "an unanswered request must end");
+        let ambient = petunia::OpenOptions::resilient().remote;
+        assert_eq!((options.retry, options.timeout), (ambient.retry, ambient.timeout));
+    }
+
+    /// A folder is still walked, whatever it is named, and a path that does not
+    /// exist is still an error.
+    #[test]
+    fn a_folder_is_listed_and_a_missing_path_is_an_error() {
+        let dir = std::env::temp_dir().join(format!("petunia-ls-test-{}.zarr", std::process::id()));
+        std::fs::create_dir_all(dir.join("0")).expect("create the store");
+        std::fs::write(dir.join("zarr.json"), b"{}").expect("write a key");
+        let listed = run(LsArgs { input: dir.to_string_lossy().into_owned() });
+        let missing = run(LsArgs { input: dir.join("absent").to_string_lossy().into_owned() });
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(listed.is_ok(), "{listed:?}");
+        assert!(missing.is_err());
+    }
 }

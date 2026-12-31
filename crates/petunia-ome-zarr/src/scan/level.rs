@@ -320,17 +320,33 @@ impl Level {
             )));
         }
 
-        let size_t = t_pos.map(|p| shape[p] as u32).unwrap_or(1);
-        let size_z = z_pos.map(|p| shape[p] as u32).unwrap_or(1);
-        let size_c = c_pos.map(|p| shape[p] as u32).unwrap_or(1);
+        // A level is addressed in 32 bits along every axis. A longer array
+        // is refused, since cut to its low 32 bits it would open as another
+        // size.
+        let extent = |p: usize| {
+            u32::try_from(shape[p]).map_err(|_| {
+                Error::UnsupportedFormat(format!(
+                    "OME-Zarr: axis {:?} of array /{path} has {} elements, more than the {} a level can address",
+                    axis_names[p],
+                    shape[p],
+                    u32::MAX
+                ))
+            })
+        };
+        let size_t = t_pos.map(extent).transpose()?.unwrap_or(1);
+        let size_z = z_pos.map(extent).transpose()?.unwrap_or(1);
+        let size_c = c_pos.map(extent).transpose()?.unwrap_or(1);
+        let (height, width) = (extent(y_pos)?, extent(x_pos)?);
 
         // tile_size = the unit one chunk decode yields, on Y / X, so iteration
         // aligns with it. For a sharded array that is the inner chunk, which
         // decodes on its own, not the shard: a shard-sized tile hands a
         // parallel walk one job per shard and copies whole shards to cut them.
+        // A chunk too long for 32 bits is longer than the level, which is
+        // then one tile along that axis.
         let chunk_shape = array.meta().read_chunk_shape();
-        let tile_h = chunk_shape.get(y_pos).copied().unwrap_or(shape[y_pos]) as u32;
-        let tile_w = chunk_shape.get(x_pos).copied().unwrap_or(shape[x_pos]) as u32;
+        let tile = |p: usize, whole: u32| chunk_shape.get(p).map_or(whole, |&c| u32::try_from(c).unwrap_or(whole));
+        let (tile_h, tile_w) = (tile(y_pos, height), tile(x_pos, width));
 
         let layout = AxisLayout {
             t_pos,
@@ -348,8 +364,8 @@ impl Level {
         Ok(Level {
             array,
             info: LevelInfo {
-                width: shape[x_pos] as u32,
-                height: shape[y_pos] as u32,
+                width,
+                height,
                 tile_width: tile_w,
                 tile_height: tile_h,
                 downsample: 1.0,
@@ -463,6 +479,12 @@ impl Level {
             ChunkCacheMode::Decoded => Some(Arc::new(ChunkCache::new(CacheMode::Decoded, cap))),
         };
         self.array = self.array.clone().with_cache(cache);
+    }
+
+    /// Whether the level's reads go through a chunk cache.
+    #[cfg(test)]
+    pub(super) fn has_chunk_cache(&self) -> bool {
+        self.array.cache().is_some()
     }
 
     pub fn info(&self) -> &LevelInfo {

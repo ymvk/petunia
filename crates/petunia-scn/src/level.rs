@@ -105,6 +105,11 @@ impl ScnLevel {
         &self.info
     }
 
+    /// Set the scale of the level against the first one of its image.
+    pub(crate) fn set_downsample(&mut self, downsample: f64) {
+        self.info.downsample = downsample;
+    }
+
     /// The decoders of focal plane `z`, and the samples of each.
     fn plane(&self, z: u32) -> (Vec<&InnerLevel>, u32) {
         let pages = self.pages.iter().skip(z as usize * self.per_plane).take(self.per_plane).collect();

@@ -565,9 +565,8 @@ fn build(cfb: Arc<Cfb>) -> Result<Scan> {
         }
     }
 
-    let n_z = entries.iter().map(|e| e.z).max().unwrap_or(0) + 1;
-    let n_c = entries.iter().map(|e| e.c).max().unwrap_or(0) + 1;
-    let n_tiles = entries.iter().map(|e| e.tile).max().unwrap_or(0) + 1;
+    close_channel_gaps(&mut entries);
+    let (n_z, n_c, n_tiles) = axis_lengths(&entries)?;
 
     // ---- physical scaling ---------------------------------------------
     // Every value is gated on its own unit tag: the mosaic ships a Z spacing
@@ -646,16 +645,18 @@ fn build(cfb: Arc<Cfb>) -> Result<Scan> {
     // The declared size is authoritative. On the corpus mosaic it agrees with
     // the placements to the pixel; painting clips to it either way, so a file
     // that disagreed would be cropped rather than scribbled outside its buffer.
-    let width = global
-        .u32(tags::WIDTH)
-        .filter(|&w| w > 0)
-        .unwrap_or_else(|| placements.iter().map(|p| p.px + p.header.width).max().unwrap_or(1));
-    let height = global
-        .u32(tags::HEIGHT)
-        .filter(|&h| h > 0)
-        .unwrap_or_else(|| placements.iter().map(|p| p.py + p.header.height).max().unwrap_or(1));
+    let width = match global.u32(tags::WIDTH).filter(|&w| w > 0) {
+        Some(w) => w,
+        None => far_edge(placements.iter().map(|p| (p.px, p.header.width)))?,
+    };
+    let height = match global.u32(tags::HEIGHT).filter(|&h| h > 0) {
+        Some(h) => h,
+        None => far_edge(placements.iter().map(|p| (p.py, p.header.height)))?,
+    };
 
-    let total_c = n_c * format.channels();
+    let total_c = n_c
+        .checked_mul(format.channels())
+        .ok_or_else(|| Error::InvalidFormat(format!("ZVI: {n_c} channels of {} samples", format.channels())))?;
     let (channel_storage, photometric) = if total_c == 1 {
         (ChannelStorage::Planar, Photometric::Grayscale)
     } else if n_c == 1 {
@@ -763,6 +764,50 @@ fn build(cfb: Arc<Cfb>) -> Result<Scan> {
     Ok(Scan { series, properties })
 }
 
+/// Number the channels of `entries` from zero, in the order of the positions
+/// the file gives them.
+///
+/// A file whose channel positions skip some then has the channels it holds
+/// and none that is empty. The channel axis is also no longer than the planes
+/// of the file, whatever position a plane states: every channel is described
+/// when the file opens and takes its share of a read.
+fn close_channel_gaps(entries: &mut [PlaneEntry]) {
+    let mut held: Vec<u32> = entries.iter().map(|e| e.c).collect();
+    held.sort_unstable();
+    held.dedup();
+    let place: HashMap<u32, u32> = held.into_iter().zip(0u32..).collect();
+    for e in entries {
+        e.c = place[&e.c];
+    }
+}
+
+/// The lengths of the Z, channel and tile axes, one more than the largest
+/// position a plane states on each.
+///
+/// # Errors
+///
+/// [`Error::InvalidFormat`] for a position with none after it.
+fn axis_lengths(entries: &[PlaneEntry]) -> Result<(u32, u32, u32)> {
+    let length = |axis: &str, at: fn(&PlaneEntry) -> u32| {
+        let last = entries.iter().map(at).max().unwrap_or(0);
+        last.checked_add(1).ok_or_else(|| Error::InvalidFormat(format!("ZVI: a plane is at {axis} position {last}, past any axis")))
+    };
+    Ok((length("Z", |e| e.z)?, length("channel", |e| e.c)?, length("tile", |e| e.tile)?))
+}
+
+/// The far edge of the planes that start at `at` and are `size` long, each
+/// given as `(at, size)`: the size of an image that states none.
+fn far_edge(planes: impl Iterator<Item = (u32, u32)>) -> Result<u32> {
+    let mut far = None;
+    for (at, size) in planes {
+        let edge = at.checked_add(size).ok_or_else(|| {
+            Error::InvalidFormat(format!("ZVI: a plane of {size} pixels is placed at {at}, past any image"))
+        })?;
+        far = far.max(Some(edge));
+    }
+    Ok(far.unwrap_or(1))
+}
+
 /// `Plan` is cheap to clone (a `Vec<u32>` of sector numbers) and `PlaneHeader`
 /// is `Copy`; this only exists to keep the move out of the loop readable.
 trait ClonePair {
@@ -841,6 +886,52 @@ fn build_properties(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn plane(z: u32, c: u32, tile: u32) -> PlaneEntry {
+        PlaneEntry { stream: String::new(), z, c, tile, stage_x: None, stage_y: None, name: None, color: None }
+    }
+
+    /// A file is as many channels as its planes hold, and each channel is
+    /// described and takes its share of a read. So the channels are numbered
+    /// from zero in the order of their positions: a file whose positions skip
+    /// some opens with the channels it has, and one tag cannot set aside
+    /// gigabytes for the channels of a small file.
+    #[test]
+    fn channels_are_numbered_without_gaps() {
+        let lengths = |mut planes: Vec<PlaneEntry>| {
+            close_channel_gaps(&mut planes);
+            (axis_lengths(&planes).unwrap(), planes.iter().map(|e| e.c).collect::<Vec<_>>())
+        };
+        let dense: Vec<PlaneEntry> = (0..6).map(|i| plane(i / 3, i % 3, 0)).collect();
+        assert_eq!(lengths(dense), ((2, 3, 1), vec![0, 1, 2, 0, 1, 2]));
+        let mosaic: Vec<PlaneEntry> = (0..6).map(|i| plane(0, i % 2, i / 2)).collect();
+        assert_eq!(lengths(mosaic), ((1, 2, 3), vec![0, 1, 0, 1, 0, 1]));
+        // A stack kept from the middle of a longer one still opens.
+        assert_eq!(lengths(vec![plane(7, 0, 0), plane(8, 0, 0)]).0, (9, 1, 1));
+        for c in [3, 5, 1_000_000_000, u32::MAX] {
+            let gap = vec![plane(0, c, 0), plane(0, 0, 0), plane(0, 1, 0), plane(1, c, 0)];
+            assert_eq!(lengths(gap), ((2, 3, 1), vec![2, 0, 1, 2]), "channel {c}");
+        }
+        assert_eq!(lengths(vec![plane(0, 7, 0)]), ((1, 1, 1), vec![0]));
+    }
+
+    /// A position one short of what an index holds has no axis to be on.
+    #[test]
+    fn a_position_past_any_axis_is_refused() {
+        assert!(axis_lengths(&[plane(u32::MAX, 0, 0)]).is_err());
+        assert!(axis_lengths(&[plane(0, 0, u32::MAX)]).is_err());
+        assert_eq!(axis_lengths(&[plane(u32::MAX - 1, 0, u32::MAX - 1)]).unwrap(), (u32::MAX, 1, u32::MAX));
+    }
+
+    /// An image that states no size is as large as its planes reach, and a
+    /// plane placed where its far edge has no position is an error.
+    #[test]
+    fn a_plane_placed_past_any_image_is_refused() {
+        assert_eq!(far_edge([(0, 100), (90, 100), (40, 20)].into_iter()).unwrap(), 190);
+        assert_eq!(far_edge([(u32::MAX - 100, 100)].into_iter()).unwrap(), u32::MAX);
+        assert_eq!(far_edge(std::iter::empty()).unwrap(), 1);
+        assert!(far_edge([(0, 100), (u32::MAX, 100)].into_iter()).is_err());
+    }
 
     /// Bands cover the rows, fill the budget where the rows allow, and hold
     /// at least [`BAND_BYTES`] unless the rows hold less.

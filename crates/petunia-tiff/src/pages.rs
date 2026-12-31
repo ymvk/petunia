@@ -16,7 +16,7 @@
 use petunia_core::schedule::Canvas;
 use petunia_core::{Array, ChannelStorage, Error, LevelRect, Result};
 
-use crate::decode::{stack_jobs, stitch, InnerLevel, TilePlane};
+use crate::decode::{region_bytes, stack_jobs, stitch, InnerLevel, TilePlane};
 
 /// Channels `c` of `rect` in `layout`, where `pages[p]` holds channels
 /// `p * samples..(p + 1) * samples` and `c` counts from the first page's
@@ -39,7 +39,8 @@ pub fn read_pages(pages: &[&InnerLevel], samples: u32, c: (u32, u32), rect: Leve
     let st = pages[0].info.sample_type;
     let (w, h, n) = (rect.width(), rect.height(), c.1 - c.0);
     let tiles = pages[0].info.tiles_under(rect).saturating_mul((last - first + 1) as usize);
-    let mut data = petunia_core::array::zeroed_for(w as usize * rows(n, h)? as usize * st.bytes(), tiles);
+    rows(n, h)?;
+    let mut data = petunia_core::array::zeroed_for(region_bytes(w, h, n, st.bytes())?, tiles);
     match paste(pages, samples, c, rect, layout, &mut data)? {
         Some(ChannelStorage::Interleaved) => return Array::from_raw(data, [1, 1, h, w, n], ChannelStorage::Interleaved, st),
         Some(ChannelStorage::Planar) => {

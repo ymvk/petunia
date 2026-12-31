@@ -367,11 +367,7 @@ impl Scan {
 /// composited and no stage-coordinate conversion is needed. See
 /// [`Dialect::RawFrames`].
 fn detect_dialect(meta: &Meta, base: &InnerLevel, byte_counts: &mut [u64]) -> Dialect {
-    let declared: u64 = meta
-        .scanned_aois()
-        .iter()
-        .map(|a| u64::from(a.cols) * u64::from(a.rows))
-        .sum();
+    let declared = declared_frames(meta);
     if declared == 0 || byte_counts.is_empty() {
         // Nothing claims the tiles are frames.
         return Dialect::PreStitched;
@@ -386,6 +382,14 @@ fn detect_dialect(meta: &Meta, base: &InnerLevel, byte_counts: &mut [u64]) -> Di
     } else {
         Dialect::PreStitched
     }
+}
+
+/// The camera frames the scanned areas of `meta` say they hold, which is the
+/// largest count when they say more than can be counted.
+fn declared_frames(meta: &Meta) -> u64 {
+    meta.scanned_aois()
+        .iter()
+        .fold(0, |sum: u64, a| sum.saturating_add(u64::from(a.cols) * u64::from(a.rows)))
 }
 
 /// One Ventana image, either the WSI pyramid or a single-level associated one.
@@ -477,6 +481,17 @@ mod tests {
     fn a_malformed_level_description_is_not_a_level() {
         assert_eq!(classify("level=x mag=40"), Kind::Other);
         assert_eq!(classify("level="), Kind::Other);
+    }
+
+    /// Areas that say they hold more frames than can be counted hold the
+    /// largest count, which no file's tiles match.
+    #[test]
+    fn frames_past_what_can_be_counted_do_not_wrap() {
+        let area = |n: u32| format!(r#"<ImageInfo AOIScanned="1" NumCols="{n}" NumRows="{n}" Width="8" Height="8"/>"#);
+        let meta = Meta::parse(&format!("<iScan/>{}{}", area(11), area(3)));
+        assert_eq!(declared_frames(&meta), 130);
+        let meta = Meta::parse(&format!("<iScan/>{}{}{}", area(u32::MAX), area(u32::MAX), area(u32::MAX)));
+        assert_eq!(declared_frames(&meta), u64::MAX);
     }
 
     #[test]

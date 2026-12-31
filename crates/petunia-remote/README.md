@@ -39,6 +39,7 @@ let source = source.with_coalesce_block(1 << 20).with_readahead_budget(64 << 20)
 | --- | --- |
 | Schemes | `file`, `http`, `https`, `s3`, `gs`, `azure`, `webdav`, `webdavs`, `ftp`, `ftps` |
 | S3 | Access key, secret, session token, region, endpoint, forced anonymous, the `AWS_*` environment variables, and `credential_chain` for profiles, `~/.aws` and instance roles |
+| Signed links | `http` and `https` URLs with a signature or token in the query, also those signed for reading alone |
 | GCS | Inline credential, credential path, Application Default Credentials, forced anonymous |
 | Azure | `azure://account/container/key`, account key, SAS token, endpoint override |
 | WebDAV, FTP | Basic auth, or `ftp://user:password@host` userinfo |
@@ -48,4 +49,4 @@ let source = source.with_coalesce_block(1 << 20).with_readahead_budget(64 << 20)
 
 ## Dependencies
 
-`petunia-core`, `opendal`, `tokio`, `url` and `percent-encoding`.
+`petunia-core`, `opendal`, `reqwest`, `http`, `tokio`, `url` and `percent-encoding`.

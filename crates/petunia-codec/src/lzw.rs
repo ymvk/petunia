@@ -157,11 +157,14 @@ fn decode_in_parts(input: &[u8], out: &mut [u8], threads: usize, least: usize) -
         for (i, (buf, met)) in units.zip(parts) {
             let last = i + 1 == n;
             let (Some(from), to) = (start(i), if last { None } else { start(i + 1) }) else { continue };
-            if !last && to.is_none_or(|to| to <= from) {
-                continue;
-            }
             // The table starts afresh after the Clear code, at 9 bits a code.
             let first = if i == 0 { 0 } else { from + CLEAR_BITS };
+            // The next part's Clear code is the same one, or seems to start
+            // inside this one: no decode from after this one could reach it,
+            // and it would run to the end of the buffer for nothing.
+            if !last && to.is_none_or(|to| to < first) {
+                continue;
+            }
             let end = decode_growing(input, first, to, limit, buf);
             *met = if last { end != End::Bad || !buf.is_empty() } else { end == End::Met };
         }
@@ -687,6 +690,35 @@ mod tests {
             }
         }
         assert!(10 * done >= 9 * whole, "{done} of {whole} sound streams decoded in parts");
+    }
+
+    /// Two Clear codes that seem to start ten bits apart, each with valid
+    /// codes after it, the first where a part starts and the second where the
+    /// next one does. The second lies inside the first, so no decode from
+    /// after the first can end at it, and the part between them is not
+    /// decoded at all: its buffer is never given any memory.
+    #[test]
+    fn a_clear_code_inside_another_ends_no_part() {
+        // Three parts of `least` bytes. Ones up to two bits before the third
+        // part, then 0001 0000 0000 twice, the second from bit 10 of the
+        // first, then zeros, which are literals at any width.
+        let least = 40_000;
+        let mut input = vec![0xFFu8; 3 * least];
+        let first = 8 * 2 * least - 2;
+        input[first / 8] = 0xFC;
+        input[2 * least..].fill(0);
+        for bit in [first + 3, first + 13] {
+            input[bit / 8] |= 0x80 >> (bit % 8);
+        }
+        assert_eq!(find_clear(&input, 8 * least), Some(first));
+        assert_eq!(find_clear(&input, 8 * 2 * least), Some(first + 10));
+
+        KEPT.with(|k| k.borrow_mut().clear());
+        let mut out = vec![0u8; 1 << 20];
+        // The first part's ones are no codes, so the parts do not meet.
+        assert_eq!(decode_in_parts(&input, &mut out, 3, least), None);
+        let untouched = KEPT.with(|k| k.borrow().iter().filter(|b| b.capacity() == 0).count());
+        assert_eq!(untouched, 1, "the part between the two codes was decoded");
     }
 
     /// Pack `codes` MSB-first at `width` bits each, as a minimal TIFF-LZW

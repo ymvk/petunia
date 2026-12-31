@@ -160,12 +160,16 @@ fn parse_range(s: &str) -> Result<(u32, u32), String> {
 }
 
 /// `N` as the one-index range `N..N+1`, or `START..END`.
+///
+/// The largest 32-bit number is refused as an index, because no end can follow
+/// it in a half-open range.
 fn parse_index_or_range(s: &str) -> Result<(u32, u32), String> {
     if s.contains("..") {
         return parse_range(s);
     }
     let n: u32 = s.trim().parse().map_err(|_| format!("{s:?} is neither an index nor START..END"))?;
-    Ok((n, n + 1))
+    let end = n.checked_add(1).ok_or_else(|| format!("index {n} is too large; the largest is {}", u32::MAX - 1))?;
+    Ok((n, end))
 }
 
 pub fn run_extract(args: ExtractArgs) -> Result<(), Box<dyn std::error::Error>> {
@@ -328,6 +332,17 @@ mod tests {
         assert_eq!(parse_index_or_range("4").expect("index"), (4, 5));
         assert_eq!(parse_index_or_range("2..6").expect("range"), (2, 6));
         assert!(parse_index_or_range("x").is_err());
+    }
+
+    /// The largest index has no end to put after it in a half-open range, so
+    /// it is reported as an error.
+    #[test]
+    fn the_largest_index_is_refused_and_the_one_below_it_is_a_range() {
+        assert_eq!(parse_index_or_range("4294967294").expect("index"), (u32::MAX - 1, u32::MAX));
+        let refused = parse_index_or_range("4294967295").expect_err("no range holds this index");
+        assert!(refused.contains("4294967295"), "{refused}");
+        assert_eq!(parse_index_or_range("4294967294..4294967295").expect("range"), (u32::MAX - 1, u32::MAX));
+        assert!(parse_index_or_range("4294967296").is_err());
     }
 
     #[test]

@@ -54,6 +54,14 @@ pub const HEADER_TERMINATOR: u8 = 0x04;
 /// far past any real file and bounds the work a corrupt length can cause.
 pub const MAX_HEADER_BYTES: usize = 256 << 20;
 
+/// The most levels of `DataObject` a header may nest, its root being the first.
+///
+/// The format's own objects go four deep: the import holds scanned images,
+/// those hold general headers and templates, and those hold dimensions, ranges
+/// and block headers. The parser calls itself once per level, so a header of
+/// nothing but opening tags would otherwise run it out of stack.
+const MAX_DEPTH: usize = 32;
+
 /// One `<DataObject>`, holding its type and its attributes in document order.
 #[derive(Debug, Clone, Default)]
 pub struct Node {
@@ -213,16 +221,30 @@ pub fn header_len(bytes: &[u8]) -> Option<usize> {
 }
 
 /// Parse the header into its root `DataObject`.
+///
+/// # Errors
+///
+/// [`Error::InvalidFormat`] for a header with no root object, or one whose
+/// objects nest more than 32 deep, eight times what the format's own do.
 pub fn parse(xml: &[u8]) -> Result<Node> {
-    let mut p = Parser { xml, at: 0 };
+    let mut p = Parser { xml, at: 0, depth: 0, too_deep: false };
     p.skip_prolog();
-    p.parse_object()
-        .ok_or_else(|| Error::InvalidFormat("iSyntax: no root DataObject in the header".into()))
+    let root = p.parse_object();
+    if p.too_deep {
+        return Err(Error::InvalidFormat(format!(
+            "iSyntax: the header nests its objects more than {MAX_DEPTH} deep"
+        )));
+    }
+    root.ok_or_else(|| Error::InvalidFormat("iSyntax: no root DataObject in the header".into()))
 }
 
 struct Parser<'a> {
     xml: &'a [u8],
     at: usize,
+    /// How many objects the one being parsed sits inside.
+    depth: usize,
+    /// Set by an object past [`MAX_DEPTH`], which ends the parse.
+    too_deep: bool,
 }
 
 /// One parsed start tag, holding its `key="value"` pairs, the offset just past
@@ -277,6 +299,10 @@ impl<'a> Parser<'a> {
 
     fn parse_object(&mut self) -> Option<Node> {
         let start = find(self.xml, self.at, b"<DataObject")?;
+        if self.depth == MAX_DEPTH {
+            self.too_deep = true;
+            return None;
+        }
         let (pairs, mut at, self_closing) = self.tag(start)?;
         let object_type = pairs
             .iter()
@@ -319,8 +345,13 @@ impl<'a> Parser<'a> {
                 let close = matching_attribute_close(self.xml, body);
                 let mut kids = Vec::new();
                 self.at = body;
+                self.depth += 1;
                 while let Some(k) = self.next_object_before(close) {
                     kids.push(k);
+                }
+                self.depth -= 1;
+                if self.too_deep {
+                    return None;
                 }
                 node.attrs.push(Attr { name, pmsvr, value: Value::Children(kids) });
                 at = close + b"</Attribute>".len();
@@ -505,6 +536,35 @@ mod tests {
         b.extend_from_slice(&[0xAB; 16]);
         assert_eq!(header_len(&b), Some(13));
         assert_eq!(header_len(b"no terminator"), None);
+    }
+
+    /// `depth` objects, each inside the one before, closed or left open.
+    fn nested(depth: usize, closed: bool) -> Vec<u8> {
+        let mut doc = br#"<DataObject ObjectType="a"><Attribute Name="n" PMSVR="IDataObjectArray">"#.repeat(depth);
+        if closed {
+            doc.extend(b"</Attribute></DataObject>".repeat(depth));
+        }
+        doc
+    }
+
+    /// The parser calls itself per level of nesting, so a header may nest as
+    /// deep as the format's objects do and little deeper. One of ten thousand
+    /// levels, under a megabyte, ended the process on a full stack.
+    #[test]
+    fn objects_nested_deeper_than_the_formats_are_refused() {
+        for closed in [true, false] {
+            let fits = nested(MAX_DEPTH, closed);
+            let mut root = &parse(&fits).unwrap();
+            let mut levels = 1;
+            while let Some(kid) = root.children("n").first() {
+                (root, levels) = (kid, levels + 1);
+            }
+            assert_eq!(levels, MAX_DEPTH);
+            for depth in [MAX_DEPTH + 1, 2 * MAX_DEPTH, 10_000] {
+                let why = parse(&nested(depth, closed)).expect_err("too deep").to_string();
+                assert!(why.contains("deep"), "{depth}: {why}");
+            }
+        }
     }
 
     #[test]

@@ -350,8 +350,13 @@ impl<'a> Layout<'a> {
             at
         };
         let cuts: Vec<usize> = (0..=n).map(cut).collect();
-        let mut parts: Vec<Part> = KEPT.with(|k| std::iter::repeat_with(|| k.borrow_mut().pop().unwrap_or_default()).take(n).collect());
         let pad = blocks * BLOCK_BYTES + 24;
+        // A block is marked by its bit in a part's data, which no frame's own
+        // blocks carry past what a mark counts.
+        if !marks_count(&cuts, pad) {
+            return None;
+        }
+        let mut parts: Vec<Part> = KEPT.with(|k| std::iter::repeat_with(|| k.borrow_mut().pop().unwrap_or_default()).take(n).collect());
         // A part of far more blocks than its share of the data suggests ends
         // early, and the round with it.
         let full = 4 * most.div_ceil(n).max(by.blocks);
@@ -484,6 +489,15 @@ impl<'a> Layout<'a> {
         starts.truncate(met / per_row + 1);
         (met >= per_row).then_some(Blocks { parts, runs, starts, blocks, per_row })
     }
+}
+
+/// Whether a [`Mark`] can count every bit of each part cut at `cuts`, with
+/// the `pad` bytes it reads past its own. A round of a frame's blocks takes
+/// far fewer bytes; data cut longer is not those blocks, and is left to the
+/// plain decode.
+fn marks_count(cuts: &[usize], pad: usize) -> bool {
+    let most = u32::MAX as usize / 8;
+    cuts.windows(2).all(|cut| cut[1].saturating_sub(cut[0]).saturating_add(pad) <= most)
 }
 
 /// The parts joined so far.
@@ -744,6 +758,86 @@ mod tests {
         let one = decode(&data, &opts).unwrap();
         let many = Decoder::new(&data).with_threads(threads).decode(&opts).unwrap();
         assert!(one == many);
+    }
+
+    /// A part of half a gibibyte has more bits than a mark counts in 32, and
+    /// is not decoded as one.
+    #[test]
+    fn a_part_of_more_bits_than_a_mark_counts_is_refused() {
+        let pad = PLACES * BLOCK_BYTES + 24;
+        let most = (1usize << 29) - 1;
+        assert!(marks_count(&[7, 7 + most - pad], pad));
+        assert!(!marks_count(&[7, 8 + most - pad], pad));
+        assert!(!marks_count(&[0, 4 << 10, (4 << 10) + (1 << 29), (8 << 10) + (1 << 29)], pad));
+        assert!(marks_count(&[0, 4 << 10, 8 << 10], pad));
+        assert!(!marks_count(&[0, usize::MAX], pad));
+    }
+
+    /// Frames cut short or damaged, decoded in parts and then, where the
+    /// parts give up, by the plain decode into the same rows, as a decode on
+    /// several threads does. The rows are the plain decode's alone, whatever
+    /// the parts wrote before they gave up, and so is the error.
+    #[test]
+    fn rows_the_parts_gave_up_on_are_the_plain_decodes() {
+        let (mut gave_up, mut wrote) = (0, 0);
+        for seed in seeds(300, 2) {
+            let mut r = Rng::new(seed ^ 0x9E37_79B9);
+            let blocks = r.of(&[300, 1500, 4000]);
+            let mut d = drawn::sequential(&mut r, blocks, 0, true);
+            if r.one_in(4) {
+                d.damage(&mut r);
+            } else {
+                // Anywhere in the coded data, and often in its last blocks.
+                let n = d.data.len() - 2;
+                let cut = r.of(&[4, 300, n - d.coded]);
+                d.data.truncate(n - r.below(cut.min(n - d.coded)));
+                if r.one_in(2) {
+                    d.data.extend([0xFF, 0xD9]);
+                }
+            }
+            let (st, frame, scan, at) = drawn::open(&d.data);
+            let convert = if frame.comps.len() == 1 { Convert::Gray } else { Convert::Interleave };
+            let (w, h) = (frame.width as usize, frame.height as usize);
+            let row = w * convert.channels();
+            let by = Cut { bytes: r.of(&[64, 300, 1000]), blocks: r.of(&[20, 200, 8000]), rows: r.of(&[3, 5, 16]) };
+            let threads = r.of(&[2, 3, 8]);
+            let decode = |parts: bool, fill: u8| {
+                let mut out = vec![fill; row * h];
+                // SAFETY: the decode writes values into the rows and nothing else.
+                #[allow(unsafe_code)]
+                let bytes = unsafe { decode::as_uninit(&mut out) };
+                let mut sink = Sink { rows: decode::Rows::Strided { out: bytes, stride: row }, x0: 0, x1: w, y0: 0, y1: h, shift: 0 };
+                let mut in_parts = false;
+                if parts {
+                    in_parts = run(&d.data, at, &st, &frame, &scan, convert, &mut sink, threads, by).unwrap();
+                }
+                let plain = if in_parts {
+                    Ok(())
+                } else {
+                    decode::Sequential::new(&d.data, at, &st, &frame, &scan, convert, false, &sink).and_then(|mut s| s.run(&mut sink))
+                };
+                (plain, out, in_parts)
+            };
+            let (want, plain, _) = decode(false, 0xAA);
+            let (got, both, in_parts) = decode(true, 0x55);
+            assert_eq!(got.is_ok(), want.is_ok(), "seed {seed}");
+            if want.is_ok() {
+                assert!(both == plain, "seed {seed}: {w}x{h} on {threads} threads");
+            }
+            if !in_parts {
+                gave_up += 1;
+                // Whether the parts had written a row by then.
+                let mut tried = vec![0x55; row * h];
+                // SAFETY: as above.
+                #[allow(unsafe_code)]
+                let bytes = unsafe { decode::as_uninit(&mut tried) };
+                let mut sink = Sink { rows: decode::Rows::Strided { out: bytes, stride: row }, x0: 0, x1: w, y0: 0, y1: h, shift: 0 };
+                let _ = run(&d.data, at, &st, &frame, &scan, convert, &mut sink, threads, by);
+                wrote += u32::from(tried.iter().any(|&b| b != 0x55));
+            }
+        }
+        // Miri runs two of the frames, too few to say how many gave up.
+        assert!(cfg!(miri) || (gave_up >= 50 && wrote >= 10), "the parts gave up on {gave_up} frames, after rows of {wrote}");
     }
 
     /// Whether frames of drawn blocks decode to the plain decode's pixels in

@@ -89,18 +89,25 @@ impl Store {
         )))
     }
 
-    /// The bytes at `key`, or `None` when the store has no such key.
+    /// The bytes at `key`, or `None` when the store has no such key. A key
+    /// that leads out of a directory is none of the store's.
     fn get(&self, key: &str) -> Option<Vec<u8>> {
         match self {
-            Store::Directory(root) => std::fs::read(root.join(key)).ok(),
+            Store::Directory(root) => {
+                if !petunia_zarr::store::key_is_safe(key) {
+                    return None;
+                }
+                std::fs::read(root.join(key)).ok()
+            }
             Store::Archive(store) => store.read_key(key).ok().flatten(),
         }
     }
 
-    /// Whether the store holds `key`.
+    /// Whether the store holds `key`. A key that leads out of a directory is
+    /// none of the store's, whatever file it names.
     fn has(&self, key: &str) -> bool {
         match self {
-            Store::Directory(root) => root.join(key).is_file(),
+            Store::Directory(root) => petunia_zarr::store::key_is_safe(key) && root.join(key).is_file(),
             // A directory that cannot be read reports the key absent, as an
             // unreadable value does in `get`; validation then names what is
             // missing.
@@ -117,7 +124,13 @@ impl Store {
     fn nodes(&self) -> BTreeMap<String, Node> {
         let mut files: BTreeMap<String, Vec<(&'static str, Value)>> = BTreeMap::new();
         match self {
-            Store::Directory(root) => collect_dir(root, "", &mut files),
+            Store::Directory(root) => {
+                // The directories the walk is in, by the names their links
+                // resolve to. A root that does not resolve has no nodes.
+                if let Ok(real) = std::fs::canonicalize(root) {
+                    collect_dir(root, "", &mut vec![real], &mut files);
+                }
+            }
             Store::Archive(store) => {
                 for key in store.keys().unwrap_or_default() {
                     let Some((path, file)) = split_node_key(&key) else { continue };
@@ -204,9 +217,16 @@ fn node_from(files: Vec<(&'static str, Value)>) -> Node {
 /// carries no document would be wrong, since an NGFF plate's row directory is
 /// not a zarr node at all. `A/` holds nothing and `A/1/` holds the well, so a
 /// walk pruning on a missing document finds no wells in any plate.
+///
+/// A link to a directory is followed, since a store or a group of one may be
+/// kept elsewhere. A link to a directory the walk is already in is not, or a
+/// store with such a link would be walked round and round. `within` holds the
+/// real paths of `prefix` and of every directory above it, and a directory
+/// that is one of them is passed over.
 fn collect_dir(
     root: &Path,
     prefix: &str,
+    within: &mut Vec<PathBuf>,
     out: &mut BTreeMap<String, Vec<(&'static str, Value)>>,
 ) {
     let dir = if prefix.is_empty() {
@@ -227,19 +247,37 @@ fn collect_dir(
         return;
     }
     let Ok(entries) = std::fs::read_dir(&dir) else { return };
-    let mut children: Vec<String> = entries
+    // Each child directory with whether it is a link, which only a link's
+    // own entry says.
+    let mut children: Vec<(String, bool)> = entries
         .filter_map(|e| e.ok())
         .filter(|e| e.path().is_dir())
-        .filter_map(|e| e.file_name().into_string().ok())
+        .filter_map(|e| {
+            let linked = e.file_type().is_ok_and(|kind| kind.is_symlink());
+            Some((e.file_name().into_string().ok()?, linked))
+        })
         .collect();
     children.sort();
-    for child in children {
+    for (child, linked) in children {
+        // Only a link needs resolving, since any other directory lies in
+        // the one it is listed in.
+        let real = if linked {
+            let Ok(real) = std::fs::canonicalize(dir.join(&child)) else { continue };
+            real
+        } else {
+            within.last().map(|parent| parent.join(&child)).unwrap_or_default()
+        };
+        if within.contains(&real) {
+            continue;
+        }
         let next = if prefix.is_empty() {
             child
         } else {
             format!("{prefix}/{child}")
         };
-        collect_dir(root, &next, out);
+        within.push(real);
+        collect_dir(root, &next, within, out);
+        within.pop();
     }
 }
 
@@ -690,6 +728,72 @@ fn scale_lengths(t: &Value) -> Vec<(&'static str, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn put(at: &Path, doc: Value) {
+        std::fs::create_dir_all(at).unwrap();
+        std::fs::write(at.join("zarr.json"), doc.to_string()).unwrap();
+    }
+
+    fn group(ome: Value) -> Value {
+        serde_json::json!({"zarr_format": 3, "node_type": "group", "attributes": {"ome": ome}})
+    }
+
+    /// A labels index and a plate name their groups by path. One that leads
+    /// out of the store names nothing in it, whatever lies where it leads.
+    #[test]
+    fn a_name_that_leaves_the_store_is_not_a_group_in_it() {
+        let dir = std::env::temp_dir().join(format!("petunia-walk-escape-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        put(&dir.join("outside"), group(serde_json::json!({"well": {"images": [{"path": "0"}]}})));
+        let store = dir.join("store.ome.zarr");
+        put(&store, group(serde_json::json!({"version": "0.5", "plate": {
+            "columns": [{"name": "1"}], "rows": [{"name": "A"}],
+            "wells": [{"path": "../outside", "rowIndex": 0, "columnIndex": 0}],
+        }})));
+        put(&store.join("labels"), group(serde_json::json!({"version": "0.5", "labels": ["../../outside"]})));
+        let judged = judge_store(&store, None, Profile::Base);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let rules: Vec<&str> = judged.unwrap().report.diagnostics.iter().map(|d| d.rule).collect();
+        for rule in ["labels-group-exists", "plate-well-exists"] {
+            assert!(rules.contains(&rule), "{rule} is not among {rules:?}");
+        }
+    }
+
+    /// A link to a directory is followed, as a store or one of its groups may
+    /// be kept elsewhere. A link back to a directory the walk is already in
+    /// is not, so that each group of such a store is met once.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_followed_and_a_loop_of_links_is_not() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!("petunia-walk-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = dir.join("shelf/store.ome.zarr");
+        put(&store, group(serde_json::json!({"version": "0.5", "labels": ["kept", "linked"]})));
+        put(&store.join("kept"), group(serde_json::json!({"version": "0.5", "labels": []})));
+        // A group kept outside the store, and three ways back to the root.
+        put(&dir.join("elsewhere"), group(serde_json::json!({"version": "0.5", "labels": []})));
+        symlink(dir.join("elsewhere"), store.join("linked")).unwrap();
+        for name in ["up", "again", "once-more"] {
+            symlink("..", store.join("kept").join(name)).unwrap();
+        }
+        symlink(&store, store.join("kept/whole")).unwrap();
+        // And one to the directory the store is in, which holds no group
+        // but the store's own.
+        symlink(dir.join("shelf"), store.join("kept/shelf")).unwrap();
+        // The store itself may be a link.
+        symlink(&store, dir.join("alias.ome.zarr")).unwrap();
+
+        let judged: Vec<_> = [&store, &dir.join("alias.ome.zarr")].map(|at| judge_store(at, None, Profile::Base)).into();
+        std::fs::remove_dir_all(&dir).unwrap();
+        for judged in judged {
+            let judged = judged.unwrap();
+            assert_eq!(judged.groups, 3, "the root, `kept` and `linked`");
+            let rules: Vec<&str> = judged.report.diagnostics.iter().map(|d| d.rule).collect();
+            assert!(!rules.contains(&"labels-group-exists"), "{rules:?}");
+        }
+    }
 
     #[test]
     fn a_node_key_is_recognised_and_a_chunk_key_is_not() {

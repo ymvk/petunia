@@ -266,6 +266,23 @@ fn build(header: Header, index: Index, associated: Vec<IsyntaxImage>, source: Ar
                 "iSyntax: the WSI states {scales} scales for a {w} x {h} slide"
             )));
         }
+        // The stated extent holds the margin twice on each axis, and what is
+        // left is the slide. With nothing left, every read would be of
+        // samples that no scale has.
+        let margin = Geometry { padded_width: w, padded_height: h, scales }.padding();
+        if 2 * u64::from(margin) >= u64::from(w.min(h)) {
+            return Err(Error::InvalidFormat(format!(
+                "iSyntax: the WSI states {scales} scales for a {w} x {h} slide, which is all margin: \
+                 the scales put {margin} pixels of it on each side"
+            )));
+        }
+        // A read rebuilds `Y`, `Co` and `Cg` and converts them to RGB.
+        let components = general.components();
+        if components > 3 {
+            return Err(Error::UnsupportedFormat(format!(
+                "iSyntax: the WSI states {components} colour components, and this reader rebuilds three"
+            )));
+        }
         images.push(wsi_image(
             general,
             (w, h),
@@ -758,6 +775,38 @@ mod tests {
                 assert!(why.to_string().contains("declares no block header templates"), "{why}");
             }
         }
+    }
+
+    fn open(ranges: [&str; 4]) -> Result<Scan> {
+        let bytes = crate::header::tests::doc_of("100.4", ranges);
+        Scan::from_source(Arc::new(petunia_core::MemSource::new(bytes)) as Arc<dyn Source>)
+    }
+
+    /// A header is refused where it states more scales than a slide has, more
+    /// than its extent holds the margins of, or more colour components than the
+    /// three a read rebuilds. Each of them once reached a read and stopped it
+    /// on an index out of range or a subtraction below zero.
+    #[test]
+    fn a_header_no_read_could_serve_is_refused_at_open() {
+        let (x, y) = ("0 1 52761", "0 1 48279");
+        assert!(open([x, y, "0 1 2", "0 1 6"]).is_ok());
+        for scales in ["0 1 4294967295", "0 1 4294967301", "0 1 28", "0 1 9223372036854775807"] {
+            let why = open([x, y, "0 1 2", scales]).err().expect("too many scales").to_string();
+            assert!(why.contains("scales"), "{scales}: {why}");
+        }
+        for components in ["0 1 3", "0 1 255", "0 1 4294967295"] {
+            let why = open([x, y, components, "0 1 6"]).err().expect("too many components").to_string();
+            assert!(why.contains("components"), "{components}: {why}");
+        }
+        // Seven scales put 381 pixels of margin on each side.
+        for side in ["0 1 99", "0 1 761"] {
+            for (x, y) in [(side, y), (x, side)] {
+                let why = open([x, y, "0 1 2", "0 1 6"]).err().expect("all margin").to_string();
+                assert!(why.contains("margin"), "{side}: {why}");
+            }
+        }
+        let scan = open(["0 1 762", "0 1 762", "0 1 2", "0 1 6"]).unwrap().to_scan();
+        assert_eq!(scan.default_image().unwrap().dimensions(), (1, 1));
     }
 
     #[test]

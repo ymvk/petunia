@@ -336,20 +336,40 @@ impl Decoder {
 
 /// The most content the blocks of the frame `h` heads can hold, by their
 /// headers alone.
+///
+/// A block counts only when the frame decoder could accept it: no larger than
+/// the frame's block maximum, of a known type, and with its stored bytes, and
+/// the checksum after the last one, inside `input`.
 fn most(h: &FrameHeader, input: &[u8]) -> Result<u64, Error> {
+    let max = h.block_max();
     let (mut ip, mut sum) = (h.len, 0);
     loop {
         let b = input.get(ip..).and_then(|b| b.first_chunk::<3>()).ok_or(Error::Truncated("block header"))?;
         let word = u32::from_le_bytes([b[0], b[1], b[2], 0]);
         let size = (word >> 3) as usize;
+        if size > max {
+            return Err(Error::BlockTooLarge { size, max });
+        }
         let (stored, held) = match (word >> 1) & 3 {
             0 => (size, size),
             1 => (1, size),
-            _ => (size, h.block_max()),
+            // A compressed block has a literals header and a sequence count,
+            // so one of fewer than two bytes holds nothing.
+            2 if size < 2 => (size, 0),
+            2 => (size, max),
+            _ => return Err(Error::Corrupt("reserved block type")),
         };
+        // A slice is no longer than `isize::MAX` and a block is under 2 MiB,
+        // so the sum stays inside `usize`.
         ip += 3 + stored;
+        if ip > input.len() {
+            return Err(Error::Truncated("block"));
+        }
         sum += held as u64;
         if word & 1 != 0 {
+            if h.has_checksum && input.len() - ip < 4 {
+                return Err(Error::Truncated("content checksum"));
+            }
             return Ok(sum);
         }
     }
@@ -474,6 +494,61 @@ mod tests {
         }
         let cut = &blank(1 << 40, 40)[..100];
         assert_eq!(decode_frame_to_vec(cut, &mut Vec::new(), usize::MAX), Err(Error::Truncated("block header")));
+    }
+
+    /// A frame that declares `size` bytes in a window of 128 KiB, without a
+    /// checksum, followed by `blocks`.
+    fn claiming(size: u64, blocks: &[u8]) -> Vec<u8> {
+        [&MAGIC[..], &[0xC0, 0x38], &size.to_le_bytes(), blocks].concat()
+    }
+
+    /// A block header for `size` bytes of type `kind`.
+    fn block_header(size: u32, kind: u32, last: bool) -> [u8; 3] {
+        let word = size << 3 | kind << 1 | u32::from(last);
+        [word as u8, (word >> 8) as u8, (word >> 16) as u8]
+    }
+
+    /// Blocks that the frame decoder would refuse count for nothing when a
+    /// declared size is held to the blocks: no memory is set aside for a size
+    /// that only they could hold.
+    #[test]
+    fn blocks_that_cannot_decode_hold_no_content() {
+        let mut cases = Vec::new();
+        // Run-length blocks larger than the block maximum of 128 KiB.
+        let large = (1 << 21) - 1;
+        let mut blocks = Vec::new();
+        for i in 0..1000 {
+            blocks.extend_from_slice(&block_header(large, 1, i == 999));
+            blocks.push(7);
+        }
+        cases.push(("blocks over the maximum", claiming(1000 * u64::from(large), &blocks)));
+        // Blocks of the reserved type, and compressed blocks of no bytes.
+        for (name, kind) in [("reserved blocks", 3), ("empty compressed blocks", 2)] {
+            let blocks: Vec<u8> = (0..1000).flat_map(|i| block_header(0, kind, i == 999)).collect();
+            cases.push((name, claiming(1000 * MAX_BLOCK as u64, &blocks)));
+        }
+        // A last stored block whose bytes are not there.
+        cases.push(("a cut last block", claiming(MAX_BLOCK as u64, &block_header(MAX_BLOCK as u32, 0, true))));
+        // A last block whose checksum is not there.
+        let mut z = claiming(MAX_BLOCK as u64, &block_header(MAX_BLOCK as u32, 1, true));
+        z[4] |= 0x04;
+        z.push(7);
+        cases.push(("a cut checksum", z.clone()));
+
+        let kept: Vec<&str> = cases
+            .iter()
+            .filter(|(_, z)| {
+                let mut out = Vec::new();
+                decode_frame_to_vec(z, &mut out, usize::MAX).is_ok() || out.capacity() != 0
+            })
+            .map(|&(name, _)| name)
+            .collect();
+        assert!(kept.is_empty(), "memory was set aside for {kept:?}");
+
+        // With a checksum of the wrong value the last frame's blocks do hold
+        // its size: it gets its memory and is refused for the checksum.
+        z.extend_from_slice(&[0; 4]);
+        assert!(matches!(decode_frame_to_vec(&z, &mut Vec::new(), usize::MAX), Err(Error::ChecksumMismatch { .. })));
     }
 
     /// Small frames from the reference encoder, as (frame, content length,
