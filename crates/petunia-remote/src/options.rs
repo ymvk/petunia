@@ -45,6 +45,9 @@ use std::time::Duration;
 /// an open with none found falls back to anonymous, there is no retry and no
 /// timeout, and at most [`DEFAULT_MAX_REQUESTS`] requests are in flight at
 /// once.
+///
+/// A minor version may add a field, so end a literal with
+/// `..Default::default()`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteOptions {
     /// S3 / S3-compatible settings.
@@ -127,6 +130,9 @@ fn redacted(secret: &Option<String>) -> &'static str {
 }
 
 /// S3 and S3-compatible settings.
+///
+/// A minor version may add a field, so end a literal with
+/// `..Default::default()`.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct S3Options {
     /// Access key. Without one here, the key, the secret key and the token
@@ -174,6 +180,9 @@ impl std::fmt::Debug for S3Options {
 }
 
 /// Google Cloud Storage settings.
+///
+/// A minor version may add a field, so end a literal with
+/// `..Default::default()`.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct GcsOptions {
     /// Base64 service-account credential blob.
@@ -206,6 +215,9 @@ impl std::fmt::Debug for GcsOptions {
 /// `AZURE_*` environment variables, the `az` command's login or the identity
 /// of the Azure machine this runs on. An open that finds none is an error, as
 /// anonymous access is not supported.
+///
+/// A minor version may add a field, so end a literal with
+/// `..Default::default()`.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct AzureOptions {
     /// Shared-key account key.
@@ -232,6 +244,9 @@ impl std::fmt::Debug for AzureOptions {
 }
 
 /// Username / password pair for endpoints that authenticate that way.
+///
+/// A minor version may add a field, so end a literal with
+/// `..Default::default()`.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct BasicAuth {
     pub username: String,
@@ -252,6 +267,9 @@ impl std::fmt::Debug for BasicAuth {
 }
 
 /// Bounded exponential backoff for transient failures.
+///
+/// A minor version may add a field, so end a literal with
+/// `..Default::default()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetryPolicy {
     /// Attempts *after* the first.
@@ -281,6 +299,9 @@ impl Default for RetryPolicy {
 }
 
 /// Per-request deadlines.
+///
+/// A minor version may add a field, so end a literal with
+/// `..Default::default()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Timeouts {
     /// Deadline for a whole non-streaming operation (`stat`, a short read).

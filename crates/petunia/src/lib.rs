@@ -11,7 +11,7 @@
 //! Six nouns cover the API. A [`Scan`] holds [`Image`]s, a read is a
 //! [`Region`], a walk is [`Tiles`], both return an [`Array`], and
 //! [`Metadata`] is what the slide said about itself. One [`open`] dispatcher
-//! picks the backend from the path.
+//! picks the backend from the file's name and content.
 //!
 //! ```no_run
 //! use petunia::{open, Region};

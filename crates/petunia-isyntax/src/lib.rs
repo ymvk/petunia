@@ -119,7 +119,7 @@ pub fn is_isyntax(path: impl AsRef<Path>) -> bool {
 /// and both versions state the interface version within the first few hundred
 /// bytes.
 pub fn is_isyntax_source(source: &Arc<dyn Source>) -> bool {
-    let probe = (source.len() as usize).min(64 << 10);
+    let probe = source.len().min(64 << 10) as usize;
     source
         .range(0, probe)
         .map(|head| has_isyntax_shape(&head))

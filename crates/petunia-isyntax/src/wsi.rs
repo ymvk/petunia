@@ -883,12 +883,13 @@ fn component_at(
     let ll_win = windows[windows.len() - 1];
 
     // Each buffer is taken once, at the size of the largest scale it serves.
-    let (mut grid_len, mut ll_len) = (0, ll_win.width() * ll_win.height());
+    // Every later product of a window's sides is at most one of these.
+    let (mut grid_len, mut ll_len) = (0, plane_samples(ll_win, 1)?);
     let mut cur = ll_win;
     for s in (level..=top).rev() {
         let out_win = windows[(s - level) as usize];
-        grid_len = grid_len.max(4 * cur.width() * cur.height());
-        ll_len = ll_len.max(out_win.width() * out_win.height());
+        grid_len = grid_len.max(plane_samples(cur, 4)?);
+        ll_len = ll_len.max(plane_samples(out_win, 1)?);
         cur = out_win;
     }
     let take = |n: usize| if reuse { scratch::take(n) } else { Plane::zeroed(n) };
@@ -1091,8 +1092,7 @@ pub fn read_region_keeping(
     w: u32,
     h: u32,
 ) -> Result<Vec<u8>> {
-    let n = (w as usize) * (h as usize);
-    let mut out = petunia_core::array::zeroed(n * 3);
+    let mut out = petunia_core::array::zeroed(read_len(w, h, 3)?);
     read_region_into(
         src,
         index,
@@ -1134,9 +1134,7 @@ pub(crate) fn read_region_into(
     if index.version != Compressor::V1 && index.version != Compressor::V2 {
         return Err(Error::UnsupportedFormat("iSyntax: unknown compressor".into()));
     }
-    let n = (w as usize) * (h as usize);
-    let nc = (channels.1 - channels.0) as usize;
-    let expected = n * nc;
+    let expected = read_len(w, h, channels.1 - channels.0)?;
     if out.len() != expected {
         return Err(Error::InvalidOperation {
             operation: "read_into",
@@ -1146,6 +1144,7 @@ pub(crate) fn read_region_into(
     if expected == 0 {
         return Ok(());
     }
+    let n = w as usize * h as usize;
     let pad = i64::from(geom.padding_at(level));
     let want = Window {
         x0: i64::from(x) + pad,
@@ -1182,6 +1181,42 @@ pub(crate) fn read_region_into(
         }
     }
     done
+}
+
+/// The bytes of `channels` channels of a `w` by `h` region.
+///
+/// # Errors
+///
+/// [`Error::InvalidOperation`] for more bytes than a buffer holds, which on a
+/// 32-bit target is a read of 2 GiB.
+pub(crate) fn read_len(w: u32, h: u32, channels: u32) -> Result<usize> {
+    (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|n| n.checked_mul(channels as usize))
+        .filter(|&n| isize::try_from(n).is_ok())
+        .ok_or_else(|| too_large(u64::from(w), u64::from(h)))
+}
+
+/// The samples of `times` windows of the size of `win`, as many as a [`Plane`]
+/// can be made of.
+///
+/// # Errors
+///
+/// [`Error::InvalidOperation`] for more, which on a 32-bit target is a window
+/// of 2 GiB of coefficients.
+fn plane_samples(win: Window, times: usize) -> Result<usize> {
+    let (w, h) = (win.width(), win.height());
+    w.checked_mul(h)
+        .and_then(|n| n.checked_mul(times))
+        .filter(|&n| n <= Plane::MOST)
+        .ok_or_else(|| too_large(w as u64, h as u64))
+}
+
+fn too_large(w: u64, h: u64) -> Error {
+    Error::InvalidOperation {
+        operation: "read",
+        reason: format!("a region of {w} x {h} pixels needs more bytes than a buffer holds"),
+    }
 }
 
 /// Convert the `Y`, `Co` and `Cg` planes of `n` samples each to channels
@@ -1252,6 +1287,27 @@ fn write_rgb(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A region is as many bytes as its samples, and its planes hold as many
+    /// coefficients as its windows. More than a buffer holds of either is an
+    /// error, where a product cut to a count's bits would be a short buffer.
+    #[test]
+    fn a_region_larger_than_a_buffer_is_an_error() {
+        let fits = |n: u64| isize::try_from(n).ok().map(isize::unsigned_abs);
+        for (w, h, c) in [(300, 200, 3), (0, 7, 3), (1 << 16, 1 << 15, 1), (1 << 16, 1 << 16, 3), (150_000, 90_000, 3)] {
+            let bytes = u64::from(w) * u64::from(h) * u64::from(c);
+            assert_eq!(read_len(w, h, c).ok(), fits(bytes), "{c} channels of {w} x {h}");
+        }
+        assert!(read_len(u32::MAX, u32::MAX, 3).is_err());
+        let window = |w: i64, h: i64| Window { x0: 3, x1: 3 + w, y0: 5, y1: 5 + h };
+        for (w, h) in [(300, 200), (1 << 15, 1 << 14), (1 << 16, 1 << 14), (1 << 17, 1 << 16)] {
+            // A line more than the samples, so that the plane starts on one.
+            let bytes = (w * h * 4 + 16) as u64 * 4;
+            let samples = fits(bytes).map(|_| (w * h * 4) as usize);
+            assert_eq!(plane_samples(window(w, h), 4).ok(), samples, "{w} x {h}");
+        }
+        assert!(plane_samples(window(1 << 31, 1 << 31), 4).is_err());
+    }
 
     /// A region outside what a level's coefficients cover is an error. Its
     /// windows at the coarser scales are empty, and the rebuild once looked for

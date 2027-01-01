@@ -10,6 +10,7 @@
 //! positions of the slide.
 
 use std::collections::VecDeque;
+use std::ops::Range;
 
 use super::*;
 
@@ -21,6 +22,11 @@ pub(super) struct Placer<'a> {
     positions: Option<&'a PositionBuffer>,
     image_w0: u32,
     image_h0: u32,
+    /// `CameraImageDivisionsPerSide`, and how many whole cameras the grid
+    /// holds across and down, which is how the position records number them.
+    divisions: u32,
+    cameras_x: u32,
+    cameras_y: u32,
     /// Where each placement's cut starts across and down its stored image,
     /// and one more for the end, as [`cut`] gives them. Both are empty for a
     /// level that states more cuts a side than [`CUTS_KEPT`], whose cuts are
@@ -47,6 +53,7 @@ impl<'a> Placer<'a> {
         positions: Option<&'a PositionBuffer>,
     ) -> Placer<'a> {
         let tiles_per_image = level.tiles_per_image.max(1);
+        let divisions = pyramid.image_divisions.max(1);
         let cuts = |size: f64, bound: u32| {
             if tiles_per_image <= CUTS_KEPT { (0..=tiles_per_image).map(|i| cut(i, size, bound)).collect() } else { Vec::new() }
         };
@@ -56,155 +63,277 @@ impl<'a> Placer<'a> {
             positions,
             image_w0,
             image_h0,
+            divisions,
+            cameras_x: pyramid.images_across / divisions,
+            cameras_y: pyramid.images_down / divisions,
             x_cuts: cuts(level.tile_w, level.image_width),
             y_cuts: cuts(level.tile_h, level.image_height),
             xx_step: (level.image_concat.max(1) / tiles_per_image).max(1),
         }
     }
 
-    /// Hand `emit` each placement `entry`'s stored image paints, with its row
-    /// and column in the image's cut, row by row.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::InvalidFormat`] as [`Placement::new`].
-    pub(super) fn place(&self, entry: &HierEntry, mut emit: impl FnMut(u32, u32, Placement)) -> Result<()> {
-        let (pyramid, level, positions) = (self.pyramid, self.level, self.positions);
-        let (image_w0, image_h0) = (self.image_w0, self.image_h0);
-        let xx_step = self.xx_step;
-        let images_x = pyramid.images_across;
-        let images_y = pyramid.images_down;
-        let divisions = pyramid.image_divisions;
-        let cameras_x = images_x / divisions.max(1);
-        let cameras_y = images_y / divisions.max(1);
-        let image_concat_f = (level.image_concat.max(1)) as f64;
-        let tiles_per_image = level.tiles_per_image.max(1);
-        let image_w0_f = image_w0 as f64;
-        let image_h0_f = image_h0 as f64;
-
+    /// The column and row of the sub-tile `entry`'s stored image starts at, or
+    /// `None` for an entry that places nothing.
+    fn start(&self, entry: &HierEntry) -> Option<(u32, u32)> {
+        let (images_x, images_y) = (self.pyramid.images_across, self.pyramid.images_down);
         if images_x == 0 {
-            return Ok(());
+            return None;
         }
         let x = entry.image % images_x;
         let y = entry.image / images_x;
         if y >= images_y {
-            return Ok(());
+            return None;
         }
         // At a concat level, only every `image_concat`-th camera frame
         // starts a tile. Non-multiples are malformed; skip them.
-        if level.image_concat > 1 && (!x.is_multiple_of(level.image_concat) || !y.is_multiple_of(level.image_concat)) {
-            return Ok(());
+        let concat = self.level.image_concat;
+        if concat > 1 && (!x.is_multiple_of(concat) || !y.is_multiple_of(concat)) {
+            return None;
         }
-        // A level may cut an image into more pieces than it has pixels, as
-        // many as the manifest likes, and most are then empty. Each run of
-        // empty ones is stepped over at once, so the loops cost the pieces
-        // that hold a pixel.
-        let mut rows = 0..tiles_per_image;
-        while let Some(yi) = rows.next() {
-            let Some(yy) = yi.checked_mul(divisions).and_then(|down| y.checked_add(down)).filter(|&yy| yy < images_y)
-            else {
-                break;
-            };
-            let src_y = self.cut_down(yi);
-            let src_h = self.cut_down(yi + 1).saturating_sub(src_y);
-            if src_h == 0 {
-                rows.start = next_cut(yi, tiles_per_image, level.tile_h, level.image_height);
-                continue;
-            }
-            let mut next_x = self.cut_across(0);
-            let mut columns = 0..tiles_per_image;
-            while let Some(xi) = columns.next() {
-                let Some(xx) = xi.checked_mul(divisions).and_then(|along| x.checked_add(along)).filter(|&xx| xx < images_x)
-                else {
-                    break;
-                };
-                let src_x = next_x;
-                next_x = self.cut_across(xi + 1);
-                let src_w = next_x.saturating_sub(src_x);
-                if src_w == 0 {
-                    columns.start = next_cut(xi, tiles_per_image, level.tile_w, level.image_width);
-                    continue;
+        Some((x, y))
+    }
+
+    /// The cuts across a stored image that starts at sub-tile column `x`, as
+    /// far as the grid goes.
+    fn across(&self, x: u32) -> Cuts<'_> {
+        self.cuts(self.pyramid.images_across - x, &self.x_cuts, self.level.tile_w, self.level.image_width)
+    }
+
+    /// The cuts down a stored image that starts at sub-tile row `y`. See
+    /// [`Self::across`].
+    fn down(&self, y: u32) -> Cuts<'_> {
+        self.cuts(self.pyramid.images_down - y, &self.y_cuts, self.level.tile_h, self.level.image_height)
+    }
+
+    /// The cuts `size` pixels long along a side of `bound` pixels, of an image
+    /// with `images` sub-tiles from its first to the end of the grid.
+    fn cuts<'c>(&self, images: u32, table: &'c [u32], size: f64, bound: u32) -> Cuts<'c> {
+        let count = images.div_ceil(self.divisions).min(self.level.tiles_per_image.max(1));
+        Cuts { table, size, bound, next: 0, count, start: 0 }
+    }
+
+    /// The placement of the piece of `entry`'s image that `across` and `down`
+    /// cut, whose sub-tile is the one in column `xx` and row `yy`, or `None`
+    /// where its camera took nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidFormat`] as [`Placement::new`].
+    #[inline(always)]
+    fn piece(&self, entry: &HierEntry, (xx, yy): (u32, u32), across: Cut, down: Cut) -> Result<Option<Placement>> {
+        let (level, positions) = (self.level, self.positions);
+        let (image_w0, image_h0) = (self.image_w0, self.image_h0);
+        let (image_w0_f, image_h0_f) = (f64::from(image_w0), f64::from(image_h0));
+        let (xx_step, divisions) = (self.xx_step, self.divisions);
+        let (cameras_x, cameras_y) = (self.cameras_x, self.cameras_y);
+        let image_concat_f = (level.image_concat.max(1)) as f64;
+        let (src_x, src_w) = (across.start, across.len);
+        let (src_y, src_h) = (down.start, down.len);
+
+        let xp = xx / divisions;
+        let yp = yy / divisions;
+        let cp = camera_number(xp, yp, cameras_x);
+
+        let Some((cam_x, cam_y)) = camera_position(positions, cp, xp, yp, image_w0, image_h0, divisions, cameras_x)
+        else {
+            return Ok(None);
+        };
+
+        let sub_col = xx - xp * divisions;
+        let sub_row = yy - yp * divisions;
+        let this_pos_x_f = (cam_x + image_w0_f * sub_col as f64) / image_concat_f;
+        let this_pos_y_f = (cam_y + image_h0_f * sub_row as f64) / image_concat_f;
+
+        // Camera-aligned dst width: distance to the next
+        // placement's level-pixel position. For Option B,
+        // each tile owns the level-pixel slot from this
+        // camera's position to the next camera's position;
+        // any source pixels past that boundary belong to
+        // the next camera's tile and get clipped here.
+        let next_pos_x_f = next_x_position(
+            positions, xx, xx_step, divisions, cameras_x, yp, image_w0_f,
+            image_h0, image_concat_f, this_pos_x_f, src_w,
+        );
+        let next_pos_y_f = next_y_position(
+            positions, yy, xx_step, divisions, cameras_x, cameras_y, xp,
+            image_w0, image_h0_f, image_concat_f, this_pos_y_f, src_h,
+        );
+
+        let pos_x = this_pos_x_f.round() as i64;
+        let pos_y = this_pos_y_f.round() as i64;
+        // A slot longer than a `u32` counts is longer than a placement holds
+        // as well, and is refused as such.
+        let slot = |next: f64, at: i64| (next.round() as i64 - at).clamp(1, i64::from(u32::MAX)) as u32;
+        let (dst_w, dst_h) = (slot(next_pos_x_f, pos_x), slot(next_pos_y_f, pos_y));
+        // The true position's distance past the rounded one, less the
+        // true cut's distance past its rounded start. A cut a fraction
+        // of a pixel wide starts between source pixels, so a slot that
+        // starts at its rounded start would show the source up to half
+        // a pixel off. Each rounding stays within half a pixel, so the
+        // two stay within one. A level that divides no positions has
+        // neither.
+        let shift = |at: f64, rounded: i64, cut: f64, start: u32| {
+            (((at - rounded as f64) - (cut - f64::from(start))) * 128.0).round().clamp(-128.0, 127.0) as i8
+        };
+        let shift = if level.image_concat > 1 {
+            (
+                shift(this_pos_x_f, pos_x, f64::from(across.number) * level.tile_w, src_x),
+                shift(this_pos_y_f, pos_y, f64::from(down.number) * level.tile_h, src_y),
+            )
+        } else {
+            (0, 0)
+        };
+        Placement::new(entry, (pos_x, pos_y), shift, (src_x, src_y, src_w, src_h), (dst_w, dst_h)).map(Some)
+    }
+
+    /// Hand `emit` each placement `entry`'s stored image paints, row by row of
+    /// the image's cut, until it returns `false`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidFormat`] as [`Placement::new`].
+    pub(super) fn place(&self, entry: &HierEntry, mut emit: impl FnMut(Placement) -> bool) -> Result<()> {
+        let Some((x, y)) = self.start(entry) else { return Ok(()) };
+        let divisions = self.divisions;
+        for down in self.down(y) {
+            for across in self.across(x) {
+                let at = (x + across.number * divisions, y + down.number * divisions);
+                if let Some(p) = self.piece(entry, at, across, down)?
+                    && !emit(p)
+                {
+                    return Ok(());
                 }
-                let xp = xx / divisions;
-                let yp = yy / divisions;
-                let cp = (yp as usize) * (cameras_x as usize) + xp as usize;
-
-                let (cam_x, cam_y) = match camera_position(
-                    positions, cp, xp, yp, image_w0, image_h0, divisions, cameras_x,
-                ) {
-                    Some(p) => p,
-                    None => continue,
-                };
-
-                let sub_col = xx - xp * divisions;
-                let sub_row = yy - yp * divisions;
-                let this_pos_x_f = (cam_x + image_w0_f * sub_col as f64) / image_concat_f;
-                let this_pos_y_f = (cam_y + image_h0_f * sub_row as f64) / image_concat_f;
-
-                // Camera-aligned dst width: distance to the next
-                // placement's level-pixel position. For Option B,
-                // each tile owns the level-pixel slot from this
-                // camera's position to the next camera's position;
-                // any source pixels past that boundary belong to
-                // the next camera's tile and get clipped here.
-                let next_pos_x_f = next_x_position(
-                    positions, xx, xx_step, divisions, cameras_x, yp, image_w0_f,
-                    image_h0, image_concat_f, this_pos_x_f, src_w,
-                );
-                let next_pos_y_f = next_y_position(
-                    positions, yy, xx_step, divisions, cameras_x, cameras_y, xp,
-                    image_w0, image_h0_f, image_concat_f, this_pos_y_f, src_h,
-                );
-
-                let pos_x = this_pos_x_f.round() as i64;
-                let pos_y = this_pos_y_f.round() as i64;
-                let dst_w_i = (next_pos_x_f.round() as i64 - pos_x).max(1);
-                let dst_h_i = (next_pos_y_f.round() as i64 - pos_y).max(1);
-                let dst_w = dst_w_i as u32;
-                let dst_h = dst_h_i as u32;
-                // The true position's distance past the rounded one, less the
-                // true cut's distance past its rounded start. A cut a fraction
-                // of a pixel wide starts between source pixels, so a slot that
-                // starts at its rounded start would show the source up to half
-                // a pixel off. Each rounding stays within half a pixel, so the
-                // two stay within one. A level that divides no positions has
-                // neither.
-                let shift = |at: f64, rounded: i64, cut: f64, start: u32| {
-                    (((at - rounded as f64) - (cut - f64::from(start))) * 128.0).round().clamp(-128.0, 127.0) as i8
-                };
-                let shift = if level.image_concat > 1 {
-                    (
-                        shift(this_pos_x_f, pos_x, f64::from(xi) * level.tile_w, src_x),
-                        shift(this_pos_y_f, pos_y, f64::from(yi) * level.tile_h, src_y),
-                    )
-                } else {
-                    (0, 0)
-                };
-
-                emit(yi, xi, Placement::new(entry, (pos_x, pos_y), shift, (src_x, src_y, src_w, src_h), (dst_w, dst_h))?);
             }
         }
         Ok(())
     }
 
-    /// Where cut `i` starts across a stored image of the level, from the table
-    /// where one is kept.
-    #[inline]
-    fn cut_across(&self, i: u32) -> u32 {
-        match self.x_cuts.get(i as usize) {
-            Some(&at) => at,
-            None => cut(i, self.level.tile_w, self.level.image_width),
+    /// Hand `emit` the placements of `entry`'s stored image that show in `rect`
+    /// (`x0`, `y0`, `x1`, `y1`), in the order [`Self::place`] places them. One
+    /// that a later one of the image paints over whole may be left out.
+    ///
+    /// # What it costs
+    ///
+    /// An image may be cut into as many pieces as it has pixels, far more than
+    /// the slide has cameras, so they are not walked. The pieces whose cameras
+    /// have a position record are. The rest lie on the grid, where a column's
+    /// pieces all lie as far across and a row's as far down. The columns and
+    /// the rows that show are then each found on their own, a step for each
+    /// pixel along a side of the image at most, and the pieces that show are
+    /// where they cross. Pieces narrower than a pixel share it, and the last
+    /// of them is the one that shows, so the pieces handed over grow with the
+    /// pixels of `rect` and not with those of the image.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidFormat`] as [`Placement::new`].
+    pub(super) fn place_within(
+        &self,
+        entry: &HierEntry,
+        rect: (i64, i64, i64, i64),
+        mut emit: impl FnMut(Placement),
+    ) -> Result<()> {
+        let Some((x, y)) = self.start(entry) else { return Ok(()) };
+        let (divisions, records) = (self.divisions, self.recorded() as u64);
+        let (across, down) = (self.across(x), self.down(y));
+        let piece = |column: Cut, row: Cut| {
+            self.piece(entry, (x + column.number * divisions, y + row.number * divisions), column, row)
+        };
+        let mut show = |p: Placement| {
+            if p.meets(rect) {
+                emit(p);
+            }
+        };
+        // Cameras are numbered along the rows of the grid. A grid that is no
+        // whole number of frames wide has one more column past the ones it
+        // numbers, whose cameras take the numbers of the next row's first.
+        let columns = across.count.min(self.cameras_x.saturating_sub(x / divisions));
+        // The records from the camera of a row's first cut on.
+        let left = |row: Cut| {
+            let first = u64::from(y / divisions + row.number) * u64::from(self.cameras_x) + u64::from(x / divisions);
+            records.saturating_sub(first)
+        };
+        // The columns of the grid that show, from cut `from` on, as `row` has
+        // them, and where the grid puts a row.
+        let grid_columns = |from: u32, row: Cut| {
+            let longest = self.longest(self.image_w0, self.level.tile_w);
+            shown(across.part(from, columns), rect.0..rect.2, longest, |column| piece(column, row), |p| (p.pos_x, p.dst_width))
+        };
+        let grid_row = |row: Cut| piece(Cut { number: columns - 1, start: 0, len: 0 }, row);
+
+        // The rows with a record, of which few have cuts without one.
+        let mut rows = down;
+        let mut grid = None;
+        while let Some(row) = rows.clone().next() {
+            let left = left(row);
+            if left == 0 {
+                break;
+            }
+            rows.next();
+            // How many of the row's cuts, from its first, have a record.
+            let held = left.min(u64::from(columns)) as u32;
+            for column in across.part(0, held) {
+                piece(column, row)?.map(&mut show);
+            }
+            if held < columns {
+                if grid.as_ref().is_none_or(|&(from, _)| from != held) {
+                    grid = Some((held, grid_columns(held, row)?));
+                }
+                if let (Some((_, columns)), Some(row)) = (&grid, grid_row(row)?) {
+                    columns.iter().map(|(_, column)| crossing(column, &row)).for_each(&mut show);
+                }
+            }
+            for column in across.part(columns, across.count) {
+                piece(column, row)?.map(&mut show);
+            }
         }
+        // The rest lie on the grid whole. The column past the ones it numbers
+        // does too, a row further down, and each of its pieces paints after
+        // the row it belongs to.
+        let Some(first) = rows.clone().next() else { return Ok(()) };
+        let longest = self.longest(self.image_h0, self.level.tile_h);
+        let down = |p: &Placement| (p.pos_y, p.dst_height);
+        let mut past = match across.part(columns, across.count).next() {
+            Some(column) => shown(rows.clone(), rect.1..rect.3, longest, |row| piece(column, row), down)?,
+            None => Vec::new(),
+        }
+        .into_iter()
+        .peekable();
+        let columns = grid_columns(0, first)?;
+        if !columns.is_empty() {
+            for (number, row) in shown(rows, rect.1..rect.3, longest, grid_row, down)? {
+                while let Some((_, p)) = past.next_if(|&(before, _)| before < number) {
+                    show(p);
+                }
+                columns.iter().map(|(_, column)| crossing(column, &row)).for_each(&mut show);
+            }
+        }
+        past.for_each(|(_, p)| show(p));
+        Ok(())
     }
 
-    /// Where cut `i` starts down a stored image of the level. See
-    /// [`Self::cut_across`].
-    #[inline]
-    fn cut_down(&self, i: u32) -> u32 {
-        match self.y_cuts.get(i as usize) {
-            Some(&at) => at,
-            None => cut(i, self.level.tile_h, self.level.image_height),
-        }
+    /// The most pixels a slot on the grid takes up along an axis where a
+    /// level-0 image has `image0` pixels and the level's cuts have `size`. It
+    /// ends where the next piece starts, or at the end of its cut.
+    fn longest(&self, image0: u32, size: f64) -> i64 {
+        let step = f64::from(self.xx_step) * f64::from(image0) / f64::from(self.level.image_concat.max(1));
+        step.max(size).ceil() as i64 + 1
+    }
+
+    /// How many cameras have a position record.
+    pub(super) fn recorded(&self) -> usize {
+        self.positions.map_or(0, |buf| buf.positions.len())
+    }
+
+    /// How many pieces `entry`'s stored image is cut into that hold a pixel
+    /// and lie on the grid, those of cameras that took nothing among them.
+    pub(super) fn pieces(&self, entry: &HierEntry) -> u64 {
+        self.start(entry).map_or(0, |(x, y)| self.across(x).filled() * self.down(y).filled())
+    }
+
+    /// The most [`Self::pieces`] of any entry.
+    pub(super) fn most_pieces(&self) -> u64 {
+        self.across(0).filled() * self.down(0).filled()
     }
 
     /// The level rows the slots of each of `bands` lie within, from the first
@@ -241,9 +370,7 @@ impl<'a> Placer<'a> {
     /// lie on the grid, where a camera further on is never higher up, so the
     /// first and last camera of a run of them bound the run.
     pub(super) fn survey(&self, bands: &[u32]) -> (Vec<(i64, i64)>, (bool, bool)) {
-        let pyramid = self.pyramid;
-        let divisions = pyramid.image_divisions.max(1);
-        let cameras_x = pyramid.images_across / divisions;
+        let (divisions, cameras_x) = (self.divisions, self.cameras_x);
         let tiles = self.level.tiles_per_image.max(1);
         let beyond = tiles - 1 + self.xx_step.div_ceil(divisions);
         let (tiles, beyond) = (u64::from(tiles), u64::from(beyond));
@@ -284,7 +411,9 @@ impl<'a> Placer<'a> {
                 let bottom = if past <= b + beyond { bottom.max(self.row_extent(b + beyond, None).1) } else { bottom };
                 if top.is_finite() {
                     let first = (top / concat).floor() as i64 - 2;
-                    let past = ((bottom + frame.1) / concat).ceil() as i64 + i64::from(self.level.image_height) + 2;
+                    // A frame may be stated larger than any count of pixels.
+                    let past = ((bottom + frame.1) / concat).ceil() as i64;
+                    let past = past.saturating_add(i64::from(self.level.image_height) + 2);
                     (first, past)
                 } else {
                     (0, 0)
@@ -309,13 +438,12 @@ impl<'a> Placer<'a> {
     /// the row is placed as [`camera_position`] places it, on the grid, where
     /// the first and the last of them are the highest and the lowest.
     fn row_extent(&self, yp: u64, mut tally: Option<&mut Tally>) -> (f64, f64) {
-        let pyramid = self.pyramid;
-        let divisions = pyramid.image_divisions.max(1);
-        let cameras_x = pyramid.images_across / divisions;
-        let cols = cameras_x.max(pyramid.images_across.div_ceil(divisions));
-        // The row's first camera among the records. One too far on for a
-        // `usize` to number lies past every record.
-        let row = usize::try_from(yp.saturating_mul(u64::from(cameras_x))).unwrap_or(usize::MAX);
+        let (divisions, cameras_x) = (self.divisions, self.cameras_x);
+        let cols = cameras_x.max(self.pyramid.images_across.div_ceil(divisions));
+        // The number of the row's first camera, and where its record is. One
+        // too far on for a `usize` to count lies past every record.
+        let first = yp.saturating_mul(u64::from(cameras_x));
+        let row = usize::try_from(first).unwrap_or(usize::MAX);
         let held = self.positions.and_then(|buf| buf.positions.get(row..)).map_or(&[][..], |rest| {
             &rest[..rest.len().min(cols as usize)]
         });
@@ -347,8 +475,8 @@ impl<'a> Placer<'a> {
         if held.len() < cols as usize {
             let on_grid = |xp: usize| {
                 camera_position(
-                    self.positions, row.saturating_add(xp), xp as u32, yp as u32, self.image_w0, self.image_h0,
-                    pyramid.image_divisions, cameras_x,
+                    self.positions, first.saturating_add(xp as u64), xp as u32, yp as u32, self.image_w0, self.image_h0,
+                    divisions, cameras_x,
                 )
             };
             if let (Some((_, first)), Some((_, last))) = (on_grid(held.len()), on_grid(cols as usize - 1)) {
@@ -422,13 +550,80 @@ pub(super) fn cut(i: u32, size: f64, bound: u32) -> u32 {
 }
 
 /// The most cuts a side whose starts a [`Placer`] keeps in a table, where
-/// placing a piece looks them up. It is the most a level's pieces can number
-/// a side and still paint in their order.
+/// placing a piece looks them up. A placement numbers its source's pixels in
+/// 16 bits, so no image has more cuts a side that hold a pixel.
 ///
-/// A level may state more cuts than any image has pixels, so past this many
-/// each is worked out as it is placed, and what is kept stays bounded
-/// whatever the manifest states.
+/// A level may state more cuts than that, so past this many each is worked
+/// out as it is placed, and what is kept stays bounded whatever the manifest
+/// states.
 const CUTS_KEPT: u32 = 1 << 16;
+
+/// One cut of a stored image along one axis, as its number and the pixels it
+/// holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Cut {
+    pub(super) number: u32,
+    pub(super) start: u32,
+    pub(super) len: u32,
+}
+
+/// The cuts of a stored image along one axis that hold a pixel, in order.
+///
+/// A level may cut an image into more pieces than it has pixels, as many as
+/// the manifest likes, and most are then empty. Each run of empty ones is
+/// stepped over at once, so a walk costs the cuts that hold a pixel.
+#[derive(Clone)]
+pub(super) struct Cuts<'a> {
+    /// Where each cut starts, or nothing where each is worked out.
+    table: &'a [u32],
+    size: f64,
+    bound: u32,
+    /// The next cut, how many there are, and where the next starts.
+    next: u32,
+    count: u32,
+    start: u32,
+}
+
+impl Cuts<'_> {
+    /// Where cut `i` starts, from the table where one is kept.
+    #[inline]
+    fn at(&self, i: u32) -> u32 {
+        match self.table.get(i as usize) {
+            Some(&at) => at,
+            None => cut(i, self.size, self.bound),
+        }
+    }
+
+    /// The cuts numbered `from` up to `to`.
+    fn part(&self, from: u32, to: u32) -> Self {
+        Cuts { next: from, count: to, start: self.at(from), ..self.clone() }
+    }
+
+    /// How many cuts from the first on hold a pixel. A cut a pixel long or
+    /// longer always does, and shorter ones hold one each until the pixels
+    /// they span run out.
+    fn filled(&self) -> u64 {
+        u64::from(self.count.min(self.at(self.count)))
+    }
+}
+
+impl Iterator for Cuts<'_> {
+    type Item = Cut;
+
+    #[inline]
+    fn next(&mut self) -> Option<Cut> {
+        while self.next < self.count {
+            let (number, start) = (self.next, self.start);
+            self.start = self.at(number + 1);
+            if self.start > start {
+                self.next += 1;
+                return Some(Cut { number, start, len: self.start - start });
+            }
+            self.next = next_cut(number, self.count, self.size, self.bound);
+        }
+        None
+    }
+}
 
 /// The first cut after the empty cut `i` that is not empty, or `count` where
 /// the rest of the `count` cuts are. See [`cut`].
@@ -438,16 +633,87 @@ const CUTS_KEPT: u32 = 1 << 16;
 #[cold]
 pub(super) fn next_cut(i: u32, count: u32, size: f64, bound: u32) -> u32 {
     let at = cut(i, size, bound);
-    let (mut next, mut end) = (i + 1, count);
-    while next < end {
-        let middle = next + (end - next) / 2;
-        if cut(middle + 1, size, bound) > at {
-            end = middle;
+    first_of(i + 1, count, |next| cut(next + 1, size, bound) > at)
+}
+
+/// The first of `from` up to `to` that `holds`, which every one after it does
+/// too, or `to` where none does.
+fn first_of(mut from: u32, mut to: u32, holds: impl Fn(u32) -> bool) -> u32 {
+    while from < to {
+        let middle = from + (to - from) / 2;
+        if holds(middle) {
+            to = middle;
         } else {
-            next = middle + 1;
+            from = middle + 1;
         }
     }
-    next
+    from
+}
+
+/// The pieces of `cuts`, along one axis of the grid, that show in `within`,
+/// each with the number of its cut, less those that the next one paints over
+/// whole. `place` places a cut's
+/// piece and `slot` tells where its slot starts along the axis and how long
+/// it is, which is at most `longest`.
+///
+/// # Errors
+///
+/// As `place`.
+fn shown(
+    cuts: Cuts,
+    within: Range<i64>,
+    longest: i64,
+    place: impl Fn(Cut) -> Result<Option<Placement>>,
+    slot: impl Fn(&Placement) -> (i32, u16),
+) -> Result<Vec<(u32, Placement)>> {
+    let slot = |p: &Placement| {
+        let (at, len) = slot(p);
+        (i64::from(at), i64::from(len))
+    };
+    // No piece starts before the one ahead of it, so a search finds the first
+    // that can reach `within`. One too far on to be placed is past it.
+    let first = first_of(cuts.next, cuts.count, |number| {
+        let piece = place(Cut { number, start: 0, len: 0 });
+        piece.ok().flatten().is_none_or(|p| slot(&p).0 + longest > within.start)
+    });
+    let mut out: Vec<(u32, Placement)> = Vec::new();
+    for cut in cuts.part(first, cuts.count) {
+        let Some(p) = place(cut)? else { continue };
+        let (at, len) = slot(&p);
+        if at >= within.end {
+            break;
+        }
+        if at + len > within.start {
+            if out.last().is_some_and(|(_, last)| slot(last).0 == at && slot(last).1 <= len) {
+                out.pop();
+            }
+            out.push((cut.number, p));
+        }
+    }
+    Ok(out)
+}
+
+/// The piece on the grid where the column of `column` crosses the row of
+/// `row`.
+fn crossing(column: &Placement, row: &Placement) -> Placement {
+    Placement {
+        pos_x: column.pos_x,
+        src_x: column.src_x,
+        src_width: column.src_width,
+        dst_width: column.dst_width,
+        shift_x: column.shift_x,
+        ..*row
+    }
+}
+
+/// The number of the camera in column `xp` and row `yp` of a grid `cameras_x`
+/// wide, which is where the position buffer has its record.
+///
+/// A manifest may state more cameras than a 32-bit `usize` counts. Cut to one,
+/// the number of a camera without a record would be that of one with.
+#[inline(always)]
+fn camera_number(xp: u32, yp: u32, cameras_x: u32) -> u64 {
+    u64::from(yp) * u64::from(cameras_x) + u64::from(xp)
 }
 
 /// Look up a camera's position record.
@@ -459,7 +725,7 @@ pub(super) fn next_cut(i: u32, count: u32, size: f64, bound: u32) -> u32 {
 #[allow(clippy::too_many_arguments)]
 fn camera_position(
     positions: Option<&PositionBuffer>,
-    cp: usize,
+    cp: u64,
     xp: u32,
     yp: u32,
     image_w0: u32,
@@ -468,8 +734,8 @@ fn camera_position(
     cameras_x: u32,
 ) -> Option<(f64, f64)> {
     match positions {
-        Some(buf) if cp < buf.positions.len() => {
-            let p = &buf.positions[cp];
+        Some(buf) if cp < buf.positions.len() as u64 => {
+            let p = &buf.positions[cp as usize];
             if p.x == 0 && p.y == 0 && (xp != 0 || yp != 0) {
                 return None;
             }
@@ -510,13 +776,14 @@ fn next_x_position(
     this_pos_x_f: f64,
     src_w: u32,
 ) -> f64 {
-    let next_xx = xx + xx_step;
+    // The largest number there is lies past every camera.
+    let next_xx = xx.saturating_add(xx_step);
     let next_xp = next_xx / divisions;
     let next_sub_col = next_xx - next_xp * divisions;
     if next_xp >= cameras_x {
         return this_pos_x_f + src_w as f64;
     }
-    let cp_next = (yp as usize) * (cameras_x as usize) + next_xp as usize;
+    let cp_next = camera_number(next_xp, yp, cameras_x);
     match camera_position(
         positions, cp_next, next_xp, yp, image_w0_f as u32, image_h0,
         divisions, cameras_x,
@@ -545,13 +812,13 @@ fn next_y_position(
     this_pos_y_f: f64,
     src_h: u32,
 ) -> f64 {
-    let next_yy = yy + yy_step;
+    let next_yy = yy.saturating_add(yy_step);
     let next_yp = next_yy / divisions;
     let next_sub_row = next_yy - next_yp * divisions;
     if next_yp >= cameras_y {
         return this_pos_y_f + src_h as f64;
     }
-    let cp_next = (next_yp as usize) * (cameras_x as usize) + xp as usize;
+    let cp_next = camera_number(xp, next_yp, cameras_x);
     match camera_position(
         positions, cp_next, xp, next_yp, image_w0, image_h0_f as u32,
         divisions, cameras_x,

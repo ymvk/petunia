@@ -30,7 +30,7 @@ pub(crate) struct TileOverrides {
     pub(crate) qcc: std::collections::HashMap<u16, QcdSegment>,
     /// Per-component RGN maxshift values.
     pub(crate) rgn: std::collections::HashMap<u16, u8>,
-    /// POC progression-order-change entries (see Annex A.6.4).
+    /// POC progression-order-change entries (see Annex A.6.6).
     pub(crate) poc: Vec<PocEntry>,
     /// PPT, the per-tile-part packed packet headers of Annex A.7.5.
     ///
@@ -174,7 +174,7 @@ pub(crate) fn check_supported(header: &CodestreamHeader) -> Result<()> {
     //   LAZY (0x01), TERMALL (0x04), PTERM (0x10).
     // LAZY / TERMALL split the byte stream into per-pass segments;
     // the packet parser yields one `SegmentPart` per segment per
-    // packet, and ebcot::decode_codeblock_segmented reinits the MQ
+    // packet, and the Tier-1 decode reinits the MQ
     // (or switches to RAW bit reads) at each boundary. PTERM is
     // advisory at decode time - the decoder silently accepts the
     // predictable-termination fill bits.

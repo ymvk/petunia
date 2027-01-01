@@ -96,11 +96,6 @@ fn t2x2h_v(a: i32, b: i32, c: i32, d: i32, round: i32) -> (i32, i32, i32, i32) {
     (a.0, b.0, nc.0, nd.0)
 }
 
-#[inline]
-fn t2x2h(v: &mut [i32], idx: [usize; 4], round: i32) {
-    at4(v, idx, |a, b, c, d| t2x2h_v(a, b, c, d, round));
-}
-
 /// The post-filtering variant of the 2x2 butterfly, `2x2T_h_POST()`.
 #[inline(always)]
 fn t2x2h_post_v(a: i32, b: i32, c: i32, d: i32) -> (i32, i32, i32, i32) {
@@ -221,21 +216,6 @@ fn inv_scale_w(mut a: W<i32>, mut b: W<i32>) -> (W<i32>, W<i32>) {
     (a, b)
 }
 
-/// The two-point lifting transform subsampled chroma uses, `2ptT()`.
-#[inline]
-pub fn t2pt(v: &mut [i32], [ia, ib]: [usize; 2]) {
-    let (mut a, mut b) = (W(v[ia]), W(v[ib]));
-    a -= (b + W(1)) >> 1;
-    b += a;
-    (v[ia], v[ib]) = (a.0, b.0);
-}
-
-/// The two-point inverse permutation `InvPermute2pt()`, which is a plain swap.
-#[inline]
-pub fn inv_permute_2pt(v: &mut [i32], a: usize, b: usize) {
-    v.swap(a, b);
-}
-
 /// The inverse permutation applied before the 4x4 inverse transform, from
 /// Table 152.
 ///
@@ -283,13 +263,6 @@ pub fn ipct_4x4_lanes<const L: usize>(x: &mut Lanes<L>) {
     lanes4(x, [5, 6, 9, 10], |a, b, c, d| t2x2h_v(a, b, c, d, 0));
     lanes4(x, [1, 2, 13, 14], |a, b, c, d| t2x2h_v(a, b, c, d, 0));
     lanes4(x, [4, 7, 8, 11], |a, b, c, d| t2x2h_v(a, b, c, d, 0));
-}
-
-/// The inverse 2x2 transform `T2x2h()` (9.9.5), used for subsampled chroma's
-/// first level.
-#[inline]
-pub fn ipct_2x2(v: &mut [i32]) {
-    t2x2h(v, [0, 1, 2, 3], 0);
 }
 
 /// The interior overlap filter `OverlapFilter4x4()` (9.9.7), applied across a
@@ -381,47 +354,14 @@ pub fn overlap_filter_4(v: &mut [i32], [ia, ib, ic, id]: [usize; 4]) {
     (v[ia], v[ib], v[ic], v[id]) = (a.0, b.0, c.0, d.0);
 }
 
-/// The corner overlap filter, `OverlapFilter2x2()` (9.9.7).
-#[inline]
-pub fn overlap_filter_2x2(v: &mut [i32], [ia, ib, ic, id]: [usize; 4]) {
-    let (mut a, mut b, mut c, mut d) = (W(v[ia]), W(v[ib]), W(v[ic]), W(v[id]));
-    a += d;
-    b += c;
-    d -= (a + W(1)) >> 1;
-    c -= (b + W(1)) >> 1;
-
-    b += (a + W(2)) >> 2;
-    a += (b + W(1)) >> 1;
-    // Three descending shifts, not one: together they approximate the scale
-    // factor the 2-point filter needs.
-    a += b >> 5;
-    a += b >> 9;
-    a += b >> 13;
-    b += (a + W(2)) >> 2;
-
-    d += (a + W(1)) >> 1;
-    c += (b + W(1)) >> 1;
-    a -= d;
-    b -= c;
-    (v[ia], v[ib], v[ic], v[id]) = (a.0, b.0, c.0, d.0);
-}
-
-/// The two-sample edge filter, `OverlapFilter2()` (9.9.7).
-#[inline]
-pub fn overlap_filter_2(v: &mut [i32], [ia, ib]: [usize; 2]) {
-    let (mut a, mut b) = (W(v[ia]), W(v[ib]));
-    b += (a + W(2)) >> 2;
-    a += (b + W(1)) >> 1;
-    a += b >> 5;
-    a += b >> 9;
-    a += b >> 13;
-    b += (a + W(2)) >> 2;
-    (v[ia], v[ib]) = (a.0, b.0);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The 2x2 butterfly at positions of one buffer.
+    fn t2x2h(v: &mut [i32], idx: [usize; 4], round: i32) {
+        at4(v, idx, |a, b, c, d| t2x2h_v(a, b, c, d, round));
+    }
 
     /// The forward primitives, transcribed only so the tests can prove the
     /// inverse ones are exactly invertible.
@@ -598,34 +538,6 @@ mod tests {
             v[a] -= v[d];
             v[b] -= v[c];
         }
-
-        /// `2x2PreFilter()`.
-        pub fn pre_filter_2x2(v: &mut [i32], [a, b, c, d]: [usize; 4]) {
-            v[a] += v[d];
-            v[b] += v[c];
-            v[d] -= (v[a] + 1) >> 1;
-            v[c] -= (v[b] + 1) >> 1;
-            v[b] -= (v[a] + 2) >> 2;
-            v[a] -= v[b] >> 5;
-            v[a] -= v[b] >> 9;
-            v[a] -= v[b] >> 13;
-            v[a] -= (v[b] + 1) >> 1;
-            v[b] -= (v[a] + 2) >> 2;
-            v[d] += (v[a] + 1) >> 1;
-            v[c] += (v[b] + 1) >> 1;
-            v[a] -= v[d];
-            v[b] -= v[c];
-        }
-
-        /// `2PreFilter()`.
-        pub fn pre_filter_2(v: &mut [i32], [a, b]: [usize; 2]) {
-            v[b] -= (v[a] + 2) >> 2;
-            v[a] -= v[b] >> 13;
-            v[a] -= v[b] >> 9;
-            v[a] -= v[b] >> 5;
-            v[a] -= (v[b] + 1) >> 1;
-            v[b] -= (v[a] + 2) >> 2;
-        }
     }
 
     /// A tiny deterministic generator; the tests only need spread, not
@@ -655,9 +567,9 @@ mod tests {
     #[test]
     fn ipct_dc_gain_is_exactly_a_quarter() {
         // A block carrying only DC reconstructs flat, and the transform's DC
-        // gain is 1/4 for the 4x4 and 1/2 for the 2x2. Testing the exact value
-        // rather than just flatness pins the gain, which the round-trip test
-        // cannot see: an error present in both directions cancels there.
+        // gain is 1/4. Testing the exact value rather than just flatness pins
+        // the gain, which the round-trip test cannot see: an error present in
+        // both directions cancels there.
         //
         // Only multiples of the gain denominator land exactly. The lifting
         // steps floor, so an odd DC legitimately spreads by one.
@@ -666,11 +578,6 @@ mod tests {
             v[0] = dc;
             ipct_4x4(&mut v);
             assert_eq!(v, [dc / 4; 16], "4x4 DC {dc}");
-        }
-        for dc in [-2048, -2, 0, 6, 2046] {
-            let mut v = [dc, 0, 0, 0];
-            ipct_2x2(&mut v);
-            assert_eq!(v, [dc / 2; 4], "2x2 DC {dc}");
         }
     }
 
@@ -697,27 +604,7 @@ mod tests {
             forward::pre_filter_4(&mut v, [0, 1, 2, 3]);
             overlap_filter_4(&mut v, [0, 1, 2, 3]);
             assert_eq!(v, original[..4], "4 overlap round trip");
-
-            let mut v = original[..4].to_vec();
-            forward::pre_filter_2x2(&mut v, [0, 1, 2, 3]);
-            overlap_filter_2x2(&mut v, [0, 1, 2, 3]);
-            assert_eq!(v, original[..4], "2x2 overlap round trip");
-
-            let mut v = original[..2].to_vec();
-            forward::pre_filter_2(&mut v, [0, 1]);
-            overlap_filter_2(&mut v, [0, 1]);
-            assert_eq!(v, original[..2], "2 overlap round trip");
         }
-    }
-
-    #[test]
-    fn t2pt_and_inv_permute_2pt() {
-        let mut v = [7i32, -3];
-        t2pt(&mut v, [0, 1]);
-        // a -= (b + 1) >> 1  ->  7 - (-1) = 8 ; b += a  ->  -3 + 8 = 5
-        assert_eq!(v, [8, 5]);
-        inv_permute_2pt(&mut v, 0, 1);
-        assert_eq!(v, [5, 8]);
     }
 }
 }

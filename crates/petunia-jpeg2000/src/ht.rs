@@ -14,7 +14,7 @@
 //! run-length coder (MEL), and simple little-endian bit-packing. Everything
 //! else in [`crate`] (DWT, quantization, MCT, packet/precinct parsing,
 //! geometry) is reused unchanged, so this module produces the same signed
-//! coefficient grid ([`crate::ebcot::CodeblockOutput`]) that `ebcot` does for
+//! coefficient grid (a block's samples row by row) that `ebcot` does for
 //! the MQ path, and `decode` dispatches per code-block on the HT flag.
 //!
 //! # Provenance
@@ -1233,7 +1233,7 @@ pub(crate) fn decode_ht_into_band(
 }
 
 /// Decode an HT code-block into a row-major grid of signed coefficients
-/// (`w * h` entries), matching the layout of [`crate::ebcot::CodeblockOutput`].
+/// (`w * h` entries), as the MQ path's block decoder gives one.
 ///
 /// `dcup` is the HT cleanup segment; `dref` is the HT refinement segment (holds
 /// the SigProp and, when `z_blk == 3`, MagRef passes). `None`/unused for a

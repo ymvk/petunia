@@ -69,6 +69,9 @@ pub const BLOCK_MAGIC: [u8; 4] = [0x18, 0x00, b'I', b'S'];
 /// rejects a coincidental `IS`.
 pub const BLOCK_HEADER_LEN: usize = 24;
 
+/// A field's type, its tag and where the next one is.
+const FIELD_HEADER_LEN: usize = 12;
+
 /// The `.vsi` metadata tree, with the bytes it points into.
 ///
 /// A `.vsi` is a header file whose pixels live in the sibling `.ets`, so it is
@@ -125,15 +128,11 @@ impl Meta {
     }
 
     fn u32_at(&self, off: usize) -> Option<u32> {
-        self.bytes
-            .get(off..off + 4)
-            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        self.bytes.get(off..)?.first_chunk().map(|b| u32::from_le_bytes(*b))
     }
 
     fn u64_at(&self, off: usize) -> Option<u64> {
-        self.bytes.get(off..off + 8).map(|b| {
-            u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-        })
+        self.bytes.get(off..)?.first_chunk().map(|b| u64::from_le_bytes(*b))
     }
 
     /// The block starting at `off`, if one really does.
@@ -162,8 +161,10 @@ impl Meta {
 
     /// Walk a block's fields.
     ///
-    /// `limit` bounds the last field's payload, which the format does not
-    /// state; pass the parent payload's end.
+    /// `limit` is the end of what holds the block, which the format does not
+    /// state for the last field; pass the parent payload's end. No field
+    /// starts past it, so the fields of a whole tree are no more than its
+    /// bytes, wherever its blocks say that theirs are.
     pub fn fields(&self, block: &Block, limit: usize) -> Fields<'_> {
         Fields {
             meta: self,
@@ -284,14 +285,14 @@ impl Iterator for Fields<'_> {
     type Item = Field;
 
     fn next(&mut self) -> Option<Field> {
-        if self.remaining == 0 || self.at == usize::MAX {
+        if self.remaining == 0 || self.at.saturating_add(FIELD_HEADER_LEN) > self.limit {
             return None;
         }
         self.remaining -= 1;
         let field_type = self.meta.u32_at(self.at)?;
         let tag = self.meta.u32_at(self.at + 4)?;
         let next = self.meta.u32_at(self.at + 8)? as usize;
-        let start = self.at + 12;
+        let start = self.at + FIELD_HEADER_LEN;
         let end = if next == 0 {
             self.limit
         } else {
@@ -369,6 +370,37 @@ mod tests {
         let seen: Vec<Field> = meta.fields(&block, 128).collect();
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].tag, 7);
+    }
+
+    /// A block may state any offset for its first field. One at the end of
+    /// what a count holds is past the file, and the block has no fields.
+    #[test]
+    fn a_first_field_past_the_file_ends_the_walk() {
+        let mut bytes = vec![0u8; 64];
+        bytes[8..12].copy_from_slice(&BLOCK_MAGIC);
+        bytes[24..32].copy_from_slice(&3u64.to_le_bytes());
+        for back in [8, 9, 10, 11, 60] {
+            bytes[16..24].copy_from_slice(&(usize::MAX as u64 - back).to_le_bytes());
+            let meta = Meta { bytes: bytes.clone() };
+            let block = meta.block_at(8).unwrap();
+            assert_eq!(meta.fields(&block, 64).count(), 0, "{back} from the last offset");
+        }
+    }
+
+    /// A block's fields lie in the payload that holds it. One that says they
+    /// are elsewhere has none. Every image could lead to the same long list
+    /// otherwise, which would be walked, and its name kept, once for each.
+    #[test]
+    fn fields_outside_what_holds_their_block_are_none_of_its() {
+        let mut bytes = vec![0u8; 128];
+        bytes[8..12].copy_from_slice(&BLOCK_MAGIC);
+        bytes[24..32].copy_from_slice(&1u64.to_le_bytes());
+        for (offset, limit, count) in [(24u64, 44, 1), (24, 43, 0), (80, 44, 0), (80, 128, 1)] {
+            bytes[16..24].copy_from_slice(&offset.to_le_bytes());
+            let meta = Meta { bytes: bytes.clone() };
+            let block = meta.block_at(8).unwrap();
+            assert_eq!(meta.fields(&block, limit).count(), count, "fields at 8 + {offset} in a payload up to {limit}");
+        }
     }
 
     /// The pixel size is a pair of doubles behind a type word that says `f32`.

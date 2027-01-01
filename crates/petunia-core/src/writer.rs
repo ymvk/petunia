@@ -138,6 +138,9 @@ impl Downsample {
 /// Format-independent conversion knobs, passed to every [`Writer::write`].
 ///
 /// Encode settings are absent by design. See the module docs.
+///
+/// A minor version may add a field, so end a literal with
+/// `..Default::default()`.
 #[derive(Debug, Clone, Default)]
 pub struct WriteOptions {
     pub images: ImageSelection,

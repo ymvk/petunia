@@ -51,8 +51,9 @@
 //!   CIELab and other samples read as the channels the file stores.
 //! - A JPEG 2000 tile reads as the components its codestream holds, with no
 //!   colour transform applied from the compression code.
-//! - OME-XML in a bare `.tiff` is ignored: the file is read structurally, so
-//!   multi-series names and channel names are not surfaced.
+//! - OME-XML is passed over, whatever the file is called, so each page reads as
+//!   an image without a name or a channel name. [`ome::is_ome_tiff`] tells such
+//!   a file, which `petunia-ome-tiff` reads with its metadata.
 //! - Outside an ImageJ hyperstack, nothing maps pages onto Z, C or T, so pages
 //!   become separate images.
 //! - An ImageJ stack whose page count disagrees with its description reads as
@@ -61,6 +62,7 @@
 pub mod decode;
 mod imagej;
 pub mod layout;
+pub mod ome;
 pub mod pages;
 pub mod photometric;
 pub mod predictor;

@@ -12,12 +12,26 @@
 //! of plain `.tiff`, then a magic-byte sniff when the extension is ambiguous or
 //! absent. A path whose backend is behind a disabled feature returns
 //! [`Error::UnsupportedFormat`] naming that feature, so nothing fails silently.
+//!
+//! # TIFF
+//!
+//! A `.tif` or `.tiff` name covers many formats, and so does a file whose first
+//! bytes alone say TIFF. The tags of its first directory tell them apart. The
+//! vendors' formats come first, then OME-TIFF, by the OME-XML in the
+//! description, and the generic reader takes what is left.
+//!
+//! A file that only its content makes an OME-TIFF still opens when its OME
+//! metadata is damaged or describes other pages than the file holds. The
+//! generic reader then reads it, and a [`Note`] on the scan gives the reason.
+//! A name such as `.ome.tif` asks for the metadata, so there the damage is the
+//! error.
 
 use std::path::Path;
 use std::sync::Arc;
 
-use petunia_core::{Scan, Source};
-use petunia_core::{Error, Result};
+#[cfg(feature = "tiff")]
+use petunia_core::Note;
+use petunia_core::{Error, Result, Scan, Source};
 
 /// The URL schemes a remote open dispatches.
 ///
@@ -43,6 +57,7 @@ pub fn looks_like_url(input: &str) -> bool {
 /// Returned by [`Backend::detect`], for callers that want to know which reader
 /// will run before opening.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Backend {
     Svs,
     Ndpi,
@@ -69,6 +84,12 @@ pub enum Backend {
 
 impl Backend {
     /// Detect the backend from a path, without opening it for read.
+    ///
+    /// A `.tif` or `.tiff` is told by what it holds, so one with OME-XML is
+    /// [`Backend::OmeTiff`]. That takes the start of the metadata and not the
+    /// rest. Where the rest turns out to be damaged, or to describe other
+    /// pages, [`open`] reads the file as a [`Backend::Tiff`] with a
+    /// [`Note`] that says why.
     ///
     /// # Errors
     ///
@@ -162,6 +183,9 @@ pub fn open(path: impl AsRef<Path>) -> Result<Scan> {
 /// let slide = petunia::open_remote_with("s3://bucket/a.svs", &opts)?;
 /// # Ok::<(), petunia_core::Error>(())
 /// ```
+///
+/// A minor version may add a field, so end a literal with
+/// `..Default::default()`.
 #[cfg(feature = "remote")]
 #[derive(Debug, Clone, Default)]
 pub struct OpenOptions {
@@ -235,13 +259,15 @@ pub fn open_remote_with(url: &str, opts: &OpenOptions) -> Result<Scan> {
         Arc::new(petunia_remote::HttpRangeSource::open_with(url, &opts.remote)?);
     // `.tif` / `.tiff` says nothing about the dialect, so sniff the opened
     // source the same way `route_tiff` sniffs a local path - otherwise a
-    // Philips slide would quietly be read by the generic TIFF reader.
+    // Philips slide would quietly be read by the generic TIFF reader. An
+    // OME-TIFF told that way comes with its directories, and one told by its
+    // name without.
     let (backend, parsed) = if backend == Backend::Tiff {
         route_tiff_source(&source)
     } else {
         (backend, None)
     };
-    let source = match open_tiff_family(backend, source, parsed) {
+    let source = match open_tiff_family(backend, source, parsed, None) {
         Ok(scan) => return scan,
         Err(source) => source,
     };
@@ -285,7 +311,10 @@ pub fn open_remote_with(url: &str, opts: &OpenOptions) -> Result<Scan> {
             )))
         }
         // What is left reads one object, by a reader this build has not got.
-        other => disabled(other.feature_name()),
+        other => {
+            drop(source);
+            disabled(other.feature_name())
+        }
     }
 }
 
@@ -486,12 +515,14 @@ fn sniff_other(path: &Path, source: &Arc<dyn Source>) -> Result<Backend> {
 
 /// Open `backend` over `source` when it is one of the readers that take a
 /// TIFF's directories as [`route_tiff_source`] walked them, handing them
-/// `parsed` so the file is not walked again. `Err` gives the source back for
-/// any other backend.
+/// `parsed` so the file is not walked again. `path` is where a local file is.
+/// `Err` gives the source back for any other backend, and for an OME-TIFF whose
+/// name alone says so, which has no `parsed`.
 fn open_tiff_family(
     backend: Backend,
     source: Arc<dyn Source>,
     parsed: Option<ParsedTiff>,
+    path: Option<&Path>,
 ) -> std::result::Result<Result<Scan>, Arc<dyn Source>> {
     // Unused in a build with none of these readers.
     #[allow(unused_macros)]
@@ -513,19 +544,86 @@ fn open_tiff_family(
         Backend::Ventana => open!(petunia_ventana),
         #[cfg(feature = "qptiff")]
         Backend::Qptiff => open!(petunia_qptiff),
+        #[cfg(feature = "ome-tiff")]
+        Backend::OmeTiff => match parsed {
+            Some(parsed) => Ok(open_ome_by_content(source, parsed, path)),
+            None => Err(source),
+        },
+        #[cfg(all(feature = "tiff", not(feature = "ome-tiff")))]
+        Backend::Tiff if parsed.as_ref().is_some_and(|(reader, ifds)| petunia_tiff::ome::is_ome_tiff(reader, ifds)) => {
+            let note = "The file holds OME metadata, and this build reads it as a plain TIFF without that metadata; \
+                        the `ome-tiff` Cargo feature adds the reader for it";
+            open!(petunia_tiff).map(|opened| opened.map(|scan| with_note_first(scan, Note::material(note))))
+        }
         #[cfg(feature = "tiff")]
         Backend::Tiff => open!(petunia_tiff),
         _ => {
-            let _ = parsed;
+            let _ = (parsed, path);
             Err(source)
         }
     }
 }
 
+/// Open the TIFF over `source` that its content, and not its name, makes an
+/// OME-TIFF. `path` is where a local file is, whose folder holds the other
+/// files of a set.
+///
+/// The generic reader takes a file whose OME metadata cannot be read or is that
+/// of other pages, as it takes a file without any, and a note says so first. Its
+/// error is the one returned when it fails too, since that is what keeps the
+/// pixels from being read, whatever becomes of the metadata.
+///
+/// # Errors
+///
+/// [`Error::Io`] when the file itself cannot be read, which says nothing about
+/// its metadata, and the generic reader's errors.
+#[cfg(feature = "ome-tiff")]
+fn open_ome_by_content(source: Arc<dyn Source>, (reader, ifds): ParsedTiff, path: Option<&Path>) -> Result<Scan> {
+    let why = match petunia_ome_tiff::Scan::from_parsed(Arc::clone(&source), reader, ifds, path) {
+        Ok(scan) => match scan.mismatch() {
+            None => return Ok(scan.to_scan()),
+            Some(why) => format!("does not fit its pages ({why})"),
+        },
+        Err(e) if is_failed_read(&e) => {
+            // A set's other files are read too, and one that cannot be is no
+            // reason to refuse this one. Without the folder, this one is all
+            // there is to read.
+            if path.is_none() || petunia_ome_tiff::Scan::from_source(Arc::clone(&source)).is_err_and(|e| is_failed_read(&e)) {
+                return Err(e);
+            }
+            format!("could not be read ({e})")
+        }
+        Err(e) => format!("could not be read ({e})"),
+    };
+    #[cfg(feature = "tiff")]
+    {
+        let scan = petunia_tiff::Scan::from_source(source)?.to_scan();
+        Ok(with_note_first(scan, Note::material(format!("The file holds OME metadata that {why}; reading it as a plain TIFF without that metadata"))))
+    }
+    #[cfg(not(feature = "tiff"))]
+    Err(Error::InvalidFormat(format!(
+        "the file holds OME metadata that {why}, and reading it as a plain TIFF requires the `tiff` Cargo feature, which this build left out"
+    )))
+}
+
+/// Whether `e` is a failure to read the file, where a range past its end is
+/// damage in the file.
+#[cfg(feature = "ome-tiff")]
+fn is_failed_read(e: &Error) -> bool {
+    matches!(e, Error::Io(io) if io.kind() != std::io::ErrorKind::UnexpectedEof)
+}
+
+/// `scan` with `note` ahead of its own notes.
+#[cfg(feature = "tiff")]
+fn with_note_first(scan: Scan, note: Note) -> Scan {
+    let notes = std::iter::once(note).chain(scan.notes().iter().cloned()).collect();
+    scan.with_notes(notes)
+}
+
 /// Open `backend` over `source`, `path` opened, where its reader reads one
 /// file through positioned reads; any other reader opens `path` itself.
 fn open_source(backend: Backend, source: Arc<dyn Source>, parsed: Option<ParsedTiff>, path: &Path) -> Result<Scan> {
-    let source = match open_tiff_family(backend, source, parsed) {
+    let source = match open_tiff_family(backend, source, parsed, Some(path)) {
         Ok(scan) => return scan,
         Err(source) => source,
     };
@@ -534,8 +632,6 @@ fn open_source(backend: Backend, source: Arc<dyn Source>, parsed: Option<ParsedT
         Backend::Svs => Ok(petunia_svs::Scan::from_source(source)?.at_path(path).to_scan()),
         #[cfg(feature = "ndpi")]
         Backend::Ndpi => Ok(petunia_ndpi::Scan::from_source(source)?.to_scan()),
-        #[cfg(feature = "ome-tiff")]
-        Backend::OmeTiff => Ok(petunia_ome_tiff::Scan::from_source(source)?.to_scan()),
         // The raster reader decodes a whole file at a time, and maps it.
         _ => {
             drop(source);
@@ -865,6 +961,8 @@ fn route_parsed_tiff(source: &Arc<dyn Source>, parsed: Option<&ParsedTiff>) -> B
         if petunia_huron::is_huron_tiff(reader, ifds) {
             return Backend::Huron;
         }
+        // Ventana mostly writes `.bif` and Akoya `.qptiff`, which are matched by
+        // extension above, but both write `.tif` too.
         #[cfg(feature = "ventana")]
         if petunia_ventana::is_ventana_tiff(reader, ifds) {
             return Backend::Ventana;
@@ -883,48 +981,20 @@ fn route_parsed_tiff(source: &Arc<dyn Source>, parsed: Option<&ParsedTiff>) -> B
         return Backend::Vsi;
     }
     let _ = source;
+    // Any program may write OME-XML, so a vendor's own format comes before it.
+    #[cfg(feature = "ome-tiff")]
+    if parsed.is_some_and(|(reader, ifds)| petunia_ome_tiff::is_ome_tiff(reader, ifds)) {
+        return Backend::OmeTiff;
+    }
     Backend::Tiff
 }
 
-/// Route a TIFF file to the vendor dialect that claims it, else to the generic
-/// tiled-TIFF reader.
+/// [`route_tiff_source`] over the file at `path`.
 ///
-/// Each content sniff is infallible, and an unreadable or missing path falls
-/// through to `Tiff`, so [`Backend::detect`] on a bare path still resolves.
+/// An unreadable or missing path is a `Tiff`, so [`Backend::detect`] on a bare
+/// path still resolves.
 fn route_tiff(path: &Path) -> Backend {
-    #[cfg(feature = "philips")]
-    if petunia_philips::is_philips(path) {
-        return Backend::Philips;
-    }
-    #[cfg(feature = "trestle")]
-    if petunia_trestle::is_trestle(path) {
-        return Backend::Trestle;
-    }
-    #[cfg(feature = "huron")]
-    if petunia_huron::is_huron(path) {
-        return Backend::Huron;
-    }
-    // Ventana usually writes `.bif` (matched by extension above) but also
-    // emits `.tif`, so it needs an arm here too.
-    #[cfg(feature = "ventana")]
-    if petunia_ventana::is_ventana(path) {
-        return Backend::Ventana;
-    }
-    // Akoya usually writes `.qptiff` (matched by extension above) but also
-    // emits `.tif`.
-    #[cfg(feature = "qptiff")]
-    if petunia_qptiff::is_qptiff(path) {
-        return Backend::Qptiff;
-    }
-    // A `.vsi` is a valid classic TIFF, so it reaches here whenever the
-    // extension is absent or wrong. Without this arm the generic reader claims
-    // it and returns the preview images with no slide.
-    #[cfg(feature = "vsi")]
-    if petunia_vsi::is_vsi(path) {
-        return Backend::Vsi;
-    }
-    let _ = path;
-    Backend::Tiff
+    petunia_core::source::open_file(path).map_or(Backend::Tiff, |source| route_tiff_source(&source).0)
 }
 
 #[cfg(feature = "ome-zarr")]
@@ -1061,6 +1131,8 @@ fn disabled(feature: &str) -> Result<Scan> {
     )))
 }
 
+#[cfg(all(test, feature = "tiff"))]
+mod tiff_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1140,6 +1212,28 @@ mod tests {
                 Ok(_) => panic!("a missing {name} opened"),
             }
         }
+    }
+
+    /// The same of a `file` URL, whose open leaves no folder behind.
+    #[cfg(all(feature = "remote", feature = "svs", feature = "ome-zarr", unix))]
+    #[test]
+    fn a_missing_file_url_is_an_io_error_and_makes_nothing() {
+        let folder = std::env::temp_dir().join(format!("petunia-missing-url-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir(&folder).unwrap();
+        for name in ["a.svs", "a.ome.zarr", "a.ozx", "deep/a.svs", "deep/a.ome.zarr", "deep/a.ozx"] {
+            let url = format!("file://{}/{name}", folder.display());
+            match open(&url) {
+                Err(Error::Io(e)) => {
+                    assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{name}: {e}");
+                    assert!(e.to_string().contains(name), "{e}");
+                }
+                Err(other) => panic!("a missing {name} reported as {other:?}"),
+                Ok(_) => panic!("a missing {name} opened"),
+            }
+            assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0, "opening {name} made a folder");
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

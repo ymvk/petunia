@@ -28,6 +28,8 @@ pub type CodeEntry = (u8, u16, u8);
 /// Every code is at most [`CodeTable::MAX_LEN`] bits, so decoding peeks that
 /// many bits and resolves the symbol and its length with one lookup.
 pub struct CodeTable {
+    /// The table's rows, which the tests check.
+    #[cfg(test)]
     entries: &'static [CodeEntry],
     /// For each `MAX_LEN`-bit window, `(length << 8) | value` of the code that
     /// prefixes it, or 0 where none does.
@@ -57,12 +59,11 @@ impl CodeTable {
             }
             i += 1;
         }
-        Self { entries, lut }
-    }
-
-    /// The table's `(bit length, code, value)` rows.
-    pub fn entries(&self) -> &'static [CodeEntry] {
-        self.entries
+        Self {
+            #[cfg(test)]
+            entries,
+            lut,
+        }
     }
 
     /// The value of the code at the reader's position, which it moves past.
@@ -477,8 +478,8 @@ mod tests {
     /// Both catch the realistic transcription slips, being a mistyped bit
     /// length, a duplicated row, a dropped row.
     fn check_table(name: &str, t: &CodeTable) {
-        for &(la, ca, _) in t.entries() {
-            for &(lb, cb, _) in t.entries() {
+        for &(la, ca, _) in t.entries {
+            for &(lb, cb, _) in t.entries {
                 if la >= lb {
                     continue;
                 }
@@ -489,9 +490,9 @@ mod tests {
                 "{name}: code {ca:b} wider than its {la}-bit length"
             );
         }
-        let mut values: Vec<u8> = t.entries().iter().map(|&(_, _, v)| v).collect();
+        let mut values: Vec<u8> = t.entries.iter().map(|&(_, _, v)| v).collect();
         values.sort_unstable();
-        let expected: Vec<u8> = (0..t.entries().len() as u8).collect();
+        let expected: Vec<u8> = (0..t.entries.len() as u8).collect();
         assert_eq!(values, expected, "{name}: values are not 0..n exactly once");
     }
 
@@ -526,8 +527,8 @@ mod tests {
         // orders them oddly; RUN_VALUE starts at 1), so only check the prefix
         // property for these.
         let prefix_free = |name: &str, t: &CodeTable| {
-            for &(la, ca, _) in t.entries() {
-                for &(lb, cb, _) in t.entries() {
+            for &(la, ca, _) in t.entries {
+                for &(lb, cb, _) in t.entries {
                     if la >= lb {
                         continue;
                     }

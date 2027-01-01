@@ -479,14 +479,20 @@ pub(crate) fn tiles_u8(cs: &[u8]) -> Option<Result<TileU8>> {
     Some(Ok(TileU8 { width, height, components, data, mct_applied }))
 }
 
-/// The body of [`decode_tile_u8`].
-pub(crate) fn tile_u8(img: &Image) -> Result<TileU8> {
-    let ncomp = img.components.len();
-    if ncomp == 0 || (ncomp != 1 && ncomp != 3) {
+/// Refuse a tile of other than one or three components.
+pub(crate) fn grey_or_colour(ncomp: usize) -> Result<()> {
+    if ncomp != 1 && ncomp != 3 {
         return Err(DecodeError::Unsupported(format!(
             "jpeg2000 tile with {ncomp} components - only 1 (gray) or 3 (RGB) are handled here"
         )));
     }
+    Ok(())
+}
+
+/// The body of [`decode_tile_u8`].
+pub(crate) fn tile_u8(img: &Image) -> Result<TileU8> {
+    let ncomp = img.components.len();
+    grey_or_colour(ncomp)?;
     let w = img.width as usize;
     let h = img.height as usize;
 
@@ -697,11 +703,7 @@ pub(crate) fn tiles_u16(cs: &[u8]) -> Option<Result<TileU16>> {
 /// has left at their stored values, in 16 bits.
 pub(crate) fn tile_u16(img: &Image) -> Result<TileU16> {
     let ncomp = img.components.len();
-    if ncomp == 0 || (ncomp != 1 && ncomp != 3) {
-        return Err(DecodeError::Unsupported(format!(
-            "jpeg2000 tile with {ncomp} components - only 1 (gray) or 3 (RGB) are handled here"
-        )));
-    }
+    grey_or_colour(ncomp)?;
     if let Some(c) = img.components.iter().find(|c| c.bit_depth > 16) {
         return Err(DecodeError::Unsupported(format!("jpeg2000 samples of {} bits as 16-bit ones", c.bit_depth)));
     }

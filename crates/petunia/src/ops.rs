@@ -16,6 +16,7 @@ use petunia_core::{Array, Error, Filter, ImageRole, Region, Result, Scan, resize
 
 /// A thumbnail and where its pixels came from.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Thumbnail {
     pub pixels: Array,
     /// The image read, as [`Scan::image`] indexes it.

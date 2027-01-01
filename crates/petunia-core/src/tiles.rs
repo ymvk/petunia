@@ -568,18 +568,23 @@ fn next_chunked(plan: &TilePlan, walk: &mut ChunkWalk) -> Option<Result<Tile>> {
         // Decode the chunk once, on first entry.
         let held = match &mut walk.held {
             Some(held) if (held.col, held.row) == (cc, cr) => held,
-            stale => match plan.backend.decode_tile(cc, cr, plan.selection, plan.stored_layout()) {
-                Ok(pixels) => stale.insert(Held { col: cc, row: cr, pixels }),
-                Err(e) => {
-                    // The chunk is lost whole. The walk moves past it, so a
-                    // caller that goes on after an error meets the next chunk
-                    // and not this one again, without end. Its tiles are never
-                    // yielded, so they are not left to come either.
-                    walk.slot += per_chunk - within;
-                    walk.emitted += u64::from(crect.width().div_ceil(tw)) * u64::from(crect.height().div_ceil(th));
-                    return Some(Err(e));
+            stale => {
+                // A chunk that does not decode is lost whole. The walk is past
+                // it before the decode starts, so a caller that goes on after
+                // an error, or after catching a panic, meets the next chunk and
+                // not this one again, without end. Its tiles are never yielded,
+                // so they are not left to come either.
+                let here = (walk.slot, walk.emitted);
+                walk.slot += per_chunk - within;
+                walk.emitted += u64::from(crect.width().div_ceil(tw)) * u64::from(crect.height().div_ceil(th));
+                match plan.backend.decode_tile(cc, cr, plan.selection, plan.stored_layout()) {
+                    Ok(pixels) => {
+                        (walk.slot, walk.emitted) = here;
+                        stale.insert(Held { col: cc, row: cr, pixels })
+                    }
+                    Err(e) => return Some(Err(e)),
                 }
-            },
+            }
         };
         let w = (crect.x1 - x).min(tw);
         let h = (crect.y1 - y).min(th);
@@ -963,6 +968,37 @@ mod tests {
         }
         assert_eq!(errors, 1, "the failed chunk is reported once");
         assert_eq!(tiles, 12, "the tiles of the three other chunks");
+    }
+
+    /// A caller that catches the panic of a decoder and goes on meets the next
+    /// chunk, as it does after an error.
+    #[test]
+    fn a_chunk_that_panics_is_passed_as_well() {
+        struct OnePanic(OneBadChunk);
+        impl LevelBackend for OnePanic {
+            fn info(&self) -> &crate::backend::LevelInfo {
+                &self.0.info
+            }
+
+            fn decode(&self, rect: LevelRect, sel: Selection, layout: ChannelStorage) -> Result<Array> {
+                Ok(self.0.decode(rect, sel, layout).expect("a decoder that panics"))
+            }
+        }
+        let mut plan = Positional::plan(128, 128, (64, 64), (32, 32));
+        let info = plan.backend.info().clone();
+        plan.backend = Arc::new(OnePanic(OneBadChunk { info, bad: (1, 0) }));
+        let mut walk = TileIter::new(plan);
+        let (mut tiles, mut panics) = (0, 0);
+        loop {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| walk.next())) {
+                Ok(None) => break,
+                Ok(Some(tile)) => tiles += usize::from(tile.is_ok()),
+                Err(_) => panics += 1,
+            }
+            assert!(tiles + panics <= 16, "the walk goes on without end");
+        }
+        assert_eq!((tiles, panics), (12, 1), "the tiles of the three other chunks, after one panic");
+        assert_eq!(walk.len(), 0);
     }
 
     /// A level that records whether each read saw [`in_walk`].

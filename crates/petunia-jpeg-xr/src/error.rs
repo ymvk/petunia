@@ -11,6 +11,7 @@
 use std::fmt;
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum DecodeError {
     /// Bitstream ended mid-parse.
     Truncated { at: &'static str, pos: usize },

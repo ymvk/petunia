@@ -272,12 +272,11 @@ fn native_passthrough(
     }
     let photo = hints.photometric.to_ascii_uppercase();
     match photo.as_str() {
-        "MONOCHROME2" | "MONOCHROME1" | "RGB" => frame(
-            deplanarise(bytes, expected, n_ch, dims, hints)?,
-            dims,
-            n_ch,
-            hints.sample_type,
-        ),
+        "MONOCHROME2" | "MONOCHROME1" | "RGB" => {
+            let mut data = deplanarise(bytes, expected, n_ch, dims, hints)?;
+            petunia_kernels::swap::little_endian(&mut data, bps);
+            frame(data, dims, n_ch, hints.sample_type)
+        }
         "YBR_FULL" => {
             if n_ch != 3 || hints.sample_type != SampleType::U8 {
                 return Err(Error::UnsupportedFormat(format!(
@@ -322,7 +321,10 @@ fn native_finish_owned(
     let n_ch = hints.n_channels();
     let photo = hints.photometric.to_ascii_uppercase();
     match photo.as_str() {
-        "MONOCHROME2" | "MONOCHROME1" | "RGB" => frame(data, dims, n_ch, hints.sample_type),
+        "MONOCHROME2" | "MONOCHROME1" | "RGB" => {
+            petunia_kernels::swap::little_endian(&mut data, hints.sample_type.bytes());
+            frame(data, dims, n_ch, hints.sample_type)
+        }
         "YBR_FULL" => {
             if n_ch != 3 || hints.sample_type != SampleType::U8 {
                 return Err(Error::UnsupportedFormat(format!(
@@ -360,7 +362,7 @@ fn native_finish_owned(
 /// `lut`.
 ///
 /// The frame is one sample per pixel, either `U8` for an 8-bit index or `U16`
-/// for a 16-bit index in native little-endian.
+/// for a 16-bit index in little-endian order.
 ///
 /// `native_passthrough` has already validated the buffer is long enough for
 /// `width*height` indices.
@@ -498,7 +500,7 @@ fn ybr_full_to_rgb_inplace(data: &mut [u8]) {
 /// For an `S`-sample, `B`-byte-per-sample image there are `S*B` segments in
 /// sample-major, MSB-first order, and each is PackBits-decoded to a full
 /// `rows*cols`
-/// plane, then re-interleave into native little-endian pixel bytes and hand off
+/// plane, then re-interleave into little-endian pixel bytes and hand off
 /// to the photometric-aware native path (so MONOCHROME / RGB / YBR_FULL all
 /// compose).
 fn decode_rle(bytes: &[u8], dims: TileDims, hints: &CodecHints<'_>) -> Result<Array> {
@@ -901,6 +903,45 @@ mod tests {
         let hints = CodecHints { photometric: "RGB", ..hints };
         let img = decode_frame(&stream, TileDims { width: 8, height: 8 }, &hints).expect("decode");
         assert_eq!(&img.as_slice()[..6], [10, 0, 0, 18, 0, 12]);
+    }
+
+    /// A frame of 16-bit samples comes back as numbers of the machine, from
+    /// the little-endian words of a native frame, by pixel or by plane, and
+    /// from the byte planes of a run-length one.
+    #[test]
+    fn wide_samples_are_in_the_order_of_the_machine() {
+        let samples: [u16; 12] = std::array::from_fn(|i| 0x0102 + 0x1011 * i as u16);
+        let dims = TileDims { width: 2, height: 2 };
+        let hints = |transfer_syntax, channels: u16, planar_configuration| CodecHints {
+            transfer_syntax,
+            photometric: if channels == 3 { "RGB" } else { "MONOCHROME2" },
+            samples_per_pixel: channels,
+            bits_allocated: 16,
+            planar_configuration,
+            sample_type: SampleType::U16,
+            palette: None,
+        };
+        let read = |bytes: &[u8], hints: &CodecHints| -> Vec<u16> {
+            let img = decode_frame(bytes, dims, hints).expect("a frame");
+            img.as_slice().as_chunks::<2>().0.iter().map(|s| u16::from_ne_bytes(*s)).collect()
+        };
+        let words = |samples: &[u16]| -> Vec<u8> { samples.iter().flat_map(|s| s.to_le_bytes()).collect() };
+        const NATIVE: &str = "1.2.840.10008.1.2.1";
+        assert_eq!(read(&words(&samples[..4]), &hints(NATIVE, 1, 0)), samples[..4]);
+        assert_eq!(read(&words(&samples), &hints(NATIVE, 3, 0)), samples);
+        let by_plane: Vec<u16> = (0..12).map(|i| samples[(i % 4) * 3 + i / 4]).collect();
+        assert_eq!(read(&words(&by_plane), &hints(NATIVE, 3, 1)), samples);
+
+        // Two planes, the high bytes first, each one run of four literals.
+        let mut frame = vec![0u8; 64];
+        for (at, v) in [(0, 2u32), (4, 64), (8, 69)] {
+            frame[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        frame.push(3);
+        frame.extend(samples[..4].iter().map(|s| (s >> 8) as u8));
+        frame.push(3);
+        frame.extend(samples[..4].iter().map(|s| *s as u8));
+        assert_eq!(read(&frame, &hints("1.2.840.10008.1.2.5", 1, 0)), samples[..4]);
     }
 
     #[test]

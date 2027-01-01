@@ -166,6 +166,8 @@ impl Matcher {
                 kept.head.fill(0);
                 kept.prev.fill(0);
                 kept.base = 1;
+                #[cfg(test)]
+                STARTED_OVER.set(STARTED_OVER.get() + 1);
             }
             // Slots added hold 0, below any base.
             for (table, size) in [(&mut kept.head, 1 << p.hash_log), (&mut kept.prev, chain)] {
@@ -178,6 +180,22 @@ impl Matcher {
             (vec![NONE; 1 << p.hash_log], vec![NONE; chain], 0)
         };
         Matcher { p, head, prev, base, rep: [1, 4, 8], window, indexed: 0, len }
+    }
+
+    /// Count positions from `by` bytes further on, a multiple of the chain's
+    /// length. The next calls of [`Matcher::block`] take the input from there.
+    /// A match that would start before is out of reach, so `by` leaves a
+    /// window before the next block.
+    pub(crate) fn advance(&mut self, by: usize) {
+        self.indexed = self.indexed.saturating_sub(by);
+        if self.p.fast || self.p.double {
+            // The slots hold what they held, and mark positions `by` lower.
+            self.base = self.base.wrapping_add(by as u32);
+            return;
+        }
+        for slot in self.head.iter_mut().chain(&mut self.prev) {
+            *slot = if *slot == NONE { NONE } else { slot.checked_sub(by as u32).unwrap_or(NONE) };
+        }
     }
 
     /// The position a table slot marks. A slot written before this frame
@@ -599,6 +617,23 @@ impl Matcher {
         }
         value
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The frames that cleared the thread's kept tables.
+    pub(crate) static STARTED_OVER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The base of the thread's kept tables, or 0 when it keeps none.
+#[cfg(test)]
+pub(crate) fn kept_base() -> u32 {
+    KEPT.with(|k| {
+        let kept = k.take();
+        let base = kept.base;
+        k.set(kept);
+        base
+    })
 }
 
 /// Move the thread's kept tables' base, with their slots left as they are.

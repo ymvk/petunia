@@ -43,6 +43,19 @@ pub struct ViewSlide {
     channels: Vec<ChannelDesc>,
 }
 
+/// The name a slide is shown by, which is the last part of its path or URL.
+///
+/// A URL's scheme is no part of it, so `https://host` is shown as the host.
+/// `drives` says that a `\` separates the folders of a path as a `/` does, as
+/// on Windows.
+pub(crate) fn short_name(input: &str, drives: bool) -> &str {
+    let url = looks_like_url(input);
+    let separates = |c: char| c == '/' || (drives && !url && c == '\\');
+    let path = input.trim_end_matches(separates);
+    let path = if url { path.split_once("://").map_or(path, |(_, rest)| rest) } else { path };
+    path.rsplit(separates).next().filter(|name| !name.is_empty()).unwrap_or(input)
+}
+
 impl ViewSlide {
     /// Open a local path or a URL and wrap its default image.
     pub fn open(input: &str) -> Result<Arc<Self>, Box<dyn std::error::Error>> {
@@ -66,23 +79,7 @@ impl ViewSlide {
 
     /// Short display label, being the file name or a URL's last path segment.
     pub fn label(&self) -> String {
-        let trimmed = self.source.trim_end_matches('/');
-        let last = if self.remote {
-            // Strip the scheme first so `https://host` (no path) degrades to
-            // the host rather than to `https:`.
-            let after_scheme = trimmed.split_once("://").map(|(_, r)| r).unwrap_or(trimmed);
-            after_scheme.rsplit('/').next().unwrap_or(after_scheme)
-        } else {
-            trimmed
-                .rsplit(std::path::MAIN_SEPARATOR)
-                .next()
-                .unwrap_or(trimmed)
-        };
-        if last.is_empty() {
-            self.source.clone()
-        } else {
-            last.to_string()
-        }
+        short_name(&self.source, cfg!(windows)).to_string()
     }
 
     /// Whether this slide was opened from a URL.
@@ -316,4 +313,29 @@ fn default_channel_color(c: u32, _n: u32, photometric: Photometric) -> [u8; 3] {
         [255, 255, 255], // gray
     ];
     PALETTE[(c as usize) % PALETTE.len()]
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::short_name;
+
+    #[test]
+    fn a_slide_is_shown_by_the_last_part_of_its_name() {
+        for (input, unix, windows) in [
+            ("/slides/a.svs", "a.svs", "a.svs"),
+            ("a.svs", "a.svs", "a.svs"),
+            ("/slides/a.ome.zarr/", "a.ome.zarr", "a.ome.zarr"),
+            ("C:/slides/a.svs", "a.svs", "a.svs"),
+            (r"C:\slides\a.svs", r"C:\slides\a.svs", "a.svs"),
+            (r"\\host\share\a.ome.zarr\", r"\\host\share\a.ome.zarr\", "a.ome.zarr"),
+            (r"slides\more/a.svs", "a.svs", "a.svs"),
+            ("https://example.org/slides/a.svs", "a.svs", "a.svs"),
+            ("https://example.org", "example.org", "example.org"),
+            (r"https://example.org/a\b.svs", r"a\b.svs", r"a\b.svs"),
+            ("/", "/", "/"),
+        ] {
+            assert_eq!(short_name(input, false), unix, "{input}");
+            assert_eq!(short_name(input, true), windows, "{input} on Windows");
+        }
+    }
 }

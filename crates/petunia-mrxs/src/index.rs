@@ -224,6 +224,9 @@ fn root_heads(bytes: &[u8], root_offset: usize, record_count: usize) -> Result<V
 
 /// Walk one root table of `count` `u32` pointers, each pointing at the head
 /// of a linked list of pages, into each list's head and entries.
+///
+/// A page belongs to one record, so the records' pages together are no longer
+/// than `bytes`, and a table that chains more is refused.
 fn walk_root<T: Copy>(
     bytes: &[u8],
     root_offset: usize,
@@ -231,10 +234,15 @@ fn walk_root<T: Copy>(
     entry_size: usize,
     decode_entry: fn(&[u8]) -> T,
 ) -> Result<Vec<(u32, Vec<T>)>> {
+    let mut left = bytes.len();
     root_heads(bytes, root_offset, record_count)?
         .into_iter()
         .map(|head| {
-            let entries = if head == 0 { Vec::new() } else { walk_pages(bytes, head as usize, entry_size, decode_entry)? };
+            let mut entries = Vec::new();
+            visit_pages(bytes, head as usize, &mut left, entry_size, decode_entry, |e| {
+                entries.push(e);
+                true
+            })?;
             Ok((head, entries))
         })
         .collect()
@@ -247,10 +255,21 @@ fn walk_root<T: Copy>(
 ///
 /// As [`parse`], for a page that runs past `bytes` or a chain that loops.
 pub fn hier_entries(bytes: &[u8], head: u32) -> Result<Vec<HierEntry>> {
-    if head == 0 {
-        return Ok(Vec::new());
+    // Count first, so a record of tens of thousands of entries lands in one
+    // allocation. A malformed chain stops the count, and the walk reports it.
+    // Each page has a header of its own, so there are no more than fit.
+    let (mut total, mut at, mut pages) = (0usize, head as usize, 0usize);
+    while at != 0 && at + 8 <= bytes.len() && pages <= bytes.len() / 8 {
+        total += u32_at(bytes, at)? as usize;
+        at = u32_at(bytes, at + 4)? as usize;
+        pages += 1;
     }
-    walk_pages(bytes, head as usize, 16, decode_hier_entry)
+    let mut entries = Vec::with_capacity(total.min(bytes.len() / 16));
+    visit_hier_entries(bytes, head, |e| {
+        entries.push(e);
+        true
+    })?;
+    Ok(entries)
 }
 
 /// Hand `visit` each entry of the hier record whose pages start at `head`, in
@@ -260,27 +279,28 @@ pub fn hier_entries(bytes: &[u8], head: u32) -> Result<Vec<HierEntry>> {
 ///
 /// As [`hier_entries`].
 pub(crate) fn visit_hier_entries(bytes: &[u8], head: u32, visit: impl FnMut(HierEntry) -> bool) -> Result<()> {
-    if head == 0 {
-        return Ok(());
-    }
-    visit_pages(bytes, head as usize, 16, decode_hier_entry, visit)
+    visit_pages(bytes, head as usize, &mut bytes.len(), 16, decode_hier_entry, visit)
 }
 
 /// Hand `visit` each entry of the record whose pages chain from
-/// `page_offset`, in order, until it returns `false`.
+/// `page_offset`, or none where that is 0, in order, until it returns `false`.
+///
+/// Every page is a part of `bytes` of its own, so the pages of a chain that
+/// ends are no longer than `bytes` together. `left` is how many bytes the
+/// chain may still take, and the length of each page is taken from it.
 ///
 /// # Errors
 ///
 /// [`Error::InvalidFormat`] for a page past the end of `bytes` or a chain
-/// that does not end.
+/// that comes back to a page it has been through.
 fn visit_pages<T>(
     bytes: &[u8],
     mut page_offset: usize,
+    left: &mut usize,
     entry_size: usize,
     decode_entry: fn(&[u8]) -> T,
     mut visit: impl FnMut(T) -> bool,
 ) -> Result<()> {
-    let mut visited = 0usize;
     while page_offset != 0 {
         if page_offset + 8 > bytes.len() {
             return Err(Error::InvalidFormat(format!(
@@ -298,44 +318,17 @@ fn visit_pages<T>(
                 "MIRAX Index.dat: page at {page_offset} body extends past EOF"
             )));
         }
+        *left = left.checked_sub(body_end - page_offset).ok_or_else(|| {
+            Error::InvalidFormat("MIRAX Index.dat: page-chain longer than the file, suspected loop".into())
+        })?;
         for entry in bytes[body_start..body_end].chunks_exact(entry_size) {
             if !visit(decode_entry(entry)) {
                 return Ok(());
             }
         }
         page_offset = next;
-        visited += 1;
-        // Defensive: cap at a sane page-walk depth so a malformed
-        // file doesn't loop forever.
-        if visited > 1_000_000 {
-            return Err(Error::InvalidFormat(
-                "MIRAX Index.dat: page-chain too long, suspected loop".into(),
-            ));
-        }
     }
     Ok(())
-}
-
-/// Every entry of the record whose pages chain from `page_offset`, in order.
-///
-/// # Errors
-///
-/// As [`visit_pages`].
-fn walk_pages<T>(bytes: &[u8], page_offset: usize, entry_size: usize, decode_entry: fn(&[u8]) -> T) -> Result<Vec<T>> {
-    // Count first, so a record of tens of thousands of entries lands in one
-    // allocation. A malformed chain stops the count, and the walk reports it.
-    let (mut total, mut at, mut pages) = (0usize, page_offset, 0usize);
-    while at != 0 && at + 8 <= bytes.len() && pages <= 1_000_000 {
-        total += u32_at(bytes, at)? as usize;
-        at = u32_at(bytes, at + 4)? as usize;
-        pages += 1;
-    }
-    let mut entries = Vec::with_capacity(total.min(bytes.len() / entry_size.max(1)));
-    visit_pages(bytes, page_offset, entry_size, decode_entry, |e| {
-        entries.push(e);
-        true
-    })?;
-    Ok(entries)
 }
 
 fn decode_hier_entry(b: &[u8]) -> HierEntry {
@@ -550,6 +543,48 @@ mod tests {
         let idx = parse(&buf, &m).expect("parse");
         assert_eq!(idx.hier_records[0].head, 0);
         assert_eq!(idx.nonhier_records[0].entries.len(), 0);
+    }
+
+    /// Pages that chain in a circle are walked for as many bytes as the file
+    /// has and no further, whether the circle is one page or several and
+    /// whether they hold entries.
+    #[test]
+    fn a_chain_that_loops_is_left_once_it_is_longer_than_the_file() {
+        for (next, count) in [(128u32, 2u32), (200, 2), (128, 0)] {
+            let mut bytes = build_synthetic_index();
+            bytes[128..132].copy_from_slice(&count.to_le_bytes());
+            bytes[132..136].copy_from_slice(&next.to_le_bytes());
+            // The page at 200, read as one of hier entries, has one of them.
+            bytes[204..208].copy_from_slice(&128u32.to_le_bytes());
+            let mut seen = 0;
+            let why = visit_hier_entries(&bytes, 128, |_| {
+                seen += 1;
+                true
+            });
+            assert!(why.unwrap_err().to_string().contains("loop"), "next {next}, {count} entries");
+            assert!(seen <= bytes.len() / 16, "next {next}, {count} entries: {seen} seen");
+            assert!(hier_entries(&bytes, 128).is_err());
+        }
+    }
+
+    /// Every nonhier record may point at one page, and the entries read for
+    /// all of them are no more than the file has room for.
+    #[test]
+    fn records_that_share_a_page_are_refused_past_the_length_of_the_file() {
+        let mut m = synth_manifest_with_one_hier_one_nonhier();
+        let layer = &mut m.hierarchical.nonhier_layers[0];
+        layer.values = vec![layer.values[0].clone(); 6];
+        let mut bytes = build_synthetic_index();
+        // Six records of the one page at 200, of 8 + 2 x 20 of the 256 bytes.
+        for record in 0..6 {
+            bytes[96 + 4 * record..100 + 4 * record].copy_from_slice(&200u32.to_le_bytes());
+        }
+        bytes[200..204].copy_from_slice(&2u32.to_le_bytes());
+        assert!(parse(&bytes, &m).unwrap_err().to_string().contains("loop"));
+        // Fewer take less than the file is long, whoever they share it with.
+        m.hierarchical.nonhier_layers[0].values.truncate(5);
+        let index = parse(&bytes, &m).expect("parse");
+        assert!(index.nonhier_records.iter().all(|r| r.entries.len() == 2 && r.entries[0].offset == 16384));
     }
 
     #[test]

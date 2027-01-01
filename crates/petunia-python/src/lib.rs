@@ -139,8 +139,11 @@ pyo3::create_exception!(
 
 /// Detect the backend a path resolves to, without opening the file.
 ///
-/// The extension and a sniff of the leading bytes decide the format. Every
-/// format petunia reads is covered.
+/// The extension and a sniff of the leading bytes decide the format, and the
+/// metadata of a `.tif` or `.tiff` decides which kind of TIFF it is. Every
+/// format petunia reads is covered. A TIFF whose OME metadata turns out to be
+/// damaged is `"ome-tiff"` here, and `Scan` reads it as a plain TIFF with a
+/// note.
 ///
 /// Parameters
 /// ----------
@@ -505,5 +508,6 @@ pub(crate) fn to_pyerr(e: petunia_core::Error) -> PyErr {
         E::AxisOutOfRange { .. } => AxisOutOfRangeError::new_err(msg),
         E::AxisUnreadable { .. } => AxisUnreadableError::new_err(msg),
         E::InvalidOperation { .. } => InvalidOperationError::new_err(msg),
+        _ => PetuniaError::new_err(msg),
     }
 }

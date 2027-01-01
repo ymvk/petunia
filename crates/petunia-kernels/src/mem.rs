@@ -48,6 +48,34 @@ pub fn zeroed(len: usize) -> Vec<u8> {
     buf
 }
 
+/// A buffer of `len` zeros in ordinary pages, or `None` when there is no room
+/// for them.
+///
+/// It suits a length that a file states, which a damaged one may state as
+/// anything. The memory is asked for once, and memory fresh from the system
+/// takes no room until it is written.
+///
+/// ```
+/// let buf = petunia_kernels::mem::try_zeroed(5 << 20).expect("5 MiB");
+/// assert!(buf.len() == 5 << 20 && buf.iter().all(|&b| b == 0));
+/// assert!(petunia_kernels::mem::try_zeroed(usize::MAX).is_none());
+/// ```
+pub fn try_zeroed(len: usize) -> Option<Vec<u8>> {
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    let layout = std::alloc::Layout::array::<u8>(len).ok()?;
+    // SAFETY: the layout is of `len` bytes, which are more than none.
+    let start = unsafe { std::alloc::alloc_zeroed(layout) };
+    if start.is_null() {
+        return None;
+    }
+    // SAFETY: `start` is what the global allocator gave for the layout of
+    // `len` bytes, which is that of a `Vec<u8>` with room for `len`, and all of
+    // them are zeros.
+    Some(unsafe { Vec::from_raw_parts(start, len, len) })
+}
+
 /// The length from which an allocator hands out memory fresh from the system,
 /// which is zeros already. The common one on Linux may recycle anything
 /// shorter.
@@ -248,6 +276,23 @@ mod tests {
             }
         }
         assert_eq!(filled_on(3, &[], 2), [0; 3]);
+    }
+
+    #[test]
+    fn a_length_there_is_no_room_for_is_none() {
+        for len in [0, 1, 4096, 100_000] {
+            let mut buf = try_zeroed(len).expect("room");
+            assert!(buf.len() == len && buf.iter().all(|&b| b == 0));
+            buf.push(7);
+            assert_eq!(buf.pop(), Some(7));
+        }
+        for len in [isize::MAX as usize + 1, usize::MAX] {
+            assert!(try_zeroed(len).is_none(), "{len}");
+        }
+        // The allocator is asked for this one. Miri ends the program there.
+        if !cfg!(miri) {
+            assert!(try_zeroed(isize::MAX as usize).is_none());
+        }
     }
 
     #[test]

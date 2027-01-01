@@ -6,7 +6,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! Swapping channels 0 and 2 of every pixel, as BGR to RGB.
+//! Swapping channels 0 and 2 of every pixel, as BGR to RGB, and the bytes of
+//! little-endian samples on a big-endian machine.
 //!
 //! The layouts with three or four channels of one- or two-byte samples fit a
 //! whole number of pixels in 48 bytes, so a 48-byte block is one fixed byte
@@ -30,6 +31,28 @@ pub fn swap_rb(buf: &mut [u8], ch: usize, bps: usize) {
         _ => 0,
     };
     portable(&mut buf[done..], ch, bps);
+}
+
+/// Put `samples` of `size` bytes each, which a file stores little-endian, in
+/// the order of the machine, or samples in the order of the machine in the
+/// one such a file stores. Both are the same swap, and no work at all on a
+/// little-endian machine. Bytes after the last whole sample are left as they
+/// are.
+#[inline(always)]
+pub fn little_endian(samples: &mut [u8], size: usize) {
+    if cfg!(target_endian = "big") {
+        reverse_each(samples, size);
+    }
+}
+
+/// Reverse the bytes of every `size`-byte sample.
+fn reverse_each(samples: &mut [u8], size: usize) {
+    match size {
+        0 | 1 => {}
+        2 => samples.as_chunks_mut::<2>().0.iter_mut().for_each(|s| s.reverse()),
+        4 => samples.as_chunks_mut::<4>().0.iter_mut().for_each(|s| s.reverse()),
+        _ => samples.chunks_exact_mut(size).for_each(<[u8]>::reverse),
+    }
 }
 
 /// The block form, then a per-pixel walk for what is left.
@@ -300,6 +323,41 @@ mod tests {
                 (s >> 32) as u8
             })
             .collect()
+    }
+
+    /// Samples stored little-endian are read as the numbers they stand for,
+    /// whatever the order of the machine, and go back to what was stored.
+    #[test]
+    fn little_endian_samples_become_those_of_the_machine() {
+        let stored = bytes(99, 8 * 5 + 1);
+        let mut two = stored.clone();
+        little_endian(&mut two, 2);
+        for (got, want) in two.as_chunks::<2>().0.iter().zip(stored.as_chunks::<2>().0) {
+            assert_eq!(u16::from_ne_bytes(*got), u16::from_le_bytes(*want));
+        }
+        let mut four = stored.clone();
+        little_endian(&mut four, 4);
+        for (got, want) in four.as_chunks::<4>().0.iter().zip(stored.as_chunks::<4>().0) {
+            assert_eq!(u32::from_ne_bytes(*got), u32::from_le_bytes(*want));
+        }
+        let mut eight = stored.clone();
+        little_endian(&mut eight, 8);
+        for (got, want) in eight.as_chunks::<8>().0.iter().zip(stored.as_chunks::<8>().0) {
+            assert_eq!(u64::from_ne_bytes(*got), u64::from_le_bytes(*want));
+        }
+        for (size, mut samples) in [(2, two), (4, four), (8, eight)] {
+            little_endian(&mut samples, size);
+            assert_eq!(samples, stored, "samples of {size} bytes");
+        }
+        // The swap itself, on a machine of either order.
+        let mut samples = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+        reverse_each(&mut samples, 2);
+        assert_eq!(samples, [2, 1, 4, 3, 6, 5, 8, 7, 9]);
+        reverse_each(&mut samples, 2);
+        reverse_each(&mut samples, 4);
+        assert_eq!(samples, [4, 3, 2, 1, 8, 7, 6, 5, 9]);
+        reverse_each(&mut samples, 1);
+        assert_eq!(samples, [4, 3, 2, 1, 8, 7, 6, 5, 9]);
     }
 
     #[test]

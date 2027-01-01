@@ -133,19 +133,6 @@ const fn zc_ctx(class: usize, h: u32, v: u32, d: u32) -> u8 {
     }
 }
 
-/// Output of the Tier-1 decoder for one code-block.
-#[derive(Debug, Clone)]
-pub struct CodeblockOutput {
-    /// Row-major sample grid, length `width * height`.
-    pub coeffs: Vec<i32>,
-    pub width: usize,
-    pub height: usize,
-    /// The bit-plane and type of the last coding pass run (0 significance
-    /// propagation, 1 refinement, 2 cleanup), or `None` when no pass ran.
-    /// [`reconstruct`] needs it to know how far each magnitude was decoded.
-    pub last_pass: Option<(u32, u32)>,
-}
-
 /// Place each decoded coefficient of a block at the middle of the interval
 /// its decoded bit-planes leave open (ISO/IEC 15444-1 E.1.1.2), after undoing
 /// a MAXSHIFT region-of-interest scale (Annex H).
@@ -163,6 +150,7 @@ pub struct CodeblockOutput {
 /// middle, as the irreversible path wants. Otherwise it stays in whole steps,
 /// `m + 2^(p-1)`, and a magnitude decoded to its last plane is exact, as a
 /// reversible transform needs. `coeffs` carry the sign, and zeros stay zero.
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))] // see the crate root
 pub fn reconstruct(coeffs: &mut [i32], last_pass: Option<(u32, u32)>, roishift: u32, half_steps: bool) {
     let Some((plane, passtype)) = last_pass else {
         return;
@@ -235,11 +223,22 @@ impl Middle {
     }
 }
 
-/// [`decode_codeblock_segmented_with_scratch`], with the coefficients at the
-/// middle of their decoded intervals as [`reconstruct`] places them, written
-/// in the same pass that emits them.
+/// Decode one code-block, whose byte stream `segments` holds split where the
+/// coder ends and starts again (one segment in the default style; the LAZY,
+/// TERMALL and PTERM styles give each of theirs its own terminated MQ or RAW
+/// stream).
+///
+/// - `width` and `height` are dimensions in samples.
+/// - `subband` is the orientation class for ZC context selection.
+/// - `max_bit_planes` is the number of guard and magnitude bits of the subband
+///   (Annex A.6.1) less the zero bit-planes the packet header gives.
+/// - `scratch` keeps its buffers from block to block.
+///
+/// The coefficients come row by row, at the middle of their decoded intervals
+/// as [`reconstruct`] places them, written in the same pass that emits them.
 #[allow(clippy::too_many_arguments)]
 #[multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+lzcnt+popcnt"))]
+#[inline(never)] // see the crate root
 pub fn decode_codeblock_reconstructed(
     segments: &[SegmentIn],
     width: usize,
@@ -275,6 +274,7 @@ pub fn decode_codeblock_reconstructed(
 /// without allocating a per-code-block `Vec<i32>` or copying zero samples.
 #[allow(clippy::too_many_arguments)]
 #[multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+lzcnt+popcnt"))]
+#[inline(never)] // see the crate root
 pub(crate) fn decode_codeblock_into_band(
     segments: &[SegmentIn],
     width: usize,
@@ -330,114 +330,16 @@ pub(crate) fn decode_codeblock_into_band(
 /// Code-block style bits from `COD.code_block_style`.
 pub const CBLKSTY_LAZY: u32 = 0x01;     // arithmetic bypass
 pub const CBLKSTY_RESET: u32 = 0x02;    // reset MQ contexts between passes
-pub const CBLKSTY_TERMALL: u32 = 0x04;  // new segment per pass
 pub const CBLKSTY_VSC: u32 = 0x08;      // vertical-causal context
-pub const CBLKSTY_PTERM: u32 = 0x10;    // predictable termination
 pub const CBLKSTY_SEGSYM: u32 = 0x20;   // segmentation symbols after each CU
 
-/// Decode one code-block.
-///
-/// - `data` is the MQ-coded byte stream for the block, the concatenation of
-///   all coding passes included in the packets that contributed to
-///   this block).
-/// - `width` and `height` are dimensions in samples, at most 64 x 64.
-/// - `subband` is the orientation class for ZC context selection.
-/// - `total_passes` is the number of coding passes transmitted.
-/// - `max_bit_planes` - `Mb - 1 - zero_bit_planes` where `Mb` is
-///   the number of guard + magnitude bits for this subband (see
-///   Annex A.6.1). Callers typically supply `Mb - 1` minus the zero
-///   bit-planes derived from packet headers.
-pub fn decode_codeblock(
-    data: &[u8],
-    width: usize,
-    height: usize,
-    subband: Subband,
-    total_passes: u32,
-    max_bit_planes: u32,
-) -> Result<CodeblockOutput> {
-    decode_codeblock_with_style(data, width, height, subband, total_passes, max_bit_planes, 0)
-}
-
-pub fn decode_codeblock_with_style(
-    data: &[u8],
-    width: usize,
-    height: usize,
-    subband: Subband,
-    total_passes: u32,
-    max_bit_planes: u32,
-    cblksty: u32,
-) -> Result<CodeblockOutput> {
-    let mut scratch = TileScratch::new();
-    let mut dec = StripeDecoder::new_from_scratch(
-        data, width, height, subband, cblksty, &mut scratch,
-    );
-    let last_pass = dec.run(total_passes, max_bit_planes)?;
-    Ok(CodeblockOutput {
-        coeffs: dec.emit_returning_scratch(&mut scratch),
-        width,
-        height,
-        last_pass,
-    })
-}
-
-/// One input segment for `decode_codeblock_segmented`.
+/// One input segment of a code-block.
 ///
 /// The decoder reinitialises its MQ or RAW state machine at each segment
 /// boundary; sample state and magnitudes carry across segments.
 pub struct SegmentIn<'a> {
     pub bytes: &'a [u8],
     pub passes: u32,
-    pub is_raw: bool,
-}
-
-/// Decode a codeblock whose byte stream has been pre-split into segments
-/// (needed for LAZY / TERMALL / PTERM code-block styles where each segment uses
-/// its own terminated MQ / RAW stream).
-///
-/// For default style, callers can instead call the simpler
-/// `decode_codeblock_with_style`. It allocates its own scratch, so a
-/// performance-sensitive caller should use
-/// `decode_codeblock_segmented_with_scratch` to reuse buffers across blocks.
-pub fn decode_codeblock_segmented(
-    segments: &[SegmentIn],
-    width: usize,
-    height: usize,
-    subband: Subband,
-    max_bit_planes: u32,
-    cblksty: u32,
-) -> Result<CodeblockOutput> {
-    let mut scratch = TileScratch::new();
-    decode_codeblock_segmented_with_scratch(
-        segments, width, height, subband, max_bit_planes, cblksty, &mut scratch,
-    )
-}
-
-/// Decode a codeblock using caller-provided scratch buffers.
-///
-/// The `TileScratch` should be carried across every codeblock of a tile (or the
-/// whole decode) so its allocations are reused, and each
-/// codeblock then pays only a `clear()` + `resize()` rather than a fresh
-/// allocation + zero-init.
-pub fn decode_codeblock_segmented_with_scratch(
-    segments: &[SegmentIn],
-    width: usize,
-    height: usize,
-    subband: Subband,
-    max_bit_planes: u32,
-    cblksty: u32,
-    scratch: &mut TileScratch,
-) -> Result<CodeblockOutput> {
-    let mut dec = StripeDecoder::new_from_scratch(
-        &[], width, height, subband, cblksty, scratch,
-    );
-    let last_pass = dec.run_segments(segments, max_bit_planes)?;
-    let coeffs = dec.emit_returning_scratch(scratch);
-    Ok(CodeblockOutput {
-        coeffs,
-        width,
-        height,
-        last_pass,
-    })
 }
 
 /// Reusable per-tile scratch buffers for the Tier-1 decoder.
@@ -448,10 +350,9 @@ pub fn decode_codeblock_segmented_with_scratch(
 /// `clear()` + `resize()`.
 ///
 /// Construct once per decode call (or per tile) and pass down to
-/// `decode_codeblock_segmented_with_scratch`. Default-constructed
-/// scratch has zero-capacity vectors; the first block's `resize()`
-/// grows them, and subsequent blocks reuse that capacity
-/// unless they're larger.
+/// [`decode_codeblock_reconstructed`]. A new one has zero-capacity vectors;
+/// the first block's `resize()` grows them, and subsequent blocks reuse that
+/// capacity unless they're larger.
 pub struct TileScratch {
     cols: Vec<u64>,
     mag: Vec<u32>,
@@ -861,6 +762,7 @@ impl<'a> StripeDecoder<'a> {
     /// insignificant. Clears the columns' [`col::CODED`] flags for the next
     /// bit-plane.
     #[allow(unsafe_code)]
+    #[cfg_attr(not(target_arch = "x86_64"), inline(never))] // see the crate root
     fn cleanup_pass(&mut self, plane: u32) {
         self.assert_grid();
         let one = 1u32 << plane;
@@ -948,6 +850,7 @@ impl<'a> StripeDecoder<'a> {
 
     /// Run one pass, where `passtype` 0 is significance propagation, 1
     /// refinement and 2 cleanup.
+    #[cfg_attr(not(target_arch = "x86_64"), inline(never))] // see the crate root
     fn pass(&mut self, passtype: u32, plane: u32) {
         match (passtype, self.is_raw) {
             (0, false) => self.sig_prop_pass::<false>(plane),
@@ -1018,44 +921,6 @@ impl<'a> StripeDecoder<'a> {
             }
         }
 
-        Ok(last)
-    }
-
-    /// Run the transmitted coding passes, starting with the cleanup
-    /// pass of the top-most coded bit-plane and cycling SP -> MR ->
-    /// CU per successive lower plane. Returns the plane and type of the last
-    /// pass run.
-    fn run(&mut self, total_passes: u32, max_bit_planes: u32) -> Result<Option<(u32, u32)>> {
-        if total_passes == 0 {
-            return Ok(None);
-        }
-        let reset = (self.cblksty & CBLKSTY_RESET) != 0;
-        let mut passes_left = total_passes;
-        let mut bp = max_bit_planes.saturating_sub(1) as i32;
-
-        // First pass is Cleanup on the MSB plane.
-        self.cleanup_pass(bp as u32);
-        let mut last = Some((bp as u32, 2));
-        passes_left -= 1;
-        if reset {
-            self.mq.reset_contexts();
-        }
-        bp -= 1;
-
-        while passes_left > 0 && bp >= 0 {
-            for passtype in 0..3 {
-                if passes_left == 0 {
-                    break;
-                }
-                self.pass(passtype, bp as u32);
-                last = Some((bp as u32, passtype));
-                passes_left -= 1;
-                if reset {
-                    self.mq.reset_contexts();
-                }
-            }
-            bp -= 1;
-        }
         Ok(last)
     }
 
@@ -1173,12 +1038,65 @@ mod tests {
         assert_eq!(v, [0, 0]);
     }
 
+    /// A block whose passes all come from one stream.
+    fn of_one_stream(data: &[u8], w: usize, h: usize, subband: Subband, passes: u32, max_bit_planes: u32, cblksty: u32) -> Vec<i32> {
+        let mut scratch = TileScratch::new();
+        let mut dec = StripeDecoder::new_from_scratch(data, w, h, subband, cblksty, &mut scratch);
+        dec.run(passes, max_bit_planes).unwrap();
+        dec.emit_returning_scratch(&mut scratch)
+    }
+
+    /// A block of several segments, its coefficients as the passes leave them.
+    fn of_segments(segments: &[SegmentIn], w: usize, h: usize, subband: Subband, max_bit_planes: u32, cblksty: u32, scratch: &mut TileScratch) -> Vec<i32> {
+        let mut dec = StripeDecoder::new_from_scratch(&[], w, h, subband, cblksty, scratch);
+        dec.run_segments(segments, max_bit_planes).unwrap();
+        dec.emit_returning_scratch(scratch)
+    }
+
     /// A block decoder over no data, for probing contexts.
     fn probe(w: usize, h: usize, subband: Subband, cblksty: u32) -> StripeDecoder<'static> {
         StripeDecoder::new_from_scratch(&[], w, h, subband, cblksty, &mut TileScratch::new())
     }
 
     impl StripeDecoder<'_> {
+        /// Run the transmitted coding passes, starting with the cleanup
+        /// pass of the top-most coded bit-plane and cycling SP -> MR ->
+        /// CU per successive lower plane. Returns the plane and type of the last
+        /// pass run.
+        fn run(&mut self, total_passes: u32, max_bit_planes: u32) -> Result<Option<(u32, u32)>> {
+            if total_passes == 0 {
+                return Ok(None);
+            }
+            let reset = (self.cblksty & CBLKSTY_RESET) != 0;
+            let mut passes_left = total_passes;
+            let mut bp = max_bit_planes.saturating_sub(1) as i32;
+
+            // First pass is Cleanup on the MSB plane.
+            self.cleanup_pass(bp as u32);
+            let mut last = Some((bp as u32, 2));
+            passes_left -= 1;
+            if reset {
+                self.mq.reset_contexts();
+            }
+            bp -= 1;
+
+            while passes_left > 0 && bp >= 0 {
+                for passtype in 0..3 {
+                    if passes_left == 0 {
+                        break;
+                    }
+                    self.pass(passtype, bp as u32);
+                    last = Some((bp as u32, passtype));
+                    passes_left -= 1;
+                    if reset {
+                        self.mq.reset_contexts();
+                    }
+                }
+                bp -= 1;
+            }
+            Ok(last)
+        }
+
         /// The word index and stripe row of sample `(x, y)`.
         fn at(&self, x: usize, y: usize) -> (usize, usize) {
             ((y / 4 + 1) * self.stride + x + 1, y % 4)
@@ -1281,8 +1199,10 @@ mod tests {
 
     #[test]
     fn decode_zero_passes_yields_empty_coeffs() {
-        let out = decode_codeblock(&[], 4, 4, Subband::LL, 0, 4).unwrap();
-        assert!(out.coeffs.iter().all(|&v| v == 0));
+        let out = of_one_stream(&[], 4, 4, Subband::LL, 0, 4, 0);
+        assert_eq!(out, [0; 16]);
+        let out = decode_codeblock_reconstructed(&[], 4, 4, Subband::LL, 4, 0, 0, true, &mut TileScratch::new()).unwrap();
+        assert_eq!(out, [0; 16]);
     }
 
     /// SplitMix64, enough to draw block shapes, styles and byte streams.
@@ -1351,18 +1271,14 @@ mod tests {
             }
             let segments: Vec<SegmentIn> = cuts
                 .iter()
-                .map(|&(a, b, passes)| SegmentIn { bytes: &bytes[a..b], passes, is_raw: false })
+                .map(|&(a, b, passes)| SegmentIn { bytes: &bytes[a..b], passes })
                 .collect();
-            let segmented = decode_codeblock_segmented_with_scratch(
-                &segments, w, h, subband, mb, cblksty, &mut scratch,
-            )
-            .unwrap()
-            .coeffs;
+            let segmented = of_segments(&segments, w, h, subband, mb, cblksty, &mut scratch);
             let one = &bytes[..cuts[0].1];
-            let whole = decode_codeblock_with_style(one, w, h, subband, total, mb, cblksty).unwrap();
+            let whole = of_one_stream(one, w, h, subband, total, mb, cblksty);
             nonzero += segmented.iter().filter(|&&v| v != 0).count();
             negative += segmented.iter().filter(|&&v| v < 0).count();
-            digest = fold(fold(digest, &segmented), &whole.coeffs);
+            digest = fold(fold(digest, &segmented), &whole);
         }
         (digest, nonzero, negative)
     }
@@ -1378,10 +1294,7 @@ mod tests {
         let data = [
             0xC0, 0x04, 0x23, 0xAA, 0x55, 0xFF, 0x7F, 0x00, 0x12, 0x34,
         ];
-        let out = decode_codeblock(&data, 4, 4, Subband::HL, 3, 4).unwrap();
-        assert_eq!(out.coeffs.len(), 16);
-        assert_eq!(out.width, 4);
-        assert_eq!(out.height, 4);
+        assert_eq!(of_one_stream(&data, 4, 4, Subband::HL, 3, 4, 0).len(), 16);
     }
 }
 }

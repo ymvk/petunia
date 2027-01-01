@@ -47,6 +47,7 @@ pub enum Target {
 
 /// The level to read and the residual rescale needed to hit a [`Target`].
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct Resolution {
     /// Pyramid level to decode from.
     pub level: usize,
@@ -105,6 +106,7 @@ impl Resolution {
 
 /// One level's geometry, which is all [`resolve_levels`] needs.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct LevelGeometry {
     pub width: u32,
     pub height: u32,

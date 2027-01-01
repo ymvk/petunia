@@ -25,6 +25,7 @@ use super::parse::{extract_bare_array_v2, extract_multiscales_from_root};
 /// would mean walking the root twice and would let a caller forget the second
 /// walk.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct StoreContents {
     pub images: Vec<Multiscale>,
     pub labels: Vec<LabelledImage>,
@@ -82,12 +83,8 @@ pub fn load_from_store(root: &Path) -> Result<StoreContents> {
         // Common pitfall worth keeping ahead of the structural reason: a URL
         // passed to the local-FS API becomes a relative path whose every key
         // is missing, so "no zarr.json at the root" is true and useless.
-        let root_str = root.to_string_lossy();
-        if root_str.contains("://") {
-            return Error::InvalidFormat(format!(
-                "{root:?} looks like a URL - use `Scan::open_remote(url)` \
-                 (built with `--features remote`) instead of `Scan::open(path)`"
-            ));
+        if super::names_a_url(&root.to_string_lossy()) {
+            return super::url_for_a_path(root);
         }
         Error::InvalidFormat(format!("no NGFF multiscales metadata under {root:?}: {why}"))
     })
@@ -292,6 +289,7 @@ fn ome_series_paths(fetch: &mut dyn FnMut(&str) -> Option<Vec<u8>>) -> Option<Ve
 /// "how many images does this file have" answer depend on whether someone had
 /// run a segmentation.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct LabelledImage {
     /// Store-relative path of the label group, e.g. `"labels/0"`.
     pub path: String,

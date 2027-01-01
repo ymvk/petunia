@@ -87,6 +87,9 @@ pub struct Acquisition {
 }
 
 /// The plate to author.
+///
+/// A minor version may add a field, so end a literal with
+/// `..Default::default()`.
 #[derive(Default)]
 pub struct PlateSpec<'a> {
     pub name: Option<String>,

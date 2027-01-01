@@ -91,6 +91,7 @@ enum Root {
 /// They work in the process that built them. In a child forked from it their
 /// requests are never answered, so a child builds its own.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct ObjectAccess {
     /// Handle for synchronous reads.
     ///
@@ -109,9 +110,10 @@ pub struct ObjectAccess {
 ///
 /// [`Error::InvalidFormat`] for an unparseable URL, one whose path has no
 /// final segment or one with a query its scheme has no use for,
-/// [`Error::UnsupportedFormat`] for an unknown scheme, and
+/// [`Error::UnsupportedFormat`] for an unknown scheme,
 /// [`Error::InvalidOperation`] for an S3 access key without its secret key, or
-/// on macOS for an encrypted scheme in a forked process.
+/// on macOS for an encrypted scheme in a forked process, and [`Error::Io`] for
+/// a `file` URL in a folder that is not there, which is not made.
 pub fn object_operator(url: &str) -> Result<ObjectAccess> {
     object_operator_with(url, &RemoteOptions::default())
 }
@@ -126,14 +128,12 @@ pub fn object_operator_with(url: &str, opts: &RemoteOptions) -> Result<ObjectAcc
     // Decoded for the same reason the root is: the key goes to OpenDAL, which
     // encodes it again. A slide called `a b.svs` is `a%20b.svs` in the URL and
     // must be handed over as `a b.svs`.
-    let key = match decoded_path(&parsed).rsplit_once('/') {
-        Some((_, name)) if !name.is_empty() => name.to_string(),
-        _ => {
-            return Err(Error::InvalidFormat(format!(
-                "URL {:?} does not name an object (no final path segment)",
-                shown(url)
-            )));
-        }
+    let path = decoded_path(&parsed);
+    let Some(key) = object_name(&path, cfg!(windows) && parsed.scheme() == "file") else {
+        return Err(Error::InvalidFormat(format!(
+            "URL {:?} does not name an object (no final path segment)",
+            shown(url)
+        )));
     };
     // Before the runtime, which a process that may not open the URL would
     // start for nothing.
@@ -146,8 +146,18 @@ pub fn object_operator_with(url: &str, opts: &RemoteOptions) -> Result<ObjectAcc
     Ok(ObjectAccess {
         blocking,
         asynchronous,
-        key,
+        key: key.to_string(),
     })
+}
+
+/// The object's own name, which is the last part of its URL's decoded `path`.
+///
+/// `backslash_separates` is set for a file on Windows, where the folder that
+/// is opened ends at a `\` too, and one written `%5C` in the URL is still in
+/// `path`.
+fn object_name(path: &str, backslash_separates: bool) -> Option<&str> {
+    let before = path.rfind(|c| c == '/' || (backslash_separates && c == '\\'))?;
+    Some(&path[before + 1..]).filter(|name| !name.is_empty())
 }
 
 /// The runtime the blocking handles of this process park on, for callers that need to spawn
@@ -165,7 +175,8 @@ pub fn runtime_handle() -> tokio::runtime::Handle {
 ///
 /// [`Error::InvalidFormat`] for an unparseable URL or one with a query its
 /// scheme has no use for, [`Error::UnsupportedFormat`] for an unknown scheme,
-/// and [`Error::InvalidOperation`] as [`object_operator`] has it.
+/// [`Error::InvalidOperation`] as [`object_operator`] has it, and
+/// [`Error::Io`] for a `file` URL whose folder is not there, which is not made.
 pub fn directory_operator(url: &str) -> Result<blocking::Operator> {
     directory_operator_with(url, &RemoteOptions::default())
 }
@@ -575,7 +586,16 @@ fn build_fs(url: &Url, root: Root) -> Result<Operator> {
         Root::Dir => path.as_path(),
         Root::Parent => path.parent().unwrap_or(&path),
     };
-    let builder = opendal::services::Fs::default().root(&dir.to_string_lossy());
+    // The storage layer takes the root as text and makes the folder when it is
+    // not there, so a name that is no text would become another folder, and an
+    // open of a missing file would leave the folders of its path behind.
+    let Some(name) = dir.to_str() else {
+        return Err(Error::InvalidFormat(format!("URL {} names a folder whose name is not UTF-8", shown(url.as_str()))));
+    };
+    if let Err(e) = std::fs::metadata(dir) {
+        return Err(Error::Io(std::io::Error::new(e.kind(), format!("{}: {e}", path.display()))));
+    }
+    let builder = opendal::services::Fs::default().root(name);
     Ok(Operator::new(builder).map_err(opendal_err)?.finish())
 }
 
@@ -1279,12 +1299,109 @@ mod tests {
             .to_string()
     }
 
-    /// The `fs` service creates its root at build time, so this points at a
-    /// directory that exists rather than inventing one.
     #[test]
     fn object_operator_splits_url_into_root_and_key() {
         let access = object_operator(&temp_file_url("a.svs")).expect("build");
         assert_eq!(access.key, "a.svs");
+    }
+
+    /// A folder of this test alone, new and empty.
+    fn empty_folder(name: &str) -> std::path::PathBuf {
+        let folder = std::env::temp_dir().join(format!("petunia-remote-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir(&folder).expect("the folder is new");
+        folder
+    }
+
+    fn file_url(path: &std::path::Path) -> String {
+        Url::from_file_path(path).expect("the path is absolute").to_string()
+    }
+
+    /// The path a missing file error names, once its kind has been checked.
+    fn told_missing(error: Error) -> String {
+        match error {
+            Error::Io(e) if e.kind() == std::io::ErrorKind::NotFound => e.to_string(),
+            e => panic!("not a missing file: {e:?}"),
+        }
+    }
+
+    /// The storage layer makes the folder it is rooted at when there is none,
+    /// and an open is a read.
+    #[test]
+    fn a_missing_folder_is_not_made_by_an_open() {
+        let folder = empty_folder("missing");
+        let slide = folder.join("a").join("b c").join("d.svs");
+        let error = told_missing(object_operator(&file_url(&slide)).expect_err("no folder"));
+        assert!(error.contains(slide.to_str().unwrap()), "{error}");
+        for store in [folder.join("x.zarr"), folder.join("a").join("x.zarr")] {
+            let error = told_missing(directory_operator(&file_url(&store)).expect_err("no folder"));
+            assert!(error.contains(store.to_str().unwrap()), "{error}");
+        }
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0, "an open made a folder");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// The folder is found under any name it may have, and what is written
+    /// below it makes the folders it lies in.
+    #[test]
+    fn a_folder_that_is_there_opens_under_every_name() {
+        let folder = empty_folder("there");
+        let odd = folder.join("a (b) %41 \u{e9}");
+        std::fs::create_dir(&odd).unwrap();
+        std::fs::write(odd.join("s.svs"), b"slide").unwrap();
+        let mut stores = vec![file_url(&odd), format!("{}/", file_url(&odd))];
+        #[cfg(unix)]
+        {
+            let link = folder.join("link");
+            std::os::unix::fs::symlink(&odd, &link).unwrap();
+            stores.push(file_url(&link));
+        }
+        for url in &stores {
+            let store = directory_operator(url).unwrap_or_else(|e| panic!("{url}: {e}"));
+            assert_eq!(store.read("s.svs").unwrap().to_vec(), b"slide", "{url}");
+            let object = object_operator(&format!("{}/s.svs", url.trim_end_matches('/'))).unwrap();
+            assert_eq!(object.blocking.read(&object.key).unwrap().to_vec(), b"slide", "{url}");
+            store.write("new/deep/chunk", "x").unwrap();
+            assert_eq!(std::fs::read(odd.join("new").join("deep").join("chunk")).unwrap(), b"x");
+            std::fs::remove_dir_all(odd.join("new")).unwrap();
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// A link to a folder that is gone leads nowhere, and the folder it led to
+    /// stays gone.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_missing_folder_is_a_missing_folder() {
+        let folder = empty_folder("dangling");
+        let link = folder.join("link");
+        std::os::unix::fs::symlink(folder.join("gone"), &link).unwrap();
+        told_missing(directory_operator(&file_url(&link)).expect_err("a link to nothing"));
+        told_missing(object_operator(&file_url(&link.join("a.svs"))).expect_err("a link to nothing"));
+        assert!(!folder.join("gone").exists());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// The parent of a file at the top of the file system is `/` itself.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_at_the_top_of_the_file_system_has_a_folder() {
+        let access = object_operator("file:///no-such-slide.svs").expect("the folder is `/`");
+        assert_eq!(access.key, "no-such-slide.svs");
+        let error = access.blocking.stat(&access.key).expect_err("no such file");
+        assert_eq!(error.kind(), opendal::ErrorKind::NotFound);
+    }
+
+    /// A folder whose name is not text cannot be handed to the storage layer,
+    /// which would look for another one and make it.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_whose_name_is_not_text_is_refused() {
+        let folder = empty_folder("bytes");
+        let url = format!("{}/%FF/a.svs", file_url(&folder));
+        assert!(matches!(object_operator(&url), Err(Error::InvalidFormat(_))));
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0, "an open made a folder");
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     /// The root is the native directory, drive letter and all on Windows,
@@ -1333,6 +1450,23 @@ mod tests {
         assert!(url.ends_with("/a%20slide%20(1).svs"), "{url}");
         let access = object_operator(&url).expect("build");
         assert_eq!(access.key, "a slide (1).svs");
+    }
+
+    /// The name of a file on Windows ends the path at either separator, and a
+    /// `\` in any other name is a character of it.
+    #[test]
+    fn an_object_name_is_the_last_part_of_the_path() {
+        for (path, unix, windows) in [
+            ("/C:/slides/a.svs", Some("a.svs"), Some("a.svs")),
+            ("/C:/slides\\a.svs", Some("slides\\a.svs"), Some("a.svs")),
+            ("/C:\\slides\\a.svs", Some("C:\\slides\\a.svs"), Some("a.svs")),
+            ("/slides/a\\", Some("a\\"), None),
+            ("/slides/", None, None),
+            ("", None, None),
+        ] {
+            assert_eq!(object_name(path, false), unix, "{path}");
+            assert_eq!(object_name(path, true), windows, "{path} on Windows");
+        }
     }
 
     #[test]

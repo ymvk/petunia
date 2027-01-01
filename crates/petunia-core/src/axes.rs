@@ -80,6 +80,7 @@ impl AxisRead {
 
 /// Size of one non-spatial axis together with how much of it reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct AxisExtent {
     pub size: u32,
     pub readable: AxisRead,

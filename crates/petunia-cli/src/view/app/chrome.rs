@@ -602,22 +602,8 @@ pub(super) fn draw_controls(ui: &mut egui::Ui, state: &mut SlideState) -> bool {
 
 /// The name an in-flight open carries before there is a `ViewSlide` to ask.
 ///
-/// The same rule as [`ViewSlide::label`], taking the last path segment with the
-/// scheme stripped for a URL, so a tab does not rename itself the moment it
-/// finishes loading.
+/// The same rule as [`ViewSlide::label`], so a tab does not rename itself the
+/// moment it finishes loading.
 pub(super) fn loading_label(input: &str) -> String {
-    let trimmed = input.trim_end_matches('/').trim_end_matches('\\');
-    let after_scheme = trimmed
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or(trimmed);
-    let last = after_scheme
-        .rsplit(['/', std::path::MAIN_SEPARATOR])
-        .next()
-        .unwrap_or(after_scheme);
-    if last.is_empty() {
-        input.to_string()
-    } else {
-        last.to_string()
-    }
+    super::super::slide::short_name(input, cfg!(windows)).to_string()
 }

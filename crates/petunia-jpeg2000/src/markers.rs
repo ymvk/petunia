@@ -30,8 +30,6 @@ pub const PLM: u16 = 0xFF57; // Packet length, main header
 pub const PLT: u16 = 0xFF58; // Packet length, tile-part header
 pub const PPM: u16 = 0xFF60; // Packed packet headers, main
 pub const PPT: u16 = 0xFF61; // Packed packet headers, tile-part
-pub const SOP: u16 = 0xFF91; // Start of packet
-pub const EPH: u16 = 0xFF92; // End of packet header
 pub const CRG: u16 = 0xFF63; // Component registration
 pub const COM: u16 = 0xFF64; // Comment
 

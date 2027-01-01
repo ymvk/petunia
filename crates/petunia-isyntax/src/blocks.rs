@@ -1305,7 +1305,7 @@ mod tests {
         // Of a real slide, they are counted as before: test_001's.
         let real = SlotLayout::new(38912, 74752, 7, 3);
         assert_eq!((real.grid_w, real.grid_h), (2, 3));
-        assert_eq!(real.per_component(), 6 * (4f64.powi(8) as usize - 1) / 3 + 6);
+        assert_eq!(real.per_component(), 6 * (4usize.pow(8) - 1) / 3 + 6);
         assert_eq!(real.slot(2, 7, true, 1, 2), Some(real.total() - 1));
     }
 

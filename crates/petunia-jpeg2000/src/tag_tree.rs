@@ -25,53 +25,30 @@
 //! depth.
 
 x86_v3_items! {
-use smallvec::SmallVec;
-
 use crate::bit_reader::BitReader;
 use crate::error::Result;
+use crate::sparse::Sparse;
 
 /// Bit 31 of a node entry marks that its true value has been decoded.
 const COMPLETED: u32 = 1 << 31;
 const VALUE_MASK: u32 = !COMPLETED;
 
-/// Maximum tree depth supported inline (16 levels covers up to 32768 x 32768
-/// code-blocks in one precinct).
 const MAX_DEPTH: usize = 16;
 
-/// An empty tree with no nodes, which allocates nothing; a placeholder while
-/// a real tree is moved out.
-pub struct TagTree {
-    /// Node values of every level in one buffer, root level first, each level
-    /// row-major. Bit 31 is the completion flag; bits 0..31 hold the value.
-    nodes: SmallVec<[u32; 16]>,
-    /// `(offset into nodes, width)` of each level, root (1 node) first and
+/// Where the levels of a tag tree lie in its nodes, the same for every tree of
+/// one size.
+#[derive(Clone, Copy)]
+pub(crate) struct Levels {
+    /// `(offset into the nodes, width)` of each level, root (1 node) first and
     /// leaves (`leaf_w x leaf_h` nodes) last. Only `0..depth` are valid.
-    levels: [(usize, u32); MAX_DEPTH],
-    depth: u8,
-    leaf_w: u32,
-    leaf_h: u32,
+    at: [(u32, u32); MAX_DEPTH],
+    depth: usize,
+    /// The nodes of all levels.
+    nodes: usize,
 }
 
-impl Default for TagTree {
-    fn default() -> Self {
-        Self {
-            nodes: SmallVec::new(),
-            levels: [(0, 0); MAX_DEPTH],
-            depth: 0,
-            leaf_w: 0,
-            leaf_h: 0,
-        }
-    }
-}
-
-impl TagTree {
-    /// Whether this is the empty tree of [`TagTree::default`], which stands
-    /// in a precinct until a packet has data for it.
-    pub(crate) fn is_unbuilt(&self) -> bool {
-        self.depth == 0
-    }
-
-    pub fn new(leaf_w: u32, leaf_h: u32) -> Self {
+impl Levels {
+    pub(crate) fn of(leaf_w: u32, leaf_h: u32) -> Self {
         // Level sizes leaves first, then flipped so index 0 is the root.
         let mut dims = [(0u32, 0u32); MAX_DEPTH];
         let mut depth = 0usize;
@@ -86,33 +63,43 @@ impl TagTree {
             w = w.div_ceil(2);
             h = h.div_ceil(2);
         }
-        let mut levels = [(0usize, 0u32); MAX_DEPTH];
-        let mut total = 0usize;
+        let mut at = [(0u32, 0u32); MAX_DEPTH];
+        let mut total = 0u32;
         for lvl in 0..depth {
             let (lw, lh) = dims[depth - 1 - lvl];
-            levels[lvl] = (total, lw);
-            total += lw as usize * lh as usize;
+            at[lvl] = (total, lw);
+            total += lw * lh;
         }
-        let mut nodes = SmallVec::with_capacity(total);
-        nodes.resize(total, 0);
-        Self {
-            nodes,
-            levels,
-            depth: depth as u8,
-            leaf_w,
-            leaf_h,
-        }
+        Self { at, depth, nodes: total as usize }
+    }
+}
+
+/// A tag tree over a grid of leaves. Its nodes take memory once one near them
+/// has been read.
+pub struct TagTree {
+    /// Node values of every level in one buffer, root level first, each level
+    /// row-major. Bit 31 is the completion flag; bits 0..31 hold the value.
+    nodes: Sparse,
+    leaf_w: u32,
+    leaf_h: u32,
+}
+
+impl TagTree {
+    /// A tree of `leaf_w x leaf_h` leaves, whose levels are `levels`.
+    pub(crate) fn with_levels(levels: &Levels, leaf_w: u32, leaf_h: u32) -> Self {
+        Self { nodes: Sparse::new(levels.nodes), leaf_w, leaf_h }
     }
 
-    /// The value of leaf `(x, y)`: the first `v` for which [`Self::decode`] at `v + 1` says yes when asked with 1, 2 and so
-    /// on, with the same bits read in the same order.
-    pub fn value(&mut self, br: &mut BitReader, x: u32, y: u32) -> Result<u32> {
+    /// The value of leaf `(x, y)` in a tree whose levels are `levels`. It is the
+    /// first `v` for which [`Self::ruled_out`] at `v + 1` says no when asked with
+    /// 1, 2 and so on, with the same bits read in the same order.
+    pub(crate) fn value_in(&mut self, levels: &Levels, br: &mut BitReader, x: u32, y: u32) -> Result<u32> {
         debug_assert!(x < self.leaf_w && y < self.leaf_h);
-        let depth = self.depth as usize;
+        let depth = levels.depth;
         let mut low = 0;
-        for (lvl, &(offset, w)) in self.levels[..depth].iter().enumerate() {
+        for (lvl, &(offset, w)) in levels.at[..depth].iter().enumerate() {
             let shift = depth - 1 - lvl;
-            let node = &mut self.nodes[offset + ((y >> shift) * w + (x >> shift)) as usize];
+            let node = self.nodes.entry((offset + (y >> shift) * w + (x >> shift)) as usize);
             low = (*node & VALUE_MASK).max(low);
             if *node & COMPLETED == 0 {
                 low += br.zeros_before_one()?;
@@ -122,31 +109,34 @@ impl TagTree {
         Ok(low)
     }
 
-    /// Decode the tree for leaf `(x, y)` against threshold `t`.
-    ///
-    /// Returns `true` iff the leaf's value is <= `t - 1` (i.e. `< t`),
-    /// following the spec's "value is less than threshold" interrogation.
-    pub fn decode(
+    /// Ask whether the value of leaf `(x, y)` is below `t`, in a tree whose levels
+    /// are `levels`. `None` when it is. When it is not, how many levels above the
+    /// leaf the node stands that says so. No leaf under that node is below `t`,
+    /// and asking for one reads no bits and changes nothing.
+    #[inline(never)] // see the crate root
+    pub(crate) fn ruled_out(
         &mut self,
+        levels: &Levels,
         br: &mut BitReader,
         x: u32,
         y: u32,
         t: u32,
-    ) -> Result<bool> {
+    ) -> Result<Option<u32>> {
         debug_assert!(x < self.leaf_w);
         debug_assert!(y < self.leaf_h);
-        let depth = self.depth as usize;
+        #[cfg(test)]
+        crate::recycle::ASKED.set(crate::recycle::ASKED.get() + 1);
+        let depth = levels.depth;
         // Walk from root to leaf, coding increments into each node's running
         // value until we either hit the leaf or exceed `t`. The parent value
         // is an inherited lower bound.
         let mut min_val: u32 = 0;
         for lvl in 0..depth {
-            let (offset, w) = self.levels[lvl];
+            let (offset, w) = levels.at[lvl];
             let shift = depth - 1 - lvl;
-            let idx = offset + ((y >> shift) * w + (x >> shift)) as usize;
-            let entry = self.nodes[idx];
-            let mut done = (entry & COMPLETED) != 0;
-            let mut v = (entry & VALUE_MASK).max(min_val);
+            let node = self.nodes.entry((offset + (y >> shift) * w + (x >> shift)) as usize);
+            let mut done = (*node & COMPLETED) != 0;
+            let mut v = (*node & VALUE_MASK).max(min_val);
             while !done && v < t {
                 let bit = br.read_bit()?;
                 if bit == 0 {
@@ -157,13 +147,28 @@ impl TagTree {
                     done = true;
                 }
             }
-            self.nodes[idx] = v | if done { COMPLETED } else { 0 };
+            *node = v | if done { COMPLETED } else { 0 };
             min_val = v;
             if min_val >= t {
-                return Ok(false);
+                return Ok(Some(shift as u32));
             }
         }
-        Ok(true)
+        Ok(None)
+    }
+}
+
+/// The questions the packet header reader's twin puts to a tree, which holds
+/// no levels for it.
+#[cfg(test)]
+impl TagTree {
+    pub(crate) fn new(leaf_w: u32, leaf_h: u32) -> Self {
+        Self::with_levels(&Levels::of(leaf_w, leaf_h), leaf_w, leaf_h)
+    }
+
+    /// Whether the value of leaf `(x, y)` is below `t`, the standard's "value is
+    /// less than threshold".
+    pub(crate) fn decode(&mut self, br: &mut BitReader, x: u32, y: u32, t: u32) -> Result<bool> {
+        Ok(self.ruled_out(&Levels::of(self.leaf_w, self.leaf_h), br, x, y, t)?.is_none())
     }
 }
 
@@ -174,16 +179,16 @@ mod tests {
     #[test]
     fn builds_tree_with_right_levels() {
         // 8x8 leaves -> levels of size 8x8, 4x4, 2x2, 1x1.
-        let tt = TagTree::new(8, 8);
-        assert_eq!(&tt.levels[..tt.depth as usize], &[(0, 1), (1, 2), (5, 4), (21, 8)]);
-        assert_eq!(tt.nodes.len(), 1 + 4 + 16 + 64);
+        let levels = Levels::of(8, 8);
+        assert_eq!(&levels.at[..levels.depth], &[(0, 1), (1, 2), (5, 4), (21, 8)]);
+        assert_eq!(TagTree::new(8, 8).nodes.len(), 1 + 4 + 16 + 64);
     }
 
     #[test]
     fn single_leaf_tree_is_one_level() {
-        let tt = TagTree::new(1, 1);
-        assert_eq!(&tt.levels[..tt.depth as usize], &[(0, 1)]);
-        assert_eq!(tt.nodes.len(), 1);
+        let levels = Levels::of(1, 1);
+        assert_eq!(&levels.at[..levels.depth], &[(0, 1)]);
+        assert_eq!(TagTree::new(1, 1).nodes.len(), 1);
     }
 }
 }

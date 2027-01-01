@@ -57,8 +57,7 @@ use crate::error::{DecodeError, Result};
 use crate::geometry::{self, Orientation};
 use crate::overrides::{TileOverrides, check_supported, scan_tilepart_overrides};
 use crate::packet_walk::{
-    BandState, ComponentState, PackProgEntry, PrecinctBandState, PrecinctState, ResolutionState,
-    decode_all_packets, sub_progressions,
+    BandState, ComponentState, PackProgEntry, PrecinctState, ResolutionState, decode_all_packets, sub_progressions,
 };
 use crate::precinct;
 use crate::quant::StepParams;
@@ -66,12 +65,11 @@ use crate::synthesis::{
     level_shape, reconstruct_irreversible, reconstruct_reversible, reversible_to_last, round_all, step_packed,
     subband_index, tile_is_component, write_back_to_component, write_back_to_component_f32,
 };
-use crate::tag_tree::TagTree;
-use crate::tile_out::{Level, fused_u16, fused_u8, planes_u8, tile_u16, tile_u8, tiles_u16, tiles_u8};
+use crate::tile_out::{Level, fused_u16, fused_u8, grey_or_colour, planes_u8, tile_u16, tile_u8, tiles_u16, tiles_u8};
 use crate::tilepart;
 
 pub(crate) use crate::blocks::{LazyBand, Stripe};
-pub use crate::image::{Image, ImageComponent, TileU16, TileU8, with_threads};
+use crate::image::{Image, ImageComponent, TileU16, TileU8};
 use crate::image::t1_threads;
 
 /// The most samples of one component [`decode`] holds: 2^28, a 16384 x 16384
@@ -466,6 +464,23 @@ fn plain_codestream(bytes: &[u8]) -> Result<Option<&[u8]>> {
     }
 }
 
+/// Refuse, before anything is decoded, a codestream whose components make no
+/// tile. A header counts up to 16384 of them, in as many as 65535 tiles, and
+/// the decode has work for each component of each tile. `plain` is what
+/// [`plain_codestream`] found in `bytes`.
+fn components_fit(bytes: &[u8], plain: Option<&[u8]>) -> Result<()> {
+    let cs = match plain {
+        Some(cs) => cs,
+        None => crate::container::find_codestream(bytes)?,
+    };
+    match codestream::peek_components(cs) {
+        // What is wrong with a SIZ of no components, or with none, the parse
+        // of the header says.
+        None | Some(0) => Ok(()),
+        Some(n) => grey_or_colour(usize::from(n)),
+    }
+}
+
 /// The components a JP2 file's `cdef` puts in its red, green and blue slots,
 /// when that is another order than the codestream's first three and names
 /// only those. An unreadable `cdef` names none.
@@ -521,6 +536,7 @@ fn retry<T>(e: DecodeError, eager: impl FnOnce() -> Result<T>) -> Result<T> {
 /// whether lazy bands were in play.
 fn tile_u8_deferring(bytes: &[u8], lazy: bool, ycc: bool) -> std::result::Result<TileU8, (DecodeError, bool)> {
     let plain = plain_codestream(bytes).map_err(|e| (e, false))?;
+    components_fit(bytes, plain).map_err(|e| (e, false))?;
     if let Some(cs) = by_tiles(plain, lazy)
         && let Some(tile) = tiles_u8(cs)
     {
@@ -581,6 +597,7 @@ pub fn decode_tile_u16(bytes: &[u8]) -> Result<TileU16> {
 /// whether lazy bands were in play.
 fn tile_u16_deferring(bytes: &[u8], lazy: bool) -> std::result::Result<TileU16, (DecodeError, bool)> {
     let plain = plain_codestream(bytes).map_err(|e| (e, false))?;
+    components_fit(bytes, plain).map_err(|e| (e, false))?;
     if let Some(cs) = by_tiles(plain, lazy)
         && let Some(tile) = tiles_u16(cs)
     {
@@ -750,9 +767,13 @@ fn decode_tile<'b>(
         // either. p0_05 exercises both: comp 1 has NL=3 (half the tile
         // default of 6) and comp 3 uses 5-3 reversible while the tile
         // default is 9-7 irreversible.
-        let comp_nl: u32 = comp_coc
-            .map(|c| c.num_decomposition_levels as u32)
-            .unwrap_or(nl);
+        let ctb = geometry::tile_component_box(&header.siz, c_idx, tile_x, tile_y);
+        // A component that subsampling leaves no samples in this tile has none
+        // at any resolution, so one stands for all of them: an image can count
+        // thousands of such components, in each of thousands of tiles.
+        let blank = ctb.width() == 0 || ctb.height() == 0;
+        let comp_nl: u32 =
+            if blank { 0 } else { comp_coc.map(|c| c.num_decomposition_levels as u32).unwrap_or(nl) };
         let comp_num_res = comp_nl + 1;
         let comp_reversible: bool = comp_coc
             .map(|c| c.transform == 1)
@@ -771,7 +792,6 @@ fn decode_tile<'b>(
             None => cod.precinct_sizes.as_deref(),
         };
         let precinct_exps = precinct::precinct_exponents(precinct_exps_src, comp_num_res);
-        let ctb = geometry::tile_component_box(&header.siz, c_idx, tile_x, tile_y);
         let mut res_states: Vec<ResolutionState> = Vec::with_capacity(comp_num_res as usize);
         for r in 0..comp_num_res {
             let subbands: &[Orientation] =
@@ -779,13 +799,14 @@ fn decode_tile<'b>(
             let res_box = geometry::resolution_box(ctb, comp_nl, r);
             // A resolution without packets, which a POC can leave out, is
             // blank whatever its precincts are, so it is given the largest.
-            let has_packets = subs.iter().any(|s| s.reads(c_idx, r as usize));
+            let empty = res_box.width() == 0 || res_box.height() == 0;
+            let has_packets = !empty && subs.iter().any(|s| s.reads(c_idx, r as usize));
             let exp = if has_packets { precinct_exps[r as usize] } else { precinct::PrecinctExp::default_max() };
             let prec = precinct::resolution_precincts(res_box, r, exp, cblk_w_exp_cod, cblk_h_exp_cod);
             // Every precinct has a packet, and every packet a header of one
             // byte or more. Data with fewer bytes than precincts ends before
-            // the last packet, so no state is made for the precincts: their
-            // number is the file's own word, and each takes some kilobytes.
+            // the last packet, so it is refused here: the number of precincts
+            // is the file's own word, and each has an entry below.
             if has_packets {
                 precincts_read += u64::from(prec.pw) * u64::from(prec.ph);
                 if precincts_read > header_bytes as u64 {
@@ -795,60 +816,18 @@ fn decode_tile<'b>(
                     });
                 }
             }
-            // Build per-band state (the full-band code-block grid). The
-            // number of blocks is the header's word, so the state of a
-            // band's blocks, like the tag trees of a precinct below, is made
-            // by the first packet with data to reach it.
-            let mut bands: Vec<BandState> = Vec::with_capacity(subbands.len());
-            for o in subbands {
-                let sb_box = geometry::subband_box(ctb, comp_nl, r, *o);
-                let (nbx_total, nby_total) =
-                    precinct::band_codeblock_grid(sb_box, prec.cblk_x_exp, prec.cblk_y_exp);
-                bands.push(BandState {
-                    orientation: *o,
-                    sb_box,
-                    nbx_total,
-                    nby_total,
-                    blocks: Vec::new(),
-                    // Made for the blocks to be written into when the tile's
-                    // blocks are decoded together; a band decoded a row of
-                    // blocks at a time never has one.
-                    coeffs: Vec::new(),
-                });
-            }
-            // Build per-precinct per-band sub-grids.
-            let total_precincts = (prec.pw * prec.ph) as usize;
-            let mut precincts: Vec<PrecinctState> = Vec::with_capacity(total_precincts);
-            for pidx in 0..total_precincts as u32 {
-                let px = pidx % prec.pw;
-                let py = pidx / prec.pw;
-                let mut prec_bands: smallvec::SmallVec<[PrecinctBandState; 3]> = smallvec::SmallVec::new();
-                for band in &bands {
-                    let ext = precinct::precinct_band_extent(prec, px, py, band.sb_box);
-                    prec_bands.push(PrecinctBandState {
-                        cblk_bx_start: ext.cblk_bx_start,
-                        cblk_by_start: ext.cblk_by_start,
-                        cw: ext.cw,
-                        ch: ext.ch,
-                        inclusion_tree: TagTree::default(),
-                        zerobp_tree: TagTree::default(),
-                    });
-                }
-                precincts.push(PrecinctState { bands: prec_bands });
-            }
-            res_states.push(ResolutionState {
-                bands,
-                precincts,
-                pw: prec.pw,
-                ph: prec.ph,
-                cblk_x_exp: prec.cblk_x_exp,
-                cblk_y_exp: prec.cblk_y_exp,
-                cblksty: comp_cblksty,
-                ppx: prec.exp.ppx as u32,
-                ppy: prec.exp.ppy as u32,
-                tl_prc_x: prec.tl_prc_x,
-                tl_prc_y: prec.tl_prc_y,
-            });
+            // The state of the bands' code-blocks and of the precincts is made
+            // by the first packet with data to reach them.
+            let bands: Vec<BandState> = subbands
+                .iter()
+                .map(|&o| {
+                    let sb_box = geometry::subband_box(ctb, comp_nl, r, o);
+                    BandState::new(o, sb_box, precinct::band_codeblock_grid(sb_box, prec.cblk_x_exp, prec.cblk_y_exp))
+                })
+                .collect();
+            let mut precincts: Vec<PrecinctState> = Vec::new();
+            precincts.resize_with(prec.pw as usize * prec.ph as usize, PrecinctState::default);
+            res_states.push(ResolutionState { bands, prec, precincts, layers_read: 0, cblksty: comp_cblksty });
         }
         per_component.push(ComponentState {
             ctb,

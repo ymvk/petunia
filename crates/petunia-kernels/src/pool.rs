@@ -2458,7 +2458,7 @@ mod tally {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicU64;
-    use std::sync::{Barrier, RwLock, RwLockReadGuard, RwLockWriteGuard};
+    use std::sync::{Barrier, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
     /// Held shared by every test, and alone by a test that needs the pool to
     /// itself, since the tests of one process share the pool.
@@ -3335,13 +3335,24 @@ mod tests {
         // for that piece, and no piece is started after it.
         let (started, finished) = (AtomicU64::new(0), AtomicU64::new(0));
         let hold = Barrier::new(2);
+        let left = OnceLock::<Arc<Job>>::new();
         let slow = |_: Range<usize>| {
-            started.fetch_add(1, Ordering::SeqCst);
+            if started.fetch_add(1, Ordering::SeqCst) > 0 {
+                return;
+            }
             hold.wait();
+            // The caller may be late to leave, and with this piece done the
+            // thread would go on to the next. So it lasts until the caller
+            // has claimed the others, or long enough to tell that it does not.
+            let until = Instant::now() + Duration::from_secs(10);
+            while left.get().is_some_and(|job| job.unclaimed() > 0) && Instant::now() < until {
+                std::thread::yield_now();
+            }
             std::thread::sleep(LINGER * 3);
             finished.fetch_add(1, Ordering::SeqCst);
         };
         let job = job_of(5, Grain::ONE, 0, &slow);
+        assert!(left.set(Arc::clone(&job)).is_ok());
         std::thread::scope(|s| {
             let other = Arc::clone(&job);
             s.spawn(move || other.work());

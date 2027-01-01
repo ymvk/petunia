@@ -1045,7 +1045,9 @@ mod tests {
     /// size past the format's is refused before the planes are set aside by it.
     #[test]
     fn a_block_past_the_formats_size_is_refused_before_its_planes_are_set_aside() {
-        let sizes = [(132, 128), (128, 256), (1024, 1024), (65536, 65536), (1 << 40, 1 << 40), (usize::MAX, 4)];
+        // A side whose square no count holds.
+        let wide = 1 << (usize::BITS / 2 + 8);
+        let sizes = [(132, 128), (128, 256), (1024, 1024), (65536, 65536), (wide, wide), (usize::MAX, 4)];
         for (w, h) in sizes {
             for (version, empty) in [(Compressor::V1, &[0u8; 8][..]), (Compressor::V2, &[0u8; 6][..])] {
                 for types in [1, 3] {

@@ -29,12 +29,13 @@
 //!   bytes, which keeps the input slice borrowed and copy-free.
 
 x86_v3_items! {
+/// The contexts the coding passes use (Table D.7).
 pub const NUM_CONTEXTS: usize = 19;
 
 /// Slots in a context array: [`NUM_CONTEXTS`] rounded up to a power of two, so
 /// that `cx & (CONTEXT_SLOTS - 1)` is in bounds whatever `cx` is and indexing
 /// needs no check. The slots past [`NUM_CONTEXTS`] are never coded with.
-pub const CONTEXT_SLOTS: usize = 32;
+pub const CONTEXT_SLOTS: usize = NUM_CONTEXTS.next_power_of_two();
 
 /// One context's probability state.
 ///
@@ -56,21 +57,6 @@ impl ContextState {
     /// The context in state `state`, an index into Table C.2.
     pub const fn from_state(state: u16) -> Self {
         Self { packed: PACKED[state as usize] }
-    }
-
-    /// The context's index into Table C.2.
-    pub const fn state(self) -> u16 {
-        (self.packed & 0xFF) as u16
-    }
-
-    #[inline(always)]
-    const fn qeval(self) -> u32 {
-        self.packed >> 16
-    }
-
-    #[inline(always)]
-    const fn mps(self) -> u8 {
-        ((self.packed >> 8) & 1) as u8
     }
 
     /// The state after an MPS renormalisation.
@@ -115,10 +101,6 @@ impl<'a> MqDecoder<'a> {
         d
     }
 
-    pub fn set_context(&mut self, cx: usize, state: ContextState) {
-        self.contexts[cx] = state;
-    }
-
     /// Re-initialize all contexts to their JPEG 2000 defaults (used for the
     /// RESET code-block style bit).
     ///
@@ -127,85 +109,6 @@ impl<'a> MqDecoder<'a> {
     /// context.
     pub fn reset_contexts(&mut self) {
         self.init_contexts_default();
-    }
-
-    /// DECODE (ISO/IEC 15444-1 Figure C.6).
-    pub fn decode(&mut self, cx: usize) -> u8 {
-        let qeval = self.contexts[cx].qeval();
-        let mps = self.contexts[cx].mps();
-
-        self.a = self.a.wrapping_sub(qeval);
-        let d: u8;
-        if (self.c >> 16) < qeval {
-            // LPS path - always renorm.
-            d = self.lps_exchange(cx, qeval, mps);
-            self.renormalize();
-        } else {
-            self.c = self.c.wrapping_sub(qeval << 16);
-            if (self.a & 0x8000) == 0 {
-                d = self.mps_exchange(cx, qeval, mps);
-                self.renormalize();
-            } else {
-                d = mps;
-            }
-        }
-        d
-    }
-
-    /// LPSEXCHANGE (Figure C.8).
-    fn lps_exchange(&mut self, cx: usize, qeval: u32, mps: u8) -> u8 {
-        let s = self.contexts[cx];
-        if self.a < qeval {
-            self.a = qeval;
-            self.contexts[cx] = s.next_mps();
-            mps
-        } else {
-            self.a = qeval;
-            self.contexts[cx] = s.next_lps();
-            1 - mps
-        }
-    }
-
-    /// MPSEXCHANGE (Figure C.7).
-    fn mps_exchange(&mut self, cx: usize, qeval: u32, mps: u8) -> u8 {
-        let s = self.contexts[cx];
-        if self.a < qeval {
-            self.contexts[cx] = s.next_lps();
-            1 - mps
-        } else {
-            self.contexts[cx] = s.next_mps();
-            mps
-        }
-    }
-
-    /// Raw, bypass bit read, used by the lazy code-block-style passes.
-    pub fn raw_read_bit(&mut self) -> u8 {
-        if self.ct == 0 {
-            self.byte_in_raw();
-        }
-        self.ct -= 1;
-        ((self.c >> self.ct) & 1) as u8
-    }
-
-    fn byte_in_raw(&mut self) {
-        // Bypass-mode byte fill. A 0xFF is followed by a stuffed bit, so
-        // the next byte yields 7 bits, not 8.
-        if self.c == 0xff {
-            let next = self.read_byte(self.bp + 1);
-            if next > 0x8f {
-                self.c = 0xff;
-                self.ct = 8;
-            } else {
-                self.bp += 1;
-                self.c = next as u32;
-                self.ct = 7;
-            }
-        } else {
-            let next = self.read_byte(self.bp + 1);
-            self.bp += 1;
-            self.c = next as u32;
-            self.ct = 8;
-        }
     }
 
     fn init_contexts_default(&mut self) {
@@ -230,9 +133,9 @@ impl<'a> MqDecoder<'a> {
     pub fn reinit(&mut self, bytes: &'a [u8], raw: bool) {
         self.bytes = bytes;
         if raw {
-            // RAW (bypass). bp = -1 so the first `raw_read_bit` triggers a
-            // `byte_in_raw` that loads bytes[0]; c = 0 (not 0xff) so the
-            // first byte is not treated as stuffed.
+            // RAW (bypass). bp = -1 so the first `raw_read_bit_local` loads
+            // bytes[0]; c = 0 (not 0xff) so the first byte is not treated as
+            // stuffed.
             self.bp = -1;
             self.c = 0;
             self.ct = 0;
@@ -304,27 +207,11 @@ impl<'a> MqDecoder<'a> {
             0xff
         }
     }
-
-    /// RENORMD (Figure C.9).
-    fn renormalize(&mut self) {
-        loop {
-            if self.ct == 0 {
-                self.byte_in();
-            }
-            self.a <<= 1;
-            self.c <<= 1;
-            self.ct -= 1;
-            if self.a >= 0x8000 {
-                break;
-            }
-        }
-    }
 }
 
 // ---- Local-state MQ decode path ----------------------------------
-// The functions below are semantically equivalent to the methods on
-// `MqDecoder` but take the register state (`a`, `c`, `ct`, `bp`) by
-// `&mut` reference to function locals. Hot-loop callers in
+// The functions below take the register state of an `MqDecoder` (`a`, `c`,
+// `ct`, `bp`) by `&mut` reference to function locals. Hot-loop callers in
 // `ebcot.rs` hoist `self.mq.a/c/ct/bp` into stack locals at pass
 // entry, call these helpers thousands of times without touching the
 // struct fields, and write back at pass exit. This keeps the locals in
@@ -403,10 +290,8 @@ fn renormalize_local(bytes: &[u8], bp: &mut isize, a: &mut u32, c: &mut u32, ct:
     }
 }
 
-/// Decode one MQ symbol with state held in caller-local registers.
-///
-/// Mirrors `MqDecoder::decode` but without the function-call frame into/out of
-/// `&mut self`.
+/// Decode one MQ symbol (DECODE, ISO/IEC 15444-1 Figure C.6) with state held in
+/// caller-local registers.
 #[inline(always)]
 pub fn decode_local(
     bytes: &[u8],
@@ -733,6 +618,89 @@ const MOVES: [u32; 1024] = {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl ContextState {
+        /// The context's index into Table C.2.
+        fn state(self) -> u16 {
+            (self.packed & 0xFF) as u16
+        }
+
+        fn qeval(self) -> u32 {
+            self.packed >> 16
+        }
+
+        fn mps(self) -> u8 {
+            ((self.packed >> 8) & 1) as u8
+        }
+    }
+
+    /// The decode as Annex C draws it, one procedure a method, which the
+    /// decoder's own one is held to.
+    impl MqDecoder<'_> {
+        /// DECODE (ISO/IEC 15444-1 Figure C.6).
+        fn decode(&mut self, cx: usize) -> u8 {
+            let qeval = self.contexts[cx].qeval();
+            let mps = self.contexts[cx].mps();
+
+            self.a = self.a.wrapping_sub(qeval);
+            let d: u8;
+            if (self.c >> 16) < qeval {
+                // LPS path - always renorm.
+                d = self.lps_exchange(cx, qeval, mps);
+                self.renormalize();
+            } else {
+                self.c = self.c.wrapping_sub(qeval << 16);
+                if (self.a & 0x8000) == 0 {
+                    d = self.mps_exchange(cx, qeval, mps);
+                    self.renormalize();
+                } else {
+                    d = mps;
+                }
+            }
+            d
+        }
+
+        /// LPSEXCHANGE (Figure C.8).
+        fn lps_exchange(&mut self, cx: usize, qeval: u32, mps: u8) -> u8 {
+            let s = self.contexts[cx];
+            if self.a < qeval {
+                self.a = qeval;
+                self.contexts[cx] = s.next_mps();
+                mps
+            } else {
+                self.a = qeval;
+                self.contexts[cx] = s.next_lps();
+                1 - mps
+            }
+        }
+
+        /// MPSEXCHANGE (Figure C.7).
+        fn mps_exchange(&mut self, cx: usize, qeval: u32, mps: u8) -> u8 {
+            let s = self.contexts[cx];
+            if self.a < qeval {
+                self.contexts[cx] = s.next_lps();
+                1 - mps
+            } else {
+                self.contexts[cx] = s.next_mps();
+                mps
+            }
+        }
+
+        /// RENORMD (Figure C.9).
+        fn renormalize(&mut self) {
+            loop {
+                if self.ct == 0 {
+                    self.byte_in();
+                }
+                self.a <<= 1;
+                self.c <<= 1;
+                self.ct -= 1;
+                if self.a >= 0x8000 {
+                    break;
+                }
+            }
+        }
+    }
 
     #[test]
     fn decoder_initialises() {

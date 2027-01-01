@@ -348,6 +348,7 @@ fn decode_index(
 ///
 /// `coeff` receives interleaved `(run, level)` pairs and must hold at least 32
 /// entries. Returns the number of non-zero coefficients decoded.
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))] // see the crate root
 pub fn decode_block(
     r: &mut BandReader,
     vlc: &mut BandVlc,
@@ -802,27 +803,6 @@ fn decode_flex(r: &mut BandReader, coeff: &mut i32, flexbits: u32, trim: u32) ->
     Ok(())
 }
 
-/// Refine one block's 15 coefficients, per `BLOCK_FLEXBITS()` in Table 64.
-///
-/// `TRIM_FLEXBITS` discards that many low bits of each coefficient's
-/// refinement; if it swallows the whole width the block codes nothing.
-#[inline]
-pub fn block_flexbits(
-    r: &mut BandReader,
-    model_bits: i32,
-    trim: u32,
-    block: &mut [i32],
-) -> Result<()> {
-    let flexbits = model_bits.max(0) as u32;
-    let Some(flexbits) = flexbits.checked_sub(trim).filter(|&n| n > 0) else {
-        return Ok(());
-    };
-    for &t in &TRANSPOSE444[1..16] {
-        decode_flex(r, &mut block[t - 1], flexbits, trim)?;
-    }
-    Ok(())
-}
-
 /// The flexbits band packet's per-macroblock body, `MB_FLEXBITS()` in
 /// Table 62.
 pub fn mb_flexbits(
@@ -1200,6 +1180,26 @@ mod tests {
             decode_abs_level(&mut r, &mut v).unwrap(),
             2 + (1i64 << 22) as i32
         );
+    }
+
+    /// Refine one block's 15 coefficients, per `BLOCK_FLEXBITS()` in Table 64.
+    ///
+    /// `TRIM_FLEXBITS` discards that many low bits of each coefficient's
+    /// refinement; if it swallows the whole width the block codes nothing.
+    fn block_flexbits(
+        r: &mut BandReader,
+        model_bits: i32,
+        trim: u32,
+        block: &mut [i32],
+    ) -> Result<()> {
+        let flexbits = model_bits.max(0) as u32;
+        let Some(flexbits) = flexbits.checked_sub(trim).filter(|&n| n > 0) else {
+            return Ok(());
+        };
+        for &t in &TRANSPOSE444[1..16] {
+            decode_flex(r, &mut block[t - 1], flexbits, trim)?;
+        }
+        Ok(())
     }
 
     /// The flexbits loop that refines a whole component in place against

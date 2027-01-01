@@ -168,51 +168,6 @@ pub fn subband_box(ctb: ComponentTileBox, nl: u32, r: u32, o: Orientation) -> Re
     }
 }
 
-/// Number of code-blocks tiling the subband, given nominal code-block size
-/// `(cbw, cbh)`.
-///
-/// Edge blocks may be smaller; their actual size is derived on the fly during
-/// scatter-back.
-pub fn codeblock_grid(sb: ResolutionBox, cbw: u32, cbh: u32) -> (u32, u32) {
-    let w = sb.width();
-    let h = sb.height();
-    if w == 0 || h == 0 {
-        return (0, 0);
-    }
-    (ceil_div(w, cbw), ceil_div(h, cbh))
-}
-
-/// Dimensions of code-block `(bx, by)` within a subband, honouring
-/// the subband box origin (the first row/column may be shorter than
-/// `cbw x cbh` when the subband origin is not aligned to the code-
-/// block grid, which is uncommon but spec-legal).
-pub fn codeblock_size(
-    sb: ResolutionBox,
-    cbw: u32,
-    cbh: u32,
-    bx: u32,
-    by: u32,
-) -> (u32, u32) {
-    // Code-block grid is aligned to the origin of the subband
-    // (tbx0 / cbw floored down). Compute the partition boundaries.
-    let x0 = sb.trx0;
-    let y0 = sb.try0;
-    let x1 = sb.trx1;
-    let y1 = sb.try1;
-    let partition_x0 = (x0 / cbw) * cbw + bx * cbw;
-    let partition_y0 = (y0 / cbh) * cbh + by * cbh;
-    let partition_x1 = partition_x0.saturating_add(cbw);
-    let partition_y1 = partition_y0.saturating_add(cbh);
-    let real_x0 = partition_x0.max(x0);
-    let real_y0 = partition_y0.max(y0);
-    let real_x1 = partition_x1.min(x1);
-    let real_y1 = partition_y1.min(y1);
-    (
-        real_x1.saturating_sub(real_x0),
-        real_y1.saturating_sub(real_y0),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -291,36 +246,6 @@ mod tests {
         assert_eq!(subband_box(ctb, 1, 1, Orientation::Hl).width(), 8);
         assert_eq!(subband_box(ctb, 1, 1, Orientation::Lh).width(), 8);
         assert_eq!(subband_box(ctb, 1, 1, Orientation::Hh).width(), 8);
-    }
-
-    #[test]
-    fn codeblock_grid_covers_subband() {
-        let sb = ResolutionBox {
-            trx0: 0,
-            try0: 0,
-            trx1: 132,
-            try1: 100,
-        };
-        // 64x64 code-blocks -> 3x2 grid (132/64 = 2.06, 100/64 = 1.56).
-        assert_eq!(codeblock_grid(sb, 64, 64), (3, 2));
-    }
-
-    #[test]
-    fn codeblock_size_edges() {
-        let sb = ResolutionBox {
-            trx0: 0,
-            try0: 0,
-            trx1: 132,
-            try1: 100,
-        };
-        // Inner block: full size.
-        assert_eq!(codeblock_size(sb, 64, 64, 0, 0), (64, 64));
-        assert_eq!(codeblock_size(sb, 64, 64, 1, 0), (64, 64));
-        // Right edge: 132 - 128 = 4 wide.
-        assert_eq!(codeblock_size(sb, 64, 64, 2, 0), (4, 64));
-        // Bottom edge: 100 - 64 = 36 high.
-        assert_eq!(codeblock_size(sb, 64, 64, 0, 1), (64, 36));
-        assert_eq!(codeblock_size(sb, 64, 64, 2, 1), (4, 36));
     }
 }
 }

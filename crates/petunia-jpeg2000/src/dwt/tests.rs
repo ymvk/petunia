@@ -61,7 +61,7 @@ fn inverse_53_roundtrip_constant() {
     // lows mirror the input. Inverse on (L=[c,c,c,c], H=[0,0,0])
     // should recover the constant.
     let mut buf = vec![7, 0, 7, 0, 7, 0, 7];
-    inverse_1d_53(&mut buf);
+    inverse_1d_53_cas(&mut buf, 0);
     // Lifting starts by adding (L_{k-1}+L_{k+1})/2 to H; H was 0,
     // so H stays 0 + 7. Then the update on even removes that
     // contribution back. Net: even samples revert to 7.
@@ -72,22 +72,10 @@ fn inverse_53_roundtrip_constant() {
 #[test]
 fn inverse_97_is_finite_on_clean_input() {
     let mut buf = vec![10.0, 0.0, 10.0, 0.0, 10.0, 0.0, 10.0];
-    inverse_1d_97(&mut buf);
+    inverse_1d_97_cas(&mut buf, 0);
     for &v in &buf {
         assert!(v.is_finite(), "got non-finite sample {v}");
     }
-}
-
-#[test]
-fn interleave_even_first_places_lo_at_even_indices() {
-    let out = interleave_i32(&[1, 3, 5], &[2, 4], true);
-    assert_eq!(out, vec![1, 2, 3, 4, 5]);
-}
-
-#[test]
-fn interleave_odd_first_swaps_parity() {
-    let out = interleave_i32(&[2, 4], &[1, 3, 5], false);
-    assert_eq!(out, vec![1, 2, 3, 4, 5]);
 }
 
 #[test]
@@ -133,7 +121,7 @@ fn forward_inverse_53_round_trip() {
     let original: Vec<i32> = (0..16).collect();
     let mut buf = original.clone();
     forward_1d_53(&mut buf);
-    inverse_1d_53(&mut buf);
+    inverse_1d_53_cas(&mut buf, 0);
     assert_eq!(buf, original, "5-3 DWT should round-trip exactly");
 }
 
@@ -164,20 +152,26 @@ fn level_97_matches_the_interleaved_transform() {
         seed ^= seed << 13;
         seed ^= seed >> 17;
         seed ^= seed << 5;
-        (seed as f32 / u32::MAX as f32 - 0.5) * 4096.0
+        seed
     };
+    // The low-pass band as samples, and the detail bands as coefficients with
+    // the step of each.
+    let steps = [0.37f32, 0.5, 0.83];
     let sizes = [1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 33, 64];
     for &w in &sizes {
         for &h in &sizes {
             for (px, py) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
                 let (lw, lh) = (low_count(w, px), low_count(h, py));
-                let mut band = |n: usize| -> Vec<f32> { (0..n).map(|_| next()).collect() };
-                let (ll, hl, lh_, hh) =
-                    (band(lw * lh), band((w - lw) * lh), band(lw * (h - lh)), band((w - lw) * (h - lh)));
-                let b = Subbands97 { ll: &ll, hl: &hl, lh: &lh_, hh: &hh };
+                let ll: Vec<f32> = (0..lw * lh).map(|_| (next() as f32 / u32::MAX as f32 - 0.5) * 4096.0).collect();
+                let mut detail = |n: usize| -> Vec<i32> { (0..n).map(|_| (next() >> 20) as i32 - 2048).collect() };
+                let (hl, lh_, hh) = (detail((w - lw) * lh), detail(lw * (h - lh)), detail((w - lw) * (h - lh)));
+                let samples = |band: &[i32], step: f32| band.iter().map(|&c| c as f32 * step).collect::<Vec<f32>>();
+                let (hl_s, lh_s, hh_s) = (samples(&hl, steps[0]), samples(&lh_, steps[1]), samples(&hh, steps[2]));
+                let b = Subbands { ll: &ll, hl: &hl_s, lh: &lh_s, hh: &hh_s };
                 let mut want = interleaved(&b, w, h, px, py);
                 inverse_2d_97(&mut want, w, h, px as u32, py as u32);
-                let got = inverse_level_97(&b, w, h, px, py).unwrap();
+                assert!(inverse_level_97_dequant(&ll, &hl, &lh_, &hh, steps, w + 1, h, px, py).is_none());
+                let got = inverse_level_97_dequant(&ll, &hl, &lh_, &hh, steps, w, h, px, py).unwrap();
                 let same = want.iter().zip(&got).all(|(a, b)| a.to_bits() == b.to_bits());
                 assert!(same && want.len() == got.len(), "{w}x{h} parity ({px}, {py})");
             }

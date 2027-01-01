@@ -30,7 +30,7 @@
 use std::borrow::Cow;
 use std::io;
 use std::ops::Range;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use crate::error::{Error, Result};
@@ -442,10 +442,39 @@ impl<'a> HeaderWalk<'a> {
 /// metadata are not trusted, and the folder the slide lies in is: whoever can
 /// put a link there decides what is read through it.
 pub fn sibling(dir: &Path, name: &str) -> Option<PathBuf> {
-    let plain = |p: &Path| p.components().next().is_some() && p.components().all(|c| matches!(c, Component::Normal(_)));
     let folders = name.replace('\\', "/");
     let last = folders.rsplit('/').next().unwrap_or_default();
-    [name, &folders, last].into_iter().map(Path::new).filter(|p| plain(p)).map(|p| dir.join(p)).find(|p| p.is_file())
+    [name, &folders, last].into_iter().filter(|n| stays_within(n, cfg!(windows))).map(|n| dir.join(n)).find(|p| p.is_file())
+}
+
+/// Whether `name`, joined to a folder, names something in that folder or in
+/// one within it.
+///
+/// `drives` says that the system reads a `\` as a separator and a letter with
+/// a colon at the start as a drive, as Windows does. A name that starts there
+/// with a separator or a drive replaces the folder it is joined to.
+fn stays_within(name: &str, drives: bool) -> bool {
+    let separates = |c: char| c == '/' || (drives && c == '\\');
+    let on_a_drive = drives && matches!(name.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic());
+    if name.is_empty() || name.starts_with(separates) || on_a_drive {
+        return false;
+    }
+    // A `.` past the first part stands for nothing.
+    let mut parts = name.split(separates);
+    parts.next() != Some(".") && name.split(separates).all(|part| part != "..")
+}
+
+/// Whether `name` is the name of a file and holds no folder, on any system.
+///
+/// A name that a slide's own metadata gives need not be looked for with
+/// [`sibling`] when it is one, since opening it says whether it is there. A
+/// `\` separates folders on every system.
+pub fn is_file_name(name: &str) -> bool {
+    is_file_name_on(name, cfg!(windows))
+}
+
+fn is_file_name_on(name: &str, drives: bool) -> bool {
+    !name.contains(['/', '\\']) && name != "." && stays_within(name, drives)
 }
 
 /// The system's reason why the file at `path` could not be opened, which does
@@ -1164,5 +1193,53 @@ mod tests {
         }
         assert_eq!(sibling(&set, dir.join("outside.tif").to_str().unwrap()), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The rules of a system with drives hold whatever system the test is on,
+    /// and those of the system it is on agree with its own idea of a path.
+    #[test]
+    fn a_name_stays_within_its_folder_on_every_system() {
+        for (name, unix, windows) in [
+            ("a b.tif", true, true),
+            ("more/c.tif", true, true),
+            ("more//./c.tif", true, true),
+            (r"more\c.tif", true, true),
+            ("more/", true, true),
+            ("", false, false),
+            (".", false, false),
+            ("./a.tif", false, false),
+            ("..", false, false),
+            ("more/../../a.tif", false, false),
+            ("/a.tif", false, false),
+            (r"..\a.tif", true, false),
+            (r"more\..\..\a.tif", true, false),
+            (r"\a.tif", true, false),
+            (r"\\host\share\a.tif", true, false),
+            (r"\\?\C:\a.tif", true, false),
+            (r"C:\a.tif", true, false),
+            ("C:a.tif", true, false),
+            ("c:", true, false),
+            // No drive has two letters or a digit for a name.
+            ("ab:c.tif", true, true),
+            ("1:c.tif", true, true),
+        ] {
+            assert_eq!(stays_within(name, false), unix, "{name}");
+            assert_eq!(stays_within(name, true), windows, "{name} on a system with drives");
+            let mut parts = Path::new(name).components().peekable();
+            let own = parts.peek().is_some() && parts.all(|part| matches!(part, std::path::Component::Normal(_)));
+            assert_eq!(stays_within(name, cfg!(windows)), own, "{name} on this system");
+        }
+    }
+
+    #[test]
+    fn a_file_name_holds_no_folder_and_no_drive() {
+        for name in ["Data0001.dat", "a b.tif", "a.b", "...", "ab:c.tif"] {
+            assert!(is_file_name_on(name, false) && is_file_name_on(name, true), "{name}");
+        }
+        for name in ["", ".", "..", "/", "a/", "a/b.tif", r"a\b.tif", r"\\host\share\b.tif", "/b.tif"] {
+            assert!(!is_file_name_on(name, false) && !is_file_name_on(name, true), "{name}");
+        }
+        assert!(is_file_name_on("C:b.tif", false) && !is_file_name_on("C:b.tif", true));
+        assert_eq!(is_file_name("C:b.tif"), !cfg!(windows));
     }
 }

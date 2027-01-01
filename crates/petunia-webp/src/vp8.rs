@@ -19,9 +19,10 @@
 //! are then upsampled and converted straight into the output. The decode
 //! holds a few rows of the frame at a time, never the whole of it.
 //!
-//! Where the bitstream is damaged the decoder fails as the format's
-//! reference decoder does: when a partition is read past its end, judged at
-//! the end of the frame.
+//! The decoder fails when a partition is read past its end, as the format's
+//! reference decoder does where the bitstream is damaged. That is judged
+//! after each macroblock row, whose partition stays read past its end
+//! whatever follows.
 
 x86_v3_items! {
 use petunia_kernels::vp8::{Edge, Residuals, predict_subblocks, residuals_of_blocks, residuals_of_square};
@@ -655,15 +656,15 @@ impl Decoder {
                         self.frame.filter_levels.thresholds(m.segment, split).map(|st| (st, split || self.coded != 0));
                 }
             }
+            // Data that ends early fails the image, and is told row by row: a
+            // file of a few bytes can state 16,383 pixels a side.
+            if tokens.exhausted() {
+                return Err(Error::Truncated("VP8 token partition"));
+            }
             if filtered {
                 self.filter_row(mby);
             }
             self.emit::<N>(mby, out, opaque);
-        }
-        // Only the partitions some macroblock row read from count: row `y`
-        // reads partition `y & mask`.
-        if readers.iter().take(self.mbh.min(readers.len())).any(|r| r.exhausted()) {
-            return Err(Error::Truncated("VP8 token partition"));
         }
         Ok(())
     }
@@ -960,5 +961,42 @@ fn subblock_mode(br: &mut BoolReader<'_>, p: &[u8; 9]) -> u8 {
         return dsp::B_VL_PRED;
     }
     if !br.bit(p[8]) { dsp::B_HD_PRED } else { dsp::B_HU_PRED }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Channels, Error, decode, decode_into};
+
+    /// A 16 by 4096 file whose bits are all zero, blocks without a
+    /// coefficient, with `tokens` bytes for them.
+    fn a_blank_file(tokens: usize) -> Vec<u8> {
+        // The first partition, of modes, has bytes to spare.
+        let modes = 1024u32;
+        let mut frame = (modes << 5 | 0x10).to_le_bytes()[..3].to_vec();
+        frame.extend([0x9d, 0x01, 0x2a, 16, 0, 0, 16]);
+        frame.resize(frame.len() + modes as usize + tokens, 0);
+        let mut file = b"RIFF".to_vec();
+        file.extend((12 + frame.len() as u32).to_le_bytes());
+        file.extend(b"WEBPVP8 ");
+        file.extend((frame.len() as u32).to_le_bytes());
+        file.extend(frame);
+        file
+    }
+
+    /// Where the tokens end, so does the decode, and the rows after it are
+    /// left as they were.
+    #[test]
+    fn no_row_is_decoded_past_the_end_of_the_tokens() {
+        let whole = a_blank_file(4000);
+        let (info, blank) = decode(&whole, Channels::Rgb).unwrap();
+        assert_eq!((info.width, info.height), (16, 4096));
+        let mut out = vec![7; blank.len()];
+        let cut = a_blank_file(20);
+        assert_eq!(decode_into(&cut, Channels::Rgb, &mut out), Err(Error::Truncated("VP8 token partition")));
+        let rows = out.as_chunks::<48>().0.iter().take_while(|row| row.iter().any(|&b| b != 7)).count();
+        assert!((16..1024).contains(&rows), "{rows} rows of 4096 were written");
+        assert_eq!(out[..48 * rows], blank[..48 * rows]);
+        assert!(out[48 * rows..].iter().all(|&b| b == 7));
+    }
 }
 }

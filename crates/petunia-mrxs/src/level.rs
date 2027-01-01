@@ -51,6 +51,9 @@
 //! the ghost origin, are filled with the level's `IMAGE_FILL_COLOR_BGR`.
 
 use std::cell::RefCell;
+use std::cmp::Reverse;
+use std::collections::BTreeSet;
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -77,6 +80,14 @@ use placer::Placer;
 /// conventional tile-cache size of mature slide readers, and is the most a
 /// slide's decoded images hold however many of its levels are read.
 pub(crate) const DEFAULT_IMAGE_CACHE_BYTES: usize = 32 * 1024 * 1024;
+
+/// How many placements a level keeps on the word of the manifest alone.
+///
+/// They take an eighth of what the slide keeps in decoded images, 4 MiB, which
+/// is some 100,000 placements. Each comes from one camera, and at 40x frames of
+/// 1360 x 1024 pixels cover the 25 x 50 mm of a slide beside its label in some
+/// 77,000, so a scan without position records has its placements kept as well.
+const KEPT_UNPROVEN: usize = DEFAULT_IMAGE_CACHE_BYTES / 8 / size_of::<(u64, Placement)>();
 
 use crate::codec::{decode_tile, TileCodec};
 use crate::data_files::DataFiles;
@@ -348,6 +359,10 @@ impl MrxsLevel {
     }
 
     /// Number of tile placements at this level, for diagnostics and tests.
+    ///
+    /// A level keeps no placements when it is cut into more pieces than the slide
+    /// has records for, and into more than some 100,000. There the pieces of
+    /// cameras that took nothing count too.
     pub fn placement_count(&self) -> usize {
         self.placements().and_then(|p| p.count(&self.plan.placer())).unwrap_or(0)
     }
@@ -374,13 +389,21 @@ impl MrxsLevel {
         if self.codec != TileCodec::Jpeg {
             return None;
         }
-        // The first entry that places anything, without walking the rest.
+        // The first entry that places anything, without walking the rest. An
+        // index may list one image over and over, so the ones that turned out
+        // to place nothing are not looked at again.
         let placer = self.plan.placer();
-        let mut first = None;
+        let (mut first, mut blank) = (None, BTreeSet::new());
         index::visit_hier_entries(self.plan.index.as_slice(), self.plan.head, |entry| {
-            let _ = placer.place(&entry, |_, _, p| {
-                first.get_or_insert(p);
-            });
+            if !blank.contains(&entry.image) {
+                let _ = placer.place(&entry, |p| {
+                    first = Some(p);
+                    false
+                });
+                if first.is_none() {
+                    blank.insert(entry.image);
+                }
+            }
             first.is_none()
         })
         .ok()?;
@@ -389,11 +412,13 @@ impl MrxsLevel {
         crate::codec::jpeg_icc_profile(&bytes)
     }
 
-    /// Decode the source image for a placement, going through the slide's
-    /// cache when `cache` is true (`tiles_per_image > 1` or partial reads),
-    /// and otherwise from the second time the image is asked for.
-    fn decode_source(&self, p: &Placement, cache: bool) -> Result<Arc<Array>> {
-        let unit = (u64::from(p.file) << 32) | p.offset as u64;
+    /// Decode the source image that `blob` names by its data file, offset and
+    /// length, going through the slide's cache when `cache` is true
+    /// (`tiles_per_image > 1` or partial reads), and otherwise from the second
+    /// time the image is asked for.
+    fn decode_source(&self, blob: (u32, u32, u32), cache: bool) -> Result<Arc<Array>> {
+        let (file, offset, length) = blob;
+        let unit = (u64::from(file) << 32) | u64::from(offset);
         let key = TileKey::new(0, 0, Plane::ZERO, (0, 3), unit);
         if !cache {
             if let Some(hit) = self.image_cache.get(&key) {
@@ -403,12 +428,12 @@ impl MrxsLevel {
             // over the level pays. A second is a reader coming back to the
             // same place, so that one is kept.
             if !self.seen.get_or_init(Seen::new).again(unit) {
-                let bytes = self.data_files.range(u32::from(p.file), p.offset, p.length)?;
+                let bytes = self.data_files.range(file, offset, length)?;
                 return Ok(Arc::new(decode_tile(&bytes, self.codec)?));
             }
         }
         self.image_cache.get_or_insert_with(key, || {
-            let bytes = self.data_files.range(u32::from(p.file), p.offset, p.length)?;
+            let bytes = self.data_files.range(file, offset, length)?;
             decode_tile(&bytes, self.codec)
         })
     }
@@ -467,18 +492,18 @@ impl MrxsLevel {
     }
 
     /// What a read of the region `[y0..y1) x [x0..x1)` paints.
-    fn painting(&self, y0: u32, y1: u32, x0: u32, x1: u32) -> Result<Painting> {
+    fn painting(&self, y0: u32, y1: u32, x0: u32, x1: u32) -> Result<Painting<'_>> {
         let rect = (x0 as i64, y0 as i64, x1 as i64, y1 as i64);
         let placements = self.placements()?;
-        let list = placements.meeting(&self.plan.placer(), rect)?;
-        let jobs = jobs(&list, rect);
-        Ok(Painting { rect, list, crosses: placements.crosses, jobs })
+        let placer = self.plan.placer();
+        let (pieces, jobs) = placements.pieces(&placer, rect)?;
+        Ok(Painting { rect, placer, pieces, crosses: placements.crosses, jobs })
     }
 
     /// Paint into `out`, the region's RGB pixels already holding the fill
     /// colour.
     fn paint_region(&self, painting: &Painting, out: &mut [u8]) -> Result<()> {
-        let Painting { rect, ref list, crosses, ref jobs } = *painting;
+        let Painting { rect, ref placer, ref pieces, crosses, ref jobs } = *painting;
         let (out_w, out_h) = ((rect.2 - rect.0) as u32, (rect.3 - rect.1) as u32);
         let paste_mode = if jobs_overlap(jobs) { Paste::InOrder } else { Paste::Disjoint };
         let cache_all = self.tiles_per_image > 1;
@@ -487,11 +512,19 @@ impl MrxsLevel {
             jobs,
             paste_mode,
             |job| {
-                let p = &list[job.unit.start];
-                let whole_slot = job.unit.len() == 1
-                    && job.dst.width() == u32::from(p.dst_width)
-                    && job.dst.height() == u32::from(p.dst_height);
-                let src = self.decode_source(p, cache_all || !whole_slot)?;
+                let src = match pieces {
+                    Pieces::Placed(list) => {
+                        let p = &list[job.unit.start];
+                        let whole_slot = job.unit.len() == 1
+                            && job.dst.width() == u32::from(p.dst_width)
+                            && job.dst.height() == u32::from(p.dst_height);
+                        self.decode_source((u32::from(p.file), p.offset, p.length), cache_all || !whole_slot)?
+                    }
+                    Pieces::Images(images) => {
+                        let image = &images[job.unit.start];
+                        self.decode_source((image.file, image.offset, image.length), true)?
+                    }
+                };
                 if src.width() != self.image_w || src.height() != self.image_h {
                     return Err(Error::InvalidFormat(format!(
                         "MIRAX decoded source image is {}x{}, expected {}x{}",
@@ -502,44 +535,47 @@ impl MrxsLevel {
             },
             |job, src, dst| {
                 let rows = dst.as_mut_slices();
+                // The rows of the region this paste is for, which may be a
+                // part of the job's.
+                let part = (rect.0, rect.1 + i64::from(job.dst.y0), rect.2, rect.1 + i64::from(job.dst.y1));
                 PAINT_SCRATCH.with(|cell| {
                     let mut scratch = cell.borrow_mut();
-                    for p in &list[job.unit.clone()] {
-                        paint(p, src, rect, (job.dst.x0 as i64, job.dst.y0 as i64), crosses, rows, &mut scratch);
+                    let mut paint = |p: &Placement| {
+                        paint(p, src, part, (job.dst.x0 as i64, 0), crosses, rows, &mut scratch);
+                    };
+                    match pieces {
+                        Pieces::Placed(list) => list[job.unit.clone()].iter().for_each(paint),
+                        Pieces::Images(images) => {
+                            // The same pieces were placed to find the job, so
+                            // none is past what a placement holds.
+                            let _ = placer.place_within(&images[job.unit.start], part, |p| paint(&p));
+                        }
                     }
                 });
             },
         )
     }
-
-    fn decode_tile_inner(&self, col: u32, row: u32) -> Result<Array> {
-        let tw = self.info.tile_width;
-        let th = self.info.tile_height;
-        let x0 = col.checked_mul(tw).ok_or_else(|| Error::OutOfBounds {
-            axis: "tile col",
-            index: col,
-            bound: self.info.width / tw.max(1),
-        })?;
-        let y0 = row.checked_mul(th).ok_or_else(|| Error::OutOfBounds {
-            axis: "tile row",
-            index: row,
-            bound: self.info.height / th.max(1),
-        })?;
-        let x1 = (x0 + tw).min(self.info.width);
-        let y1 = (y0 + th).min(self.info.height);
-        self.decode_region(y0, y1, x0, x1)
-    }
 }
 
 /// The placements a read paints, and the images they come from.
-struct Painting {
+struct Painting<'a> {
     /// The region, as its left, top, right and bottom.
     rect: (i64, i64, i64, i64),
-    list: Vec<Placement>,
+    placer: Placer<'a>,
+    pieces: Pieces,
     /// Whether a placement may sample across, and down, past its own cut.
     crosses: (bool, bool),
-    /// One for each image, whose unit is its run of `list`.
-    jobs: Vec<Job<std::ops::Range<usize>>>,
+    /// One for each image, whose unit is its run of `pieces`.
+    jobs: Vec<Job<Range<usize>>>,
+}
+
+/// What a read paints, in the order it paints.
+enum Pieces {
+    /// The placements that show in the read.
+    Placed(Vec<Placement>),
+    /// The stored images of a level that keeps no placements. Each is placed
+    /// as it is painted.
+    Images(Vec<HierEntry>),
 }
 
 /// A level's placements, built a band of camera rows at a time.
@@ -555,6 +591,18 @@ struct Painting {
 /// has entries. The bands are then only the rows that hold an entry, so what
 /// a level keeps and what a read looks through grow with the entries the
 /// index holds and not with the rows the manifest states.
+///
+/// # What is kept
+///
+/// Each piece an image is cut into comes from a camera of its own. The index
+/// lists an image once and a slide records where each of its cameras was, so
+/// a level has no more placements than the slide has position records, or
+/// than the level has entries where its images are placed whole. A slide
+/// without records may have as many as [`KEPT_UNPROVEN`]. A manifest may
+/// state more, up to a piece for every pixel of every stored image, by
+/// numbering cameras that no record stands for or listing an image over and
+/// over. Such a level keeps none, and each read places the pieces that show
+/// in it ([`Placer::place_within`]).
 struct Placements {
     /// The level's index entries grouped by band, each with its position in
     /// the index, which orders the placements as they paint.
@@ -567,6 +615,8 @@ struct Placements {
     /// Each band's placements once a read has met it, each keyed by the order
     /// it paints in, or why they could not be built.
     built: Vec<OnceValue<Band>>,
+    /// Whether the bands' placements are kept, or placed anew by each read.
+    kept: bool,
     /// Whether a placement may sample past its cut, across and down, as
     /// [`Placer::survey`] decides.
     crosses: (bool, bool),
@@ -633,7 +683,12 @@ impl Placements {
         };
         let (reach, crosses) = placer.survey(&rows);
         let built = rows.iter().map(|_| OnceValue::new()).collect();
-        Placements { entries: grouped, band_start, reach, built, crosses }
+        // Only a level with more pieces than its entries could have without
+        // running off the grid needs each looked at.
+        let room = (placer.recorded() + grouped.len()).max(KEPT_UNPROVEN) as u64;
+        let kept = placer.most_pieces().saturating_mul(grouped.len() as u64) <= room
+            || grouped.iter().map(|(_, entry)| placer.pieces(entry)).fold(0, u64::saturating_add) <= room;
+        Placements { entries: grouped, band_start, reach, built, kept, crosses }
     }
 
     /// Band `band`'s placements, built on the first call.
@@ -642,10 +697,14 @@ impl Placements {
             let mut out = Vec::new();
             let span = self.band_start[band] as usize..self.band_start[band + 1] as usize;
             for &(order, ref entry) in &self.entries[span] {
-                // An entry's placements paint in its row-major order, which
-                // `place` keeps; `tiles_per_image` stays far below 2^16.
+                // An entry's placements paint in the order `place` hands them
+                // over, so they are numbered as they come.
+                let first = out.len();
                 placer
-                    .place(entry, |yi, xi, p| out.push(((u64::from(order) << 32) | u64::from(yi << 16 | xi), p)))
+                    .place(entry, |p| {
+                        out.push(((u64::from(order) << 32) | (out.len() - first) as u64, p));
+                        true
+                    })
                     .map_err(|e| match e {
                         Error::InvalidFormat(why) => why,
                         e => e.to_string(),
@@ -656,23 +715,101 @@ impl Placements {
         built.as_deref().map_err(|why| Error::InvalidFormat(why.clone()))
     }
 
-    /// The placements whose slots meet `rect`, in the order they paint.
+    /// What a read of `rect` paints, with a job for each image.
+    fn pieces(&self, placer: &Placer, rect: (i64, i64, i64, i64)) -> Result<(Pieces, Vec<Job<Range<usize>>>)> {
+        if self.kept {
+            let list = self.meeting(placer, rect)?;
+            let jobs = jobs(&list, rect);
+            return Ok((Pieces::Placed(list), jobs));
+        }
+        let images = self.images(rect);
+        let jobs = image_jobs(placer, &images, rect)?;
+        Ok((Pieces::Images(images), jobs))
+    }
+
+    /// The bands whose slots can reach `rect`.
+    fn reached(&self, (_, y0, _, y1): (i64, i64, i64, i64)) -> impl Iterator<Item = usize> {
+        self.reach.iter().enumerate().filter(move |&(_, &(top, bottom))| top < y1 && y0 < bottom).map(|(band, _)| band)
+    }
+
+    /// The placements whose slots meet `rect`, in the order they paint, on a
+    /// level that keeps them.
     fn meeting(&self, placer: &Placer, rect: (i64, i64, i64, i64)) -> Result<Vec<Placement>> {
-        let (_, y0, _, y1) = rect;
         let mut found = Vec::new();
-        for (band, &(top, bottom)) in self.reach.iter().enumerate() {
-            if top < y1 && y0 < bottom {
-                found.extend(self.band(placer, band)?.iter().filter(|(_, p)| p.meets(rect)));
-            }
+        for band in self.reached(rect) {
+            found.extend(self.band(placer, band)?.iter().filter(|(_, p)| p.meets(rect)));
         }
         found.sort_unstable_by_key(|&(order, _)| order);
         Ok(found.into_iter().map(|(_, p)| p).collect())
     }
 
-    /// How many placements the level holds, building every band.
+    /// The stored images that can show in `rect`, in the order they paint.
+    ///
+    /// Two entries for one image place the same pieces, and the later one
+    /// paints over the other whole, so an image the index lists over and over
+    /// is here once.
+    fn images(&self, rect: (i64, i64, i64, i64)) -> Vec<HierEntry> {
+        let mut found: Vec<(u32, HierEntry)> = Vec::new();
+        for band in self.reached(rect) {
+            found.extend(&self.entries[self.band_start[band] as usize..self.band_start[band + 1] as usize]);
+        }
+        found.sort_unstable_by_key(|&(order, entry)| (entry.image, Reverse(order)));
+        found.dedup_by_key(|&mut (_, entry)| entry.image);
+        found.sort_unstable_by_key(|&(order, _)| order);
+        found.into_iter().map(|(_, entry)| entry).collect()
+    }
+
+    /// How many placements the level holds, building every band it keeps.
     fn count(&self, placer: &Placer) -> Result<usize> {
+        if !self.kept {
+            let pieces = self.entries.iter().map(|(_, entry)| placer.pieces(entry)).fold(0, u64::saturating_add);
+            return Ok(usize::try_from(pieces).unwrap_or(usize::MAX));
+        }
         (0..self.built.len()).map(|band| Ok(self.band(placer, band)?.len())).sum()
     }
+}
+
+/// The part of the canvas of `rect` that the slot of `p` covers, which is
+/// empty where it paints nothing there.
+///
+/// A level of few pixels is mostly this, once a piece. An `Option` of the
+/// rectangle goes through memory, which made such reads 5% slower on a Xeon.
+fn slot_on(p: &Placement, (x0, y0, x1, y1): (i64, i64, i64, i64)) -> LevelRect {
+    let (px, py) = (i64::from(p.pos_x), i64::from(p.pos_y));
+    let (ix0, iy0) = (x0.max(px), y0.max(py));
+    let (ix1, iy1) = (x1.min(px + i64::from(p.dst_width)), y1.min(py + i64::from(p.dst_height)));
+    if ix1 <= ix0 || iy1 <= iy0 || p.src_width == 0 || p.src_height == 0 {
+        return LevelRect::new(0, 0, 0, 0);
+    }
+    LevelRect::new((ix0 - x0) as u32, (iy0 - y0) as u32, (ix1 - x0) as u32, (iy1 - y0) as u32)
+}
+
+/// The smallest rectangle that holds both `a` and `b`.
+fn both(a: LevelRect, b: LevelRect) -> LevelRect {
+    LevelRect::new(a.x0.min(b.x0), a.y0.min(b.y0), a.x1.max(b.x1), a.y1.max(b.y1))
+}
+
+/// One job per stored image of `images` that shows in `rect`, whose `dst`
+/// bounds its pieces on the canvas.
+///
+/// # Errors
+///
+/// As [`Placer::place_within`].
+fn image_jobs(placer: &Placer, images: &[HierEntry], rect: (i64, i64, i64, i64)) -> Result<Vec<Job<Range<usize>>>> {
+    let mut jobs = Vec::new();
+    for (i, image) in images.iter().enumerate() {
+        let mut dst: Option<LevelRect> = None;
+        placer.place_within(image, rect, |p| {
+            let slot = slot_on(&p, rect);
+            if !slot.is_empty() {
+                dst = Some(dst.map_or(slot, |dst| both(dst, slot)));
+            }
+        })?;
+        if let Some(dst) = dst {
+            jobs.push(Job { unit: i..i + 1, src: dst, dst });
+        }
+    }
+    Ok(jobs)
 }
 
 /// One job per run of consecutive placements under `rect` that share a
@@ -682,21 +819,17 @@ impl Placements {
 /// Several placements cut one stored image, and they are consecutive, so a
 /// run decodes its image once. Slots can meet and a later placement wins, so
 /// the runs paste in placement order.
-fn jobs(list: &[Placement], (x0, y0, x1, y1): (i64, i64, i64, i64)) -> Vec<Job<std::ops::Range<usize>>> {
-    let mut jobs: Vec<Job<std::ops::Range<usize>>> = Vec::new();
+fn jobs(list: &[Placement], rect: (i64, i64, i64, i64)) -> Vec<Job<Range<usize>>> {
+    let mut jobs: Vec<Job<Range<usize>>> = Vec::new();
     for (i, p) in list.iter().enumerate() {
-        let (px, py) = (i64::from(p.pos_x), i64::from(p.pos_y));
-        let (ix0, iy0) = (x0.max(px), y0.max(py));
-        let (ix1, iy1) = (x1.min(px + i64::from(p.dst_width)), y1.min(py + i64::from(p.dst_height)));
-        if ix1 <= ix0 || iy1 <= iy0 || p.src_width == 0 || p.src_height == 0 {
+        let slot = slot_on(p, rect);
+        if slot.is_empty() {
             continue;
         }
-        let slot = LevelRect::new((ix0 - x0) as u32, (iy0 - y0) as u32, (ix1 - x0) as u32, (iy1 - y0) as u32);
         match jobs.last_mut() {
             Some(job) if list[job.unit.end - 1].shares_source(p) && job.unit.end == i => {
                 job.unit.end = i + 1;
-                let d = job.dst;
-                job.dst = LevelRect::new(d.x0.min(slot.x0), d.y0.min(slot.y0), d.x1.max(slot.x1), d.y1.max(slot.y1));
+                job.dst = both(job.dst, slot);
             }
             _ => jobs.push(Job { unit: i..i + 1, src: slot, dst: slot }),
         }
@@ -734,27 +867,8 @@ impl petunia_core::LevelBackend for MrxsLevel {
         sel: petunia_core::Selection,
         layout: petunia_core::ChannelStorage,
     ) -> petunia_core::Result<petunia_core::Array> {
-        let c = sel.c;
-        let (y, x) = ((rect.y0, rect.y1), (rect.x0, rect.x1));
-        let (tw, th) = (self.info.tile_width, self.info.tile_height);
-        let width = x.1 - x.0;
-        let height = y.1 - y.0;
-        if tw > 0 && th > 0
-            && x.0.is_multiple_of(tw) && y.0.is_multiple_of(th)
-            && width <= tw && height <= th
-        {
-            let col = x.0 / tw;
-            let row = y.0 / th;
-            let tile = self.decode_tile_inner(col, row)?;
-            let tile = if tile.width() == width && tile.height() == height {
-                tile
-            } else {
-                tile.crop(0, 0, width, height)?
-            };
-            return Ok(tile.select_channels(c.0, c.1)?.to_layout(layout));
-        }
-        let img = self.decode_region(y.0, y.1, x.0, x.1)?;
-        Ok(img.select_channels(c.0, c.1)?.to_layout(layout))
+        let img = self.decode_region(rect.y0, rect.y1, rect.x0, rect.x1)?;
+        Ok(img.select_channels(sel.c.0, sel.c.1)?.to_layout(layout))
     }
 
     fn decode_into(

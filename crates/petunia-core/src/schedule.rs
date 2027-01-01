@@ -38,14 +38,24 @@
 //!
 //! [`Paste::Disjoint`] splits the canvas into per-job rows up front and each
 //! worker pastes as its decode finishes, so peak memory is the canvas plus one
-//! decoded unit per worker. [`Paste::InOrder`] pastes in job order, by one
-//! worker at a time, which pastes every unit that is ready, so where
-//! destinations overlap the later job wins. Claims stay within twice the
-//! worker count of the next paste, which bounds the decoded units held for
-//! reordering.
+//! decoded unit per worker.
+//!
+//! [`Paste::InOrder`] leaves the canvas as pasting in job order would, so
+//! where destinations overlap the later job wins. The order of two pastes
+//! changes nothing where their destinations do not meet, and even in a list
+//! with overlaps most do not. So the canvas is cut into bands of rows, and a
+//! unit is pasted band by band, each part as soon as no earlier unit is still
+//! to be pasted under it. Workers paste into different bands at once, and a
+//! unit that is slow to decode holds up only the units over it. A band takes
+//! one worker at a time, and a canvas of a few tiles is one band. A worker
+//! pastes all it can of a unit in one go while no other unit waits, since
+//! parts are more work than the whole. The units decoding or not pasted to
+//! the end are at most twice the worker count, which bounds the decoded units
+//! held.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use petunia_kernels::pool::{self, Block, BlockMut, BlockRowsMut, Grain};
 
@@ -103,6 +113,22 @@ impl<U> Job<U> {
         self
     }
 
+    /// The part of the job that fills rows `rows` of the canvas, which lie
+    /// within its `dst`. A `src` shorter than the destination has nothing for
+    /// the rows past its end.
+    fn cut(&self, rows: Range<u32>) -> Self
+    where
+        U: Clone,
+    {
+        let (src, dst) = (self.src, self.dst);
+        let row = |y: u32| src.y0.saturating_add(y - dst.y0).min(src.y1);
+        Job {
+            unit: self.unit.clone(),
+            src: LevelRect::new(src.x0, row(rows.start), src.x1, row(rows.end)),
+            dst: LevelRect::new(dst.x0, rows.start, dst.x1, rows.end),
+        }
+    }
+
     /// The same job for another handle on its unit.
     pub fn map<V>(self, f: impl FnOnce(U) -> V) -> Job<V> {
         Job { unit: f(self.unit), src: self.src, dst: self.dst }
@@ -138,7 +164,8 @@ pub enum Paste {
     /// Destinations never overlap, so each job pastes as soon as it decodes.
     /// An overlap is an error once the canvas is split between workers.
     Disjoint,
-    /// Destinations may overlap, so jobs paste in list order and the later job wins.
+    /// Destinations may overlap, and where they do the later job in the list
+    /// wins. A job may be pasted in parts.
     InOrder,
 }
 
@@ -267,6 +294,13 @@ impl<'a> DstRows<'a> {
         }
     }
 
+    fn into_slices(self) -> Vec<&'a mut [u8]> {
+        match self.0 {
+            DstRowsInner::Block(block) => block.into_mut_slices(),
+            DstRowsInner::Slices(rows) => rows,
+        }
+    }
+
     /// The rows as slices, for a decoder that writes one row at a time.
     pub fn as_mut_slices(&mut self) -> &mut [&'a mut [u8]] {
         if let DstRowsInner::Block(b) = &mut self.0 {
@@ -305,6 +339,11 @@ pub fn copy_rect(unit: &[u8], stride: usize, src: LevelRect, bpp: usize, dst: &m
 /// format's paste of a decoded unit into the job's rows, with any crop, clamp
 /// or channel swap the format needs.
 ///
+/// With [`Paste::InOrder`] a unit may be pasted in parts, by several threads
+/// at once. `put` is then called for each part, with the job cut to it. The
+/// cut job's `dst` is the canvas rows of the part, its `src` the rows of the
+/// unit that fill them, and its unit the same.
+///
 /// # Errors
 ///
 /// [`Error::InvalidOperation`] when a destination falls outside the canvas, or
@@ -312,7 +351,7 @@ pub fn copy_rect(unit: &[u8], stride: usize, src: LevelRect, bpp: usize, dst: &m
 /// worker. Otherwise the first error `decode` returns, after which no further
 /// jobs start. When several decodes fail, the error of the earliest job among
 /// them is the one returned.
-pub fn run<U: Sync, D: Send>(
+pub fn run<U: Clone + Sync, D: Send + Sync>(
     canvas: Canvas,
     jobs: &[Job<U>],
     paste: Paste,
@@ -329,7 +368,8 @@ pub fn run<U: Sync, D: Send>(
             let Some(workers) = plan(&canvas, jobs)? else {
                 return serial(canvas, jobs, &fill);
             };
-            in_order(canvas, jobs, workers, &decode, &put)
+            let band_rows = band_rows(jobs, canvas.height, canvas.stride());
+            in_order(canvas, jobs, workers, band_rows, &decode, &put)
         }
     }
 }
@@ -512,70 +552,326 @@ fn disjoint<U: Sync>(
     failed.into_result()
 }
 
-/// The paste cursor workers wait on, so claims stay near the next paste.
-struct Gate {
-    pasted: AtomicUsize,
-    waiters: AtomicUsize,
-    mu: Mutex<()>,
+/// The canvas bytes worth a band of their own in an in-order run. A canvas of
+/// less than two bands' worth is one band, which one worker at a time pastes
+/// into, as the smallest units are pasted in less time than it takes a second
+/// thread to come and help.
+///
+/// Bands of 32 to 128 KiB took the same time on an Arm laptop and on an x86
+/// server, and wider ones more, since a coarse level of a mosaic is a small
+/// canvas that is pasted from a great many pieces.
+const BAND_BYTES: usize = 1 << 17;
+
+/// How many rows each band of an in-order run's canvas has.
+///
+/// A unit is pasted in about four parts, so that units side by side, which
+/// reach into the same bands, can each be pasted into a different one. No
+/// unit reaches into more bands than [`Bands`] has bits.
+fn band_rows<U>(jobs: &[Job<U>], height: u32, stride: usize) -> u32 {
+    let filled = jobs.iter().filter(|job| !job.dst.is_empty()).map(|job| job.dst.height());
+    let (count, sum, tallest) =
+        filled.fold((0u64, 0u64, 0), |(count, sum, most), h| (count + 1, sum + u64::from(h), h.max(most)));
+    let mean = (sum / count.max(1)) as u32;
+    let bands = (u64::from(height) * stride as u64 / BAND_BYTES as u64).clamp(1, u64::from(height.max(1))) as u32;
+    height.div_ceil(bands).max(mean / 4).max(tallest.div_ceil(u64::BITS - 1)).max(1)
+}
+
+/// What a worker of an in-order run does next.
+enum Task<D> {
+    /// Decode the job of this index.
+    Decode(usize),
+    /// Paste the decoded unit of a job into these bands, which are
+    /// neighbours.
+    Paste { job: usize, bands: Bands, unit: Arc<D> },
+}
+
+/// What a worker of an in-order run has just done.
+enum Did<D> {
+    Nothing,
+    /// Decoded a job, whose unit is here unless there is nothing to paste.
+    Decoded { job: usize, unit: Option<Arc<D>> },
+    Pasted { job: usize, bands: Bands },
+}
+
+/// A set of bands that lie within 64 of each other.
+#[derive(Debug, Clone, Copy)]
+struct Bands {
+    first: usize,
+    /// A bit for each band from `first` on, the lowest for `first`.
+    bits: u64,
+}
+
+impl Bands {
+    const NONE: Bands = Bands { first: 0, bits: 0 };
+
+    fn bit(self, band: usize) -> u64 {
+        band.checked_sub(self.first).and_then(|k| 1u64.checked_shl(k as u32)).unwrap_or(0)
+    }
+
+    fn has(self, band: usize) -> bool {
+        self.bits & self.bit(band) != 0
+    }
+
+    /// The last band of a set that has one.
+    fn last(self) -> usize {
+        self.first + self.bits.ilog2() as usize
+    }
+
+    fn insert(&mut self, band: usize) {
+        self.bits |= self.bit(band);
+    }
+
+    fn remove(&mut self, band: usize) {
+        self.bits &= !self.bit(band);
+    }
+
+    /// The bands from `band` on up to the first that is not in the set.
+    fn run_from(self, band: usize) -> Self {
+        let bits = self.bits >> (band - self.first);
+        let run = (!bits).trailing_zeros();
+        Bands { first: band, bits: u64::MAX.checked_shr(u64::BITS - run).unwrap_or(0) }
+    }
+
+    fn iter(self) -> impl Iterator<Item = usize> {
+        let mut bits = self.bits;
+        std::iter::from_fn(move || {
+            let band = (bits != 0).then(|| self.first + bits.trailing_zeros() as usize);
+            bits &= bits.wrapping_sub(1);
+            band
+        })
+    }
+}
+
+/// The jobs of an in-order run, and how far the units under way have come.
+///
+/// Workers ask for their tasks one at a time and with the state locked. Jobs
+/// are handed out in order, so every earlier unit that is not pasted to the
+/// end is in [`State::held`]. What is under a part is looked up when its job
+/// is handed out and when something under it has been pasted, and never to
+/// find a task, so that workers with nothing to do cost the others no time.
+struct Line<'j, U, D> {
+    jobs: &'j [Job<U>],
+    /// How many bands the canvas is cut into, and the rows to each.
+    bands: usize,
+    band_rows: u32,
+    /// The most units decoding or held at once.
+    window: usize,
+    state: Mutex<State<D>>,
+    /// Told when there may be a task for a worker that found none.
     moved: Condvar,
-    stop: AtomicBool,
 }
 
-impl Gate {
-    fn new() -> Self {
-        Gate {
-            pasted: AtomicUsize::new(0),
-            waiters: AtomicUsize::new(0),
-            mu: Mutex::new(()),
-            moved: Condvar::new(),
-            stop: AtomicBool::new(false),
+struct State<D> {
+    /// The next job to decode.
+    next: usize,
+    /// The units that are decoding or not pasted to the end, in job order.
+    held: Vec<Held<D>>,
+    /// Whether a worker is pasting into each band.
+    busy: Vec<bool>,
+    /// Workers asleep until there is a task for them.
+    asleep: usize,
+    /// Whether a worker failed, and the rest are to leave.
+    stopped: bool,
+}
+
+/// A unit that is decoding, or decoded and not pasted to the end.
+struct Held<D> {
+    job: usize,
+    /// The bands it is still to be pasted into.
+    todo: Bands,
+    /// Those of them with no earlier unit still to be pasted under it, and
+    /// not handed out.
+    free: Bands,
+    /// How many of them are not handed out.
+    left: u32,
+    /// The decoded unit, from when there is one until its last band is handed
+    /// out. Whoever pastes that one has the unit then, so it is freed before
+    /// its place here is given to another, and a window of them is the most
+    /// there ever are.
+    unit: Option<Arc<D>>,
+}
+
+impl<D> State<D> {
+    /// Where the unit of `job`, which is under way, is in `held`.
+    fn place_of(&self, job: usize) -> usize {
+        self.held.partition_point(|h| h.job < job)
+    }
+}
+
+impl<'j, U, D> Line<'j, U, D> {
+    fn new(jobs: &'j [Job<U>], bands: usize, band_rows: u32, window: usize) -> Self {
+        let held = Vec::with_capacity(window.min(jobs.len()));
+        let state = State { next: 0, held, busy: vec![false; bands], asleep: 0, stopped: false };
+        Line { jobs, bands, band_rows, window, state: Mutex::new(state), moved: Condvar::new() }
+    }
+
+    /// The bands a destination reaches into.
+    fn reach(&self, dst: LevelRect) -> Bands {
+        if dst.is_empty() || self.bands == 0 {
+            return Bands::NONE;
+        }
+        let (first, last) = (dst.y0 / self.band_rows, (dst.y1 - 1) / self.band_rows);
+        Bands { first: first as usize, bits: u64::MAX >> (u64::BITS - 1 - (last - first)) }
+    }
+
+    /// The bands in which the destinations of two jobs meet.
+    fn meet(&self, a: usize, b: usize) -> Bands {
+        let (a, b) = (self.jobs[a].dst, self.jobs[b].dst);
+        let (x0, x1) = (a.x0.max(b.x0), a.x1.min(b.x1));
+        let (y0, y1) = (a.y0.max(b.y0), a.y1.min(b.y1));
+        if x0 < x1 && y0 < y1 { self.reach(LevelRect::new(x0, y0, x1, y1)) } else { Bands::NONE }
+    }
+
+    /// The canvas rows of `dst` that lie in `band`.
+    fn rows_in(&self, dst: LevelRect, band: usize) -> Range<u32> {
+        let top = band as u32 * self.band_rows;
+        dst.y0.max(top)..dst.y1.min(top.saturating_add(self.band_rows))
+    }
+
+    /// The first part that can be pasted now, as the place of its unit in
+    /// `state.held` and its band.
+    fn ready(&self, state: &State<D>) -> Option<(usize, usize)> {
+        let decoded = state.held.iter().enumerate().filter(|(_, held)| held.unit.is_some());
+        decoded.flat_map(|(at, held)| held.free.iter().map(move |band| (at, band))).find(|&(_, band)| !state.busy[band])
+    }
+
+    /// The rows of `dst` in `band`, whose canvas this is.
+    fn part<'c>(&self, canvas: &'c mut Canvas, dst: LevelRect, band: usize) -> DstRows<'c> {
+        let (rows, top) = (self.rows_in(dst, band), band as u32 * self.band_rows);
+        canvas.rows(LevelRect::new(dst.x0, rows.start - top, dst.x1, rows.end - top))
+    }
+
+    /// Whether another unit may be decoded before one is pasted to the end.
+    fn has_room(&self, state: &State<D>) -> bool {
+        state.next < self.jobs.len() && state.held.len() < self.window
+    }
+
+    /// Take note of what a worker `did`, and leave the state locked.
+    fn note(&self, did: Did<D>) -> MutexGuard<'_, State<D>> {
+        let mut state = lock(&self.state);
+        let at = match did {
+            Did::Nothing => return state,
+            Did::Decoded { job, unit } => {
+                let at = state.place_of(job);
+                state.held[at].unit = unit;
+                at
+            }
+            Did::Pasted { job, bands } => {
+                let at = state.place_of(job);
+                for band in bands.iter() {
+                    state.busy[band] = false;
+                    state.held[at].todo.remove(band);
+                    self.free_over(&mut state, at, band);
+                }
+                at
+            }
+        };
+        if state.held[at].todo.bits == 0 {
+            state.held.remove(at);
+        }
+        state
+    }
+
+    /// Free the parts in `band` that waited for the unit at `at` and for no
+    /// other.
+    fn free_over(&self, state: &mut State<D>, at: usize, band: usize) {
+        let pasted = state.held[at].job;
+        for later in at + 1..state.held.len() {
+            let (earlier, later) = state.held.split_at_mut(later);
+            let later = &mut later[0];
+            let over = |job: usize| self.meet(job, later.job).has(band);
+            if later.todo.has(band)
+                && !later.free.has(band)
+                && over(pasted)
+                && !earlier.iter().any(|held| held.todo.has(band) && over(held.job))
+            {
+                later.free.insert(band);
+            }
         }
     }
 
-    fn advance(&self, next: usize) {
-        self.pasted.store(next, Ordering::Release);
-        std::sync::atomic::fence(Ordering::SeqCst);
-        if self.waiters.load(Ordering::Acquire) > 0 {
-            let _held = lock(&self.mu);
-            self.moved.notify_all();
+    /// A task for a worker, which is a paste when one is ready.
+    ///
+    /// A unit pasted in one go takes less work than one pasted in parts. So a
+    /// worker takes every band of a unit that it can, unless other units wait
+    /// to be pasted. It then takes one band and leaves the rest to others.
+    fn take(&self, state: &mut State<D>) -> Option<Task<D>> {
+        if let Some((at, band)) = self.ready(state) {
+            let others_wait = state.held.iter().enumerate().any(|(other, held)| other != at && held.unit.is_some());
+            let mut bands = state.held[at].free.run_from(band);
+            if others_wait {
+                bands.bits = 1;
+            }
+            if let Some(taken) = bands.iter().find(|&band| state.busy[band]) {
+                bands.bits &= bands.bit(taken) - 1;
+            }
+            let held = &mut state.held[at];
+            for band in bands.iter() {
+                state.busy[band] = true;
+                held.free.remove(band);
+                held.left -= 1;
+            }
+            let unit = if held.left == 0 { held.unit.take() } else { held.unit.clone() };
+            return Some(Task::Paste { job: held.job, bands, unit: unit.expect("a ready part has its unit") });
+        }
+        if !self.has_room(state) {
+            return None;
+        }
+        let job = state.next;
+        state.next += 1;
+        let todo = self.reach(self.jobs[job].dst);
+        let mut free = todo;
+        for held in &state.held {
+            self.meet(held.job, job).iter().filter(|&band| held.todo.has(band)).for_each(|band| free.remove(band));
+        }
+        state.held.push(Held { job, todo, free, left: todo.bits.count_ones(), unit: None });
+        Some(Task::Decode(job))
+    }
+
+    /// Take note of what this worker `did` and give it its next task. Sleeps
+    /// while every task waits for other workers. `None` when the worker is to
+    /// leave, which is so once every job is handed out and no part is ready.
+    /// The workers still at a unit then paste the parts that wait for it.
+    fn next(&self, did: Did<D>) -> Option<Task<D>> {
+        let mut state = self.note(did);
+        loop {
+            if state.stopped {
+                return None;
+            }
+            if let Some(task) = self.take(&mut state) {
+                // What this worker did may have made room for more than the
+                // task it takes. Whoever is woken for that looks for more in
+                // turn.
+                if state.asleep > 0 {
+                    if state.next == self.jobs.len() {
+                        self.moved.notify_all();
+                    } else if self.has_room(&state) || self.ready(&state).is_some() {
+                        self.moved.notify_one();
+                    }
+                }
+                return Some(task);
+            }
+            if state.next == self.jobs.len() {
+                return None;
+            }
+            state.asleep += 1;
+            state = self.moved.wait(state).unwrap_or_else(|p| p.into_inner());
+            state.asleep -= 1;
         }
     }
 
-    fn wait_for_window(&self, index: usize, window: usize) {
-        if index < self.pasted.load(Ordering::Acquire) + window || self.stopped() {
-            return;
-        }
-        let mut guard = lock(&self.mu);
-        self.waiters.fetch_add(1, Ordering::SeqCst);
-        // Pairs with the fences in `advance` and `halt`: either the loads
-        // below see what those stored, or those see this waiter and wake it.
-        // A halt comes once, so a waiter that missed it would sleep for good.
-        std::sync::atomic::fence(Ordering::SeqCst);
-        while index >= self.pasted.load(Ordering::Acquire) + window && !self.stopped() {
-            guard = self.moved.wait(guard).unwrap_or_else(|p| p.into_inner());
-        }
-        self.waiters.fetch_sub(1, Ordering::Relaxed);
-    }
-
+    /// Have every worker leave once it is done with its task.
     fn halt(&self) {
-        self.stop.store(true, Ordering::Release);
-        std::sync::atomic::fence(Ordering::SeqCst);
-        if self.waiters.load(Ordering::Acquire) > 0 {
-            let _held = lock(&self.mu);
-            self.moved.notify_all();
-        }
-    }
-
-    fn stopped(&self) -> bool {
-        self.stop.load(Ordering::Acquire)
+        lock(&self.state).stopped = true;
+        self.moved.notify_all();
     }
 }
 
-/// Halts the gate when a worker or the paster unwinds, so no thread waits on
-/// a paste that will never come.
-struct HaltOnPanic<'a>(&'a Gate);
+/// Halts the run when a worker unwinds, so that none waits for a paste that
+/// will never come.
+struct HaltOnPanic<'a, 'j, U, D>(&'a Line<'j, U, D>);
 
-impl Drop for HaltOnPanic<'_> {
+impl<U, D> Drop for HaltOnPanic<'_, '_, U, D> {
     fn drop(&mut self) {
         if std::thread::panicking() {
             self.0.halt();
@@ -583,100 +879,78 @@ impl Drop for HaltOnPanic<'_> {
     }
 }
 
-/// The decoded units of an in-order run waiting for their turn, and the next
-/// job to paste, stored in a fixed power-of-two ring buffer indexed by
-/// `job_index & mask`.
-struct Held<D> {
-    units: Vec<Option<D>>,
-    mask: usize,
-    cursor: usize,
-}
-
-impl<D> Held<D> {
-    fn new(window: usize) -> Self {
-        let len = window.max(1).next_power_of_two();
-        let mut units = Vec::with_capacity(len);
-        units.resize_with(len, || None);
-        Held { units, mask: len - 1, cursor: 0 }
-    }
-}
-
-fn in_order<U: Sync, D: Send>(
+/// [`run`] with [`Paste::InOrder`] on more than one worker, over a canvas cut
+/// into bands of `band_rows` rows. No job's destination may reach into more
+/// than 64 of them.
+fn in_order<U: Clone + Sync, D: Send + Sync>(
     canvas: Canvas,
     jobs: &[Job<U>],
     workers: usize,
+    band_rows: u32,
     decode: &(impl Fn(&Job<U>) -> Result<D> + Sync),
     put: &(impl Fn(&Job<U>, &D, &mut DstRows) + Sync),
 ) -> Result<()> {
-    let window = 2 * workers;
-    let gate = Gate::new();
-    let held = Mutex::new(Held::new(window));
-    // The canvas, which the worker pasting holds.
-    let canvas = Mutex::new(canvas);
-    let next = AtomicUsize::new(0);
+    let stride = canvas.stride();
+    let Canvas { buf, width, bpp, .. } = canvas;
+    // Each band is lent to the worker that pastes into it, and `Line` gives
+    // it to one at a time. A canvas without bytes has no bands.
+    let bands: Vec<Mutex<Canvas>> = buf
+        .chunks_mut((band_rows as usize).saturating_mul(stride).max(1))
+        .map(|buf| Mutex::new(Canvas { width, height: (buf.len() / stride) as u32, bpp, buf }))
+        .collect();
+    let line = Line::new(jobs, bands.len(), band_rows, 2 * workers);
     let failed = FirstError::new();
     let budget = inner_parallelism();
     let threads = UnitThreads::new(jobs.len(), budget);
-    // Paste the units next in line for as long as this worker holds the
-    // canvas. A unit handed in while another worker holds it is left to that
-    // worker, which looks again once it lets go, so the hand-in never waits.
-    let paste = || loop {
-        let mut canvas = match canvas.try_lock() {
-            Ok(canvas) => canvas,
-            Err(_) => return,
+    let paste = |job: &Job<U>, reached: Bands, unit: &D| {
+        let (dst, first) = (job.dst, reached.first);
+        let rows = line.rows_in(dst, first).start..line.rows_in(dst, reached.last()).end;
+        let put = |dst: &mut DstRows| {
+            if (rows.start, rows.end) == (job.dst.y0, job.dst.y1) {
+                put(job, unit, dst);
+            } else {
+                put(&job.cut(rows.clone()), unit, dst);
+            }
         };
-        loop {
-            let (i, unit) = {
-                let mut h = lock(&held);
-                let i = h.cursor;
-                let slot = i & h.mask;
-                match h.units[slot].take() {
-                    Some(unit) if !gate.stopped() => (i, unit),
-                    _ => break,
+        // The worker has these bands to itself, so no lock here is waited for.
+        if reached.bits == 1 {
+            put(&mut line.part(&mut lock(&bands[first]), dst, first));
+        } else {
+            let mut held: Vec<_> = reached.iter().map(|band| (band, lock(&bands[band]))).collect();
+            let parts = held.iter_mut().map(|(band, canvas)| line.part(canvas, dst, *band));
+            put(&mut DstRows(DstRowsInner::Slices(parts.flat_map(DstRows::into_slices).collect())));
+        }
+    };
+    let work = || {
+        let _halt = HaltOnPanic(&line);
+        let mut did = Did::Nothing;
+        while let Some(task) = line.next(did) {
+            did = match task {
+                Task::Decode(job) => match threads.of(job).pin(|| decode(&jobs[job])) {
+                    Ok(unit) => {
+                        let mut unit = Some(Arc::new(unit));
+                        if line.reach(jobs[job].dst).bits == 0
+                            && let Some(unit) = unit.take()
+                        {
+                            put(&jobs[job], &unit, &mut DstRows::empty());
+                        }
+                        Did::Decoded { job, unit }
+                    }
+                    Err(e) => {
+                        failed.record(job, e);
+                        line.halt();
+                        return;
+                    }
+                },
+                Task::Paste { job, bands, unit } => {
+                    paste(&jobs[job], bands, &unit);
+                    Did::Pasted { job, bands }
                 }
             };
-            put(&jobs[i], &unit, &mut canvas.rows(jobs[i].dst));
-            lock(&held).cursor = i + 1;
-            gate.advance(i + 1);
-        }
-        drop(canvas);
-        let h = lock(&held);
-        let slot = h.cursor & h.mask;
-        if gate.stopped() || h.units[slot].is_none() {
-            return;
         }
     };
-    // The job at the cursor never waits for the window, so a worker holding
-    // it always finishes, and a worker that runs alone claims and pastes
-    // every job in turn.
-    let work = || {
-        let _halt = HaltOnPanic(&gate);
-        while !gate.stopped() {
-            let i = next.fetch_add(1, Ordering::Relaxed);
-            let Some(job) = jobs.get(i) else { return };
-            gate.wait_for_window(i, window);
-            if gate.stopped() {
-                return;
-            }
-            match threads.of(i).pin(|| decode(job)) {
-                Ok(unit) => {
-                    let mut h = lock(&held);
-                    let slot = i & h.mask;
-                    debug_assert!(h.units[slot].is_none());
-                    h.units[slot] = Some(unit);
-                    drop(h);
-                    paste();
-                }
-                Err(e) => {
-                    failed.record(i, e);
-                    gate.halt();
-                    return;
-                }
-            }
-        }
-    };
-    // One worker more than the decodes, as when the calling thread pasted
-    // while the others decoded: pasting a large read is a large share of it.
+    // One worker more than the decodes, since pasting a large read is a large
+    // share of it.
     pool::team(budget.max(workers + 1), || pool::for_units(workers + 1, workers + 1, |_| pin(1, work)));
     failed.into_result()
 }
@@ -684,6 +958,7 @@ fn in_order<U: Sync, D: Send>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     const BPP: usize = 3;
 
@@ -707,19 +982,55 @@ mod tests {
     }
 
     /// A halt reaches a worker that is on its way to sleep. It comes once, so
-    /// one that is missed leaves the worker asleep for good. The processors
-    /// this was run on never miss it, and Miri does within a few rounds when
-    /// the gate's fences do not pair up.
+    /// one that is missed would leave the worker asleep for good.
     #[test]
     fn a_halt_wakes_a_worker_that_waits_for_the_window() {
+        let jobs = [Job { unit: (), src: LevelRect::new(0, 0, 1, 1), dst: LevelRect::new(0, 0, 1, 1) }; 2];
         for _ in 0..if cfg!(miri) { 30 } else { 500 } {
-            let gate = Gate::new();
+            let line: Line<(), ()> = Line::new(&jobs, 1, 1, 1);
+            assert!(matches!(line.next(Did::Nothing), Some(Task::Decode(0))));
             std::thread::scope(|s| {
-                s.spawn(|| gate.wait_for_window(16, 16));
-                gate.halt();
+                // The only unit the window holds never finishes.
+                s.spawn(|| assert!(line.next(Did::Nothing).is_none()));
+                line.halt();
             });
-            assert_eq!(gate.waiters.load(Ordering::Relaxed), 0);
+            assert_eq!(lock(&line.state).asleep, 0);
         }
+    }
+
+    /// A worker that sleeps because the window is full is woken once there is
+    /// a part for it, beside the one that the worker which made it ready takes.
+    #[test]
+    fn a_sleeping_worker_is_woken_for_a_part() {
+        let rect = LevelRect::new(0, 0, 1, 2);
+        let jobs = [Job { unit: (), src: rect, dst: rect }; 3];
+        let line: Line<(), ()> = Line::new(&jobs, 2, 1, 2);
+        assert!(matches!(line.next(Did::Nothing), Some(Task::Decode(0))));
+        assert!(matches!(line.next(Did::Nothing), Some(Task::Decode(1))));
+        // The unit over the first waits, so the first is pasted in parts.
+        drop(line.note(Did::Decoded { job: 1, unit: Some(Arc::new(())) }));
+        let pastes = |task: Option<Task<()>>, at: usize| {
+            matches!(task, Some(Task::Paste { job: 0, bands, .. }) if (bands.first, bands.bits) == (at, 1))
+        };
+        let [slept, first, woken] = [const { AtomicBool::new(false) }; 3];
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                woken.store(pastes(line.next(Did::Nothing), 1), Ordering::SeqCst);
+            });
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            let waits = |done: &dyn Fn() -> bool| {
+                while !done() && std::time::Instant::now() < until {
+                    std::thread::yield_now();
+                }
+            };
+            waits(&|| lock(&line.state).asleep == 1);
+            slept.store(lock(&line.state).asleep == 1, Ordering::SeqCst);
+            let mine = line.next(Did::Decoded { job: 0, unit: Some(Arc::new(())) });
+            first.store(pastes(mine, 0), Ordering::SeqCst);
+            waits(&|| woken.load(Ordering::SeqCst));
+            line.halt();
+        });
+        assert_eq!([slept, first, woken].map(AtomicBool::into_inner), [true; 3]);
     }
 
     /// The grid's jobs tile the region exactly. Every pixel of the canvas
@@ -757,7 +1068,7 @@ mod tests {
         assert_eq!(lowered.map(|u| u + 1).unit, 1);
     }
 
-    fn read<U: Sync>(
+    fn read<U: Clone + Sync>(
         threads: usize,
         w: u32,
         h: u32,
@@ -867,6 +1178,399 @@ mod tests {
         let one = read(1, 10, 4, &jobs, Paste::InOrder, (4, 4)).unwrap();
         let many = read(2, 10, 4, &jobs, Paste::InOrder, (4, 4)).unwrap();
         assert!(one == many);
+    }
+
+    /// Numbers drawn from a seed.
+    struct Draw(u64);
+
+    impl Draw {
+        /// A number below `n`.
+        fn below(&mut self, n: u32) -> u32 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            ((z ^ (z >> 31)) % u64::from(n)) as u32
+        }
+
+        /// A range within `0..n` that may be empty.
+        fn span(&mut self, n: u32) -> (u32, u32) {
+            let (a, b) = (self.below(n + 1), self.below(n + 1));
+            (a.min(b), a.max(b))
+        }
+
+        /// A canvas and a list of jobs over it. They overlap, touch, lie in
+        /// one another, repeat, cross the canvas either way or fill nothing,
+        /// and some read fewer rows or columns than they have room for. A
+        /// job's unit is its index.
+        fn layout(&mut self, most: u32) -> (u32, u32, Vec<Job<usize>>) {
+            let (w, h) = (1 + self.below(40), 1 + self.below(40));
+            let mut jobs: Vec<Job<usize>> = Vec::new();
+            for unit in 0..1 + self.below(most) as usize {
+                let last = jobs.last().map_or(LevelRect::new(0, 0, w, h), |job| job.dst);
+                let ((x0, x1), (y0, y1)) = (self.span(w), self.span(h));
+                let dst = match self.below(9) {
+                    0 => LevelRect::new(0, y0, w, y1),
+                    1 => LevelRect::new(x0, 0, x1, h),
+                    2 => LevelRect::new(0, 0, w, h),
+                    3 => last,
+                    4 => LevelRect::new(last.x1, last.y0, last.x1 + self.below(w - last.x1 + 1), last.y1),
+                    5 => LevelRect::new(last.x0, last.y1, last.x1, last.y1 + self.below(h - last.y1 + 1)),
+                    6 => {
+                        let ((a, b), (c, d)) = (self.span(last.width()), self.span(last.height()));
+                        LevelRect::new(last.x0 + a, last.y0 + c, last.x0 + b, last.y0 + d)
+                    }
+                    _ => LevelRect::new(x0, y0, x1, y1),
+                };
+                let (x, y) = (self.below(4), self.below(4));
+                let short = |n: u32, by: u32| if by < 6 { n } else { n.saturating_sub(by - 5) };
+                let (cols, rows) = (short(dst.width(), self.below(8)), short(dst.height(), self.below(8)));
+                jobs.push(Job { unit, src: LevelRect::new(x, y, x + cols, y + rows), dst });
+            }
+            (w, h, jobs)
+        }
+    }
+
+    /// A decoded unit that is counted for as long as it lives.
+    struct Counted<'a> {
+        pixels: Vec<u8>,
+        alive: &'a AtomicUsize,
+    }
+
+    impl Drop for Counted<'_> {
+        fn drop(&mut self) {
+            self.alive.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// What `jobs` leave on a canvas when one is pasted after the other,
+    /// pixel by pixel.
+    fn in_turn(w: u32, h: u32, jobs: &[Job<usize>]) -> Vec<u8> {
+        let mut out = vec![0u8; (w * h) as usize * BPP];
+        for job in jobs {
+            let (src, dst) = (job.src, job.dst);
+            let unit = unit_for(job.unit, src.x1, src.y1);
+            for y in 0..src.height().min(dst.height()) {
+                for x in 0..src.width().min(dst.width()) {
+                    let from = ((src.y0 + y) * src.x1 + src.x0 + x) as usize * BPP;
+                    let to = ((dst.y0 + y) * w + dst.x0 + x) as usize * BPP;
+                    out[to..to + BPP].copy_from_slice(&unit[from..from + BPP]);
+                }
+            }
+        }
+        out
+    }
+
+    /// What goes wrong at a job of [`paste_parts`].
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Fault {
+        None,
+        Error,
+        DecodePanic,
+        PastePanic,
+    }
+
+    /// How a run of [`paste_parts`] went.
+    struct Went {
+        /// What the run returned, or the job whose panic it raised.
+        result: std::result::Result<Result<()>, usize>,
+        out: Vec<u8>,
+        /// The canvas rows each job was pasted into, a range for each part.
+        parts: Vec<Vec<Range<u32>>>,
+        /// The faults that were met, each with its job.
+        met: Vec<(usize, Fault)>,
+        /// The most units alive at once, and those left at the end.
+        most: usize,
+        left: usize,
+    }
+
+    /// Paste `jobs` in order into bands of `band_rows` rows, each decode and
+    /// paste taking as long as `draw` says.
+    fn paste_parts(
+        draw: &mut Draw,
+        (w, h): (u32, u32),
+        jobs: &[Job<usize>],
+        faults: &[Fault],
+        threads: usize,
+        band_rows: u32,
+    ) -> Went {
+        let waits: Vec<u32> = jobs.iter().map(|_| draw.below(4) * draw.below(8)).collect();
+        let pause = |job: usize| (0..waits[job]).for_each(|_| std::thread::yield_now());
+        let (alive, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let parts = Mutex::new(vec![Vec::new(); jobs.len()]);
+        let met = Mutex::new(Vec::new());
+        let mut out = vec![0u8; (w * h) as usize * BPP];
+        let decode = |job: &Job<usize>| {
+            most.fetch_max(alive.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            let unit = Counted { pixels: unit_for(job.unit, job.src.x1, job.src.y1), alive: &alive };
+            pause(job.unit);
+            match faults[job.unit] {
+                fault @ Fault::Error => {
+                    lock(&met).push((job.unit, fault));
+                    Err(Error::Parse(job.unit.to_string()))
+                }
+                fault @ Fault::DecodePanic => {
+                    lock(&met).push((job.unit, fault));
+                    std::panic::resume_unwind(Box::new(job.unit))
+                }
+                _ => Ok(unit),
+            }
+        };
+        let put = |job: &Job<usize>, unit: &Counted, dst: &mut DstRows| {
+            pause(jobs.len() - 1 - job.unit);
+            if faults[job.unit] == Fault::PastePanic {
+                lock(&met).push((job.unit, Fault::PastePanic));
+                std::panic::resume_unwind(Box::new(job.unit));
+            }
+            let whole = jobs[job.unit].dst;
+            assert_eq!((job.dst.x0, job.dst.x1), (whole.x0, whole.x1));
+            assert_eq!(dst.len(), if whole.is_empty() { 0 } else { job.dst.height() as usize });
+            assert!(dst.rows_mut().all(|row| row.len() == whole.width() as usize * BPP));
+            copy_rect(&unit.pixels, job.src.x1 as usize * BPP, job.src, BPP, dst);
+            lock(&parts)[job.unit].push(job.dst.y0..job.dst.y1);
+        };
+        let canvas = Canvas::new(&mut out, w, h, BPP).unwrap();
+        let run = || pin(threads, || in_order(canvas, jobs, threads.min(jobs.len()), band_rows, &decode, &put));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).map_err(|p| *p.downcast::<usize>().unwrap());
+        let (parts, met) = (parts.into_inner().unwrap(), met.into_inner().unwrap());
+        Went { result, out, parts, met, most: most.into_inner(), left: alive.into_inner() }
+    }
+
+    /// Rounds of a drawn test, and the most jobs in each.
+    const ROUNDS: (u64, u32) = if cfg!(miri) { (3, 8) } else { (200, 40) };
+
+    #[test]
+    fn parts_pasted_side_by_side_match_pasting_in_turn() {
+        let mut cut = 0;
+        for seed in 0..ROUNDS.0 {
+            let draw = &mut Draw(seed);
+            let (w, h, jobs) = draw.layout(ROUNDS.1);
+            let want = in_turn(w, h, &jobs);
+            let faults = vec![Fault::None; jobs.len()];
+            for threads in [2, 3, 8] {
+                let band_rows = 1 + draw.below(h);
+                let went = paste_parts(draw, (w, h), &jobs, &faults, threads, band_rows);
+                let case = format!("seed {seed}, {threads} threads, bands of {band_rows}");
+                went.result.unwrap().unwrap();
+                assert!(went.out == want, "{case}");
+                // Each job's parts are its rows cut at edges of bands.
+                for (job, mut parts) in jobs.iter().zip(went.parts) {
+                    parts.sort_by_key(|p| p.start);
+                    let (first, last) = (parts[0].start, parts[parts.len() - 1].end);
+                    assert_eq!((first, last), (job.dst.y0, job.dst.y1), "{case}, {job:?}");
+                    for pair in parts.windows(2) {
+                        assert!(pair[0].end == pair[1].start && pair[0].end % band_rows == 0, "{case}, {job:?}: {parts:?}");
+                    }
+                    cut += parts.len() - 1;
+                }
+                assert!(went.most <= 2 * threads.min(jobs.len()), "{} units at once, {case}", went.most);
+                assert_eq!(went.left, 0, "{case}");
+            }
+        }
+        assert!(cfg!(miri) || cut > ROUNDS.0 as usize, "{cut} cuts");
+    }
+
+    /// A part is handed out as soon as no earlier unit is still to be pasted
+    /// under it and no sooner, whatever order the workers finish in. One
+    /// thread stands in for all of them and looks at the pixels.
+    #[test]
+    fn a_part_is_handed_out_once_the_units_under_it_are_pasted() {
+        for seed in 0..ROUNDS.0 {
+            let draw = &mut Draw(seed + 2_000_000);
+            let (w, h, jobs) = draw.layout(ROUNDS.1);
+            let band_rows = 1 + draw.below(h);
+            let bands_all = h.div_ceil(band_rows) as usize;
+            let window = 1 + draw.below(9) as usize;
+            let line: Line<usize, ()> = Line::new(&jobs, bands_all, band_rows, window);
+            // Every pixel's units that are not pasted there yet, by job, and
+            // what the workers are at.
+            let mut under = vec![std::collections::BTreeSet::new(); (w * h) as usize];
+            let cells = |job: usize, band: usize| {
+                let (dst, top) = (jobs[job].dst, band as u32 * band_rows);
+                (dst.y0..dst.y1)
+                    .filter(move |y| (top..top + band_rows).contains(y))
+                    .flat_map(move |y| (dst.x0..dst.x1).map(move |x| (y * w + x) as usize))
+            };
+            for job in 0..jobs.len() {
+                (0..bands_all).flat_map(|band| cells(job, band)).for_each(|at| _ = under[at].insert(job));
+            }
+            let (mut decoded, mut at_work) = (vec![false; jobs.len()], Vec::new());
+            let workers = 1 + draw.below(6) as usize;
+            loop {
+                while at_work.len() < workers {
+                    let mut state = line.note(Did::Nothing);
+                    let task = line.take(&mut state);
+                    let busy = |band: usize| at_work.iter().any(|t| matches!(t, Task::Paste { bands, .. } if bands.has(band)));
+                    let may_paste = |job: usize, band: usize| {
+                        let mut left = cells(job, band).filter(|&at| under[at].contains(&job)).peekable();
+                        decoded[job] && !busy(band) && left.peek().is_some() && left.all(|at| under[at].first() == Some(&job))
+                    };
+                    match &task {
+                        Some(Task::Paste { job, bands, .. }) => {
+                            assert!(bands.iter().all(|band| may_paste(*job, band)), "seed {seed}: {job} in {bands:?}");
+                            let handed_out = |job: usize, band: usize| {
+                                at_work.iter().any(|t| matches!(t, Task::Paste { job: j, bands, .. } if *j == job && bands.has(band)))
+                            };
+                            let waits = |job: usize, band: usize| {
+                                decoded[job] && !handed_out(job, band) && cells(job, band).any(|at| under[at].contains(&job))
+                            };
+                            let other = (0..jobs.len()).any(|other| other != *job && (0..bands_all).any(|band| waits(other, band)));
+                            // All that can be pasted at once goes to one
+                            // worker, or one band of it when others wait.
+                            let longer = may_paste(*job, bands.last() + 1);
+                            assert!(if other { bands.iter().count() == 1 } else { !longer }, "seed {seed}: {job} in {bands:?}");
+                        }
+                        _ => {
+                            let missed = (0..jobs.len()).flat_map(|job| (0..bands_all).map(move |band| (job, band)));
+                            assert_eq!(missed.clone().find(|&(job, band)| may_paste(job, band)), None, "seed {seed}");
+                        }
+                    }
+                    assert!(state.held.len() <= window);
+                    drop(state);
+                    match task {
+                        Some(task) => at_work.push(task),
+                        None => break,
+                    }
+                }
+                if at_work.is_empty() {
+                    break;
+                }
+                let did = match at_work.swap_remove(draw.below(at_work.len() as u32) as usize) {
+                    Task::Decode(job) => {
+                        decoded[job] = true;
+                        Did::Decoded { job, unit: (!jobs[job].dst.is_empty()).then(|| Arc::new(())) }
+                    }
+                    Task::Paste { job, bands, .. } => {
+                        bands.iter().flat_map(|band| cells(job, band)).for_each(|at| _ = under[at].remove(&job));
+                        Did::Pasted { job, bands }
+                    }
+                };
+                drop(line.note(did));
+            }
+            assert!(decoded.iter().all(|&d| d) && under.iter().all(|jobs| jobs.is_empty()), "seed {seed}");
+            assert!(lock(&line.state).held.is_empty());
+        }
+    }
+
+    /// Wherever a decode or a paste fails, the run ends, frees its units and
+    /// reports the error of the first unit in the list that has one, or
+    /// raises a panic.
+    #[test]
+    fn a_failure_anywhere_ends_a_run_that_pastes_in_parts() {
+        for seed in 0..ROUNDS.0 {
+            let draw = &mut Draw(seed + 1_000_000);
+            let (w, h, jobs) = draw.layout(ROUNDS.1);
+            // Errors alone in half of the rounds, and panics too in the rest.
+            let kinds = 1 + 2 * draw.below(2);
+            let mut faults: Vec<Fault> = jobs
+                .iter()
+                .map(|_| match (draw.below(8), draw.below(kinds)) {
+                    (0, 0) => Fault::Error,
+                    (0, 1) => Fault::DecodePanic,
+                    (0, _) => Fault::PastePanic,
+                    _ => Fault::None,
+                })
+                .collect();
+            let at = draw.below(jobs.len() as u32) as usize;
+            if faults.iter().all(|&f| f == Fault::None) {
+                faults[at] = Fault::Error;
+            }
+            for threads in [2, 3, 8] {
+                let band_rows = 1 + draw.below(h);
+                let went = paste_parts(draw, (w, h), &jobs, &faults, threads, band_rows);
+                let case = format!("seed {seed}, {threads} threads, bands of {band_rows}, met {:?}", went.met);
+                // Units are started in order, so the first that fails is
+                // reached before or beside any other that does.
+                let first = faults.iter().position(|&f| f == Fault::Error);
+                match went.result {
+                    Err(job) => assert!(went.met.iter().any(|&(j, f)| j == job && f != Fault::Error), "{case}"),
+                    Ok(Err(Error::Parse(job))) => {
+                        assert!(went.met.iter().all(|&(_, f)| f == Fault::Error), "a panic is raised, {case}");
+                        assert_eq!(Some(job), first.map(|job| job.to_string()), "{case}");
+                    }
+                    other => panic!("{other:?}, {case}"),
+                }
+                assert_eq!(went.left, 0, "{case}");
+            }
+        }
+    }
+
+    /// The first unit decodes until every unit that is not over it has been
+    /// pasted. There are more of those than units may be held at once.
+    #[test]
+    fn a_slow_unit_holds_back_only_the_units_over_it() {
+        let job = |unit: usize, x: u32, y: u32| Job {
+            unit,
+            src: LevelRect::new(0, 0, 4, 4),
+            dst: LevelRect::new(x, y, x + 4, y + 4),
+        };
+        let mut jobs = vec![job(0, 0, 0), job(1, 2, 2)];
+        jobs.extend((0..28).map(|k| job(2 + k, 8 + 4 * (k as u32 % 4), 4 * (k as u32 / 4))));
+        let (rows, early) = (AtomicUsize::new(0), AtomicBool::new(false));
+        let over = AtomicBool::new(false);
+        let mut out = vec![0u8; 24 * 28 * BPP];
+        let canvas = Canvas::new(&mut out, 24, 28, BPP).unwrap();
+        let decode = |job: &Job<usize>| {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while job.unit == 0 && rows.load(Ordering::SeqCst) < 28 * 4 && std::time::Instant::now() < until {
+                std::thread::yield_now();
+            }
+            over.fetch_or(job.unit == 0 && rows.load(Ordering::SeqCst) == 28 * 4, Ordering::SeqCst);
+            Ok(unit_for(job.unit, 4, 4))
+        };
+        let put = |job: &Job<usize>, unit: &Vec<u8>, dst: &mut DstRows| {
+            if job.unit > 1 {
+                rows.fetch_add(dst.len(), Ordering::SeqCst);
+            } else {
+                early.fetch_or(!over.load(Ordering::SeqCst), Ordering::SeqCst);
+            }
+            copy_rect(unit, 4 * BPP, job.src, BPP, dst);
+        };
+        pin(3, || in_order(canvas, &jobs, 3, 3, &decode, &put)).unwrap();
+        assert!(over.into_inner(), "the other units waited for the first");
+        assert!(!early.into_inner(), "the unit over the first did not wait for it");
+        assert!(out == in_turn(24, 28, &jobs));
+    }
+
+    #[test]
+    fn a_band_is_worth_its_bytes_and_a_unit_has_few_of_them() {
+        let rows = |heights: &[u32]| -> Vec<Job<()>> {
+            let rect = |h| LevelRect::new(0, 0, 1, h);
+            heights.iter().map(|&h| Job { unit: (), src: rect(h), dst: rect(h) }).collect()
+        };
+        // Less than two bands' worth is one band, and two bands' worth is two.
+        assert_eq!(band_rows(&rows(&[100; 30]), 512, 2 * BAND_BYTES / 512 - 1), 512);
+        assert_eq!(band_rows(&rows(&[100; 30]), 512, 2 * BAND_BYTES / 512), 256);
+        // Four parts to a unit, unless that is less than a band's worth.
+        assert_eq!(band_rows(&rows(&[400; 30]), 4096, BAND_BYTES / 64), 100);
+        assert_eq!(band_rows(&rows(&[100; 30]), 4096, BAND_BYTES / 64), 64);
+        // One tall unit among short ones still has no more bands than bits.
+        let mut mixed = rows(&[1; 1000]);
+        mixed.extend(rows(&[1_000_000]));
+        let band = band_rows(&mixed, 1_000_000, 1 << 20);
+        assert_eq!(band, 1_000_000u32.div_ceil(63));
+        for (jobs, height, stride) in [(rows(&[]), 9, 9), (rows(&[0, 0]), 9, 9), (rows(&[3]), 9, 0), (rows(&[0]), 0, 9)] {
+            assert!(band_rows(&jobs, height, stride) >= 1);
+        }
+    }
+
+    /// A canvas large enough to be cut into bands, through [`run`].
+    #[test]
+    #[cfg_attr(miri, ignore = "fills megabytes")]
+    fn a_large_in_order_read_matches_across_thread_counts() {
+        let (w, h) = (900, 1000);
+        let jobs: Vec<Job<usize>> = (0..48)
+            .map(|unit| {
+                let (x, y) = (unit as u32 % 6 * 140, unit as u32 / 6 * 120 + unit as u32 % 5);
+                Job { unit, src: LevelRect::new(0, 0, 150, 130), dst: LevelRect::new(x, y, x + 150, y + 130) }
+            })
+            .collect();
+        assert!(band_rows(&jobs, h, w as usize * BPP) <= h / 2);
+        let want = in_turn(w, h, &jobs);
+        for threads in [1, 2, 5, 16] {
+            let got = read(threads, w, h, &jobs, Paste::InOrder, (150, 130)).unwrap();
+            assert!(got == want, "differs at {threads} threads");
+        }
     }
 
     #[test]

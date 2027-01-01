@@ -131,6 +131,7 @@ fn encode_in_chunks(img: &Array, mpp: Option<(f64, f64)>, most: usize) -> Result
 
 /// A decoded PNG of 8-bit samples, as it stores them.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Decoded {
     /// The samples, row by row, `channels` a pixel.
     pub pixels: Vec<u8>,

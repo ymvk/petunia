@@ -10,9 +10,8 @@
 //!
 //! Unlike JPEG 2000 packet headers there is no bit-stuffing, so bits are
 //! consumed straight out of the byte sequence, most significant first.
-//! `IS_BYTE_ALIGNED()` and the byte-alignment padding used at the end of
-//! `IMAGE_PLANE_HEADER()` and the tile headers fall out of [`BitReader::
-//! is_byte_aligned`] / [`BitReader::align_to_byte`].
+//! The byte-alignment padding used at the end of `IMAGE_PLANE_HEADER()` and
+//! the tile headers falls out of [`BitReader::align_to_byte`].
 
 x86_v3_items! {
 use crate::error::{DecodeError, Result};
@@ -42,11 +41,6 @@ impl<'a> BitReader<'a> {
         self.bit_pos
     }
 
-    #[inline(always)]
-    pub fn is_byte_aligned(&self) -> bool {
-        self.bit_pos.is_multiple_of(8)
-    }
-
     /// Consume padding bits up to the next byte boundary.
     ///
     /// The spec spells this as a `while (!IS_BYTE_ALIGNED())
@@ -65,15 +59,6 @@ impl<'a> BitReader<'a> {
     #[inline(always)]
     pub fn seek_byte(&mut self, byte: usize) {
         self.bit_pos = byte.saturating_mul(8);
-    }
-
-    /// Reposition to an absolute bit offset.
-    ///
-    /// Tile headers do not end on a byte boundary, so a band packet's body
-    /// starts mid-byte.
-    #[inline(always)]
-    pub fn seek_bit(&mut self, bit: usize) {
-        self.bit_pos = bit;
     }
 
     #[cold]
@@ -127,39 +112,6 @@ impl<'a> BitReader<'a> {
         let hi = self.u(32, at)?;
         let lo = self.u(n - 32, at)?;
         Ok((hi << (n - 32)) | lo)
-    }
-
-    /// The next 64 bits from the read position, MSB first, zero past the end.
-    #[inline]
-    fn window(&self) -> u64 {
-        let byte = self.bit_pos >> 3;
-        if let Some(b) = self.bytes.get(byte..byte + 8) {
-            u64::from_be_bytes(b.try_into().unwrap()) << (self.bit_pos & 7)
-        } else {
-            self.window_tail()
-        }
-    }
-
-    /// The next `n` bits without consuming them, with `1 <= n <= 57` and zero
-    /// bits standing in past the end of the data.
-    #[inline]
-    pub fn peek(&self, n: u32) -> u64 {
-        debug_assert!((1..=57).contains(&n));
-        self.window() >> (64 - n)
-    }
-
-    /// Consume `n` bits already examined with [`Self::peek`].
-    ///
-    /// # Errors
-    ///
-    /// [`DecodeError::Truncated`] when fewer than `n` bits remain.
-    #[inline]
-    pub fn skip(&mut self, n: u32, at: &'static str) -> Result<()> {
-        if self.bit_pos.saturating_add(n as usize) > self.bytes.len().saturating_mul(8) {
-            return Err(self.truncated(at));
-        }
-        self.bit_pos += n as usize;
-        Ok(())
     }
 
     /// `u(n)` narrowed to `u32`, when `1 <= n <= 32`.
@@ -395,6 +347,19 @@ impl<'a> BandReader<'a> {
 mod tests {
     use super::*;
 
+    impl BitReader<'_> {
+        /// Reposition to an absolute bit offset.
+        fn seek_bit(&mut self, bit: usize) {
+            self.bit_pos = bit;
+        }
+
+        /// The next `n` bits without consuming them, with `1 <= n <= 57` and zero
+        /// bits standing in past the end of the data.
+        fn peek(&self, n: u32) -> u64 {
+            self.window_tail() >> (64 - n)
+        }
+    }
+
     #[test]
     fn windowed_reads_match_bit_by_bit() {
         let bytes: Vec<u8> = (0..40u32).map(|i| (i * 73 + 29) as u8).collect();
@@ -414,12 +379,12 @@ mod tests {
                 assert_eq!(r.bit_pos(), start + n as usize);
             }
         }
-        // Peeking past the end pads with zeros; consuming past it fails.
+        // Peeking past the end pads with zeros; reading past it fails.
         let mut r = BitReader::new(&[0xFF]);
         r.seek_bit(6);
         assert_eq!(r.peek(4), 0b1100);
-        assert!(r.skip(3, "t").is_err());
-        assert!(r.skip(2, "t").is_ok());
+        assert!(r.u(3, "t").is_err());
+        assert_eq!(r.u(2, "t").unwrap(), 0b11);
     }
 
     #[test]
@@ -428,7 +393,7 @@ mod tests {
         let mut r = BitReader::new(&[0xB2, 0xC0]);
         assert_eq!(r.u32(3, "t").unwrap(), 0b101);
         assert_eq!(r.u32(7, "t").unwrap(), 0b1001011);
-        assert!(!r.is_byte_aligned());
+        assert_eq!(r.bit_pos(), 10);
         r.align_to_byte();
         assert_eq!(r.byte_pos(), 2);
     }

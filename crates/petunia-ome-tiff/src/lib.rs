@@ -56,6 +56,11 @@
 //! 34675), when present, is available via `Image::icc_profile` for
 //! opt-in sRGB conversion behind the facade `icc` feature.
 //!
+//! [`is_ome_tiff`] tells an OME-TIFF by what it holds, for a file whose name
+//! does not say. [`Scan::from_parsed`] opens one over the directories that test
+//! was given, and [`Scan::mismatch`] says when the metadata is not that of the
+//! file's own pages.
+//!
 //! # Limitations
 //!
 //! - A scan opened from a [`petunia_core::Source`] or a URL has no folder, so
@@ -77,6 +82,8 @@ mod roi;
 pub mod scan;
 /// The TIFF container parser and tag numbers, which are `petunia-tiff`'s.
 pub use petunia_tiff::tiff;
+/// The test that tells an OME-TIFF by what it holds.
+pub use petunia_tiff::ome::is_ome_tiff;
 #[cfg(feature = "write")]
 pub mod write;
 

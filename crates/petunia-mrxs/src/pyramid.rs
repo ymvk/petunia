@@ -176,6 +176,24 @@ impl Pyramid {
             }
         }
 
+        // Frames overlap by a part of themselves, so that they can be put
+        // together, and the camera moves on by the rest. At less than a
+        // hundredth of a frame a time it would take each point of the slide
+        // over a hundred times, which no scanner does. The sum below would
+        // rise and fall by nearly a frame for every such step, across the
+        // same powers of two again and again, with no way to skip ahead.
+        for (key, images, image, overlap) in
+            [("OVERLAP_X", images_x, image_w0, overlap_x0), ("OVERLAP_Y", images_y, image_h0, overlap_y0)]
+        {
+            let frame = f64::from(image) * f64::from(divisions);
+            if images > divisions && frame - overlap < frame / 100.0 {
+                return Err(Error::InvalidFormat(format!(
+                    "MIRAX [{}] {key} is {overlap} camera pixels, which leaves no more than a hundredth of a frame of {frame} to move on by",
+                    s0.section
+                )));
+            }
+        }
+
         // A file may state billions of images, and the extent below adds them
         // up one by one, so a size past what a level can have is refused from
         // an estimate first.
@@ -406,22 +424,12 @@ fn exact_sum(a: f64, a_count: u32, b: f64, b_count: u32) -> Option<f64> {
 /// its end, for as long as both stay there, and [`skip`] takes those rounds
 /// in one step.
 ///
-/// # Rounds that cross a power of two
-///
-/// A round that crosses a power of two is added up as written. A sum mostly
-/// crosses one and moves on. An overlap within a hair of the whole frame
-/// keeps it going up and down across the same one, round after round, for as
-/// long as the manifest says, and those rounds are all added up. Looking at
-/// each of them for a way to skip would cost more than adding it. A run of
-/// crossing rounds is therefore followed by as many additions again that are
-/// not looked at, which keeps the looks a small share of the work.
+/// A round that crosses a power of two is added up as written. An overlap that
+/// moves a round on by less than a hundredth of its frame is refused before it
+/// gets here, so no more than about a hundred rounds cross the same one.
 fn accumulate(mut total: f64, step: f64, run: u32, last: f64, mut rounds: u64) -> f64 {
-    let round = u64::from(run) + 1;
     // Whether the round before stayed between two powers of two.
     let mut steady = false;
-    // The additions made one at a time since a round last stayed between
-    // two powers of two.
-    let mut crossing = 0u64;
     while rounds > 0 {
         let start = total;
         let peak = match run {
@@ -442,26 +450,10 @@ fn accumulate(mut total: f64, step: f64, run: u32, last: f64, mut rounds: u64) -
         // sign and exponent are the same, and the run rises or falls all
         // the way, so its ends bound it.
         let within = ((from ^ top) | (top ^ to)) >> MANTISSA_BITS == 0;
-        if !within {
-            crossing = crossing.saturating_add(if run <= PROBES { round } else { 1 });
-            let blind = (crossing / round).min(rounds);
-            // One loop over the additions of all those rounds, which has
-            // nothing to wait for but the sum before.
-            let mut left = run;
-            for _ in 0..blind * round {
-                let (addend, next) = if left == 0 { (last, run) } else { (step, left - 1) };
-                total += addend;
-                left = next;
-            }
-            rounds -= blind;
-            crossing = crossing.saturating_add(blind.saturating_mul(round));
-        } else {
-            crossing = 0;
-            if steady && rounds > 0 && start.is_normal() {
-                let skipped;
-                (total, skipped) = skip(from, top, to, rounds);
-                rounds -= skipped;
-            }
+        if within && steady && rounds > 0 && start.is_normal() {
+            let skipped;
+            (total, skipped) = skip(from, top, to, rounds);
+            rounds -= skipped;
         }
         steady = within;
     }
@@ -606,6 +598,42 @@ mod tests {
                 assert!(why.contains("OVERLAP_X"), "{across} images, {overlap}: {why}");
             }
         }
+    }
+
+    /// Frames that hardly move on, or move back, are refused by name. A slide
+    /// one frame long has no step from one to the next, and opens with any
+    /// overlap.
+    #[test]
+    fn frames_that_hardly_move_on_are_refused() {
+        let pyramid = |across: u32, down: u32, (x, y): (f64, f64), concat: u32| {
+            let ini = format!(
+                "[GENERAL]\nIMAGENUMBER_X = {across}\nIMAGENUMBER_Y = {down}\nCameraImageDivisionsPerSide = 4\n\
+                 [HIERARCHICAL]\nINDEXFILE = Index.dat\nPAGEELEMENTCOUNT = 128\nHIER_COUNT = 1\n\
+                 NONHIER_COUNT = 0\nHIER_0_NAME = Slide zoom level\nHIER_0_COUNT = 1\n\
+                 HIER_0_SECTION = LAYER_0_SECTION\nHIER_0_VAL_0_SECTION = LAYER_0_LEVEL_0_SECTION\n\
+                 [DATAFILE]\nFILE_COUNT = 1\nFILE_0 = Data0000.dat\n\
+                 [LAYER_0_LEVEL_0_SECTION]\nDIGITIZER_WIDTH = 250\nDIGITIZER_HEIGHT = 200\n\
+                 OVERLAP_X = {x:?}\nOVERLAP_Y = {y:?}\nIMAGE_FORMAT = JPEG\nIMAGE_CONCAT_FACTOR = {concat}\n"
+            );
+            Pyramid::from_manifest(&crate::manifest::parse(&ini).expect("parse"))
+        };
+        // Frames of 1000 x 800 pixels.
+        for overlap in [-500.0, 0.0, 120.0, 500.0, 990.0] {
+            let slide = pyramid(400, 4, (overlap, 0.0), 0).expect("a slide");
+            assert_eq!(slide.levels[0].width, (1000.0 + 99.0 * (1000.0 - overlap)) as u64);
+        }
+        for overlap in [990.5, 1000.0 - 1e-9, 1000.0, 1000.5, 1e300] {
+            let why = pyramid(5, 4, (overlap, 0.0), 0).unwrap_err().to_string();
+            assert!(why.contains("OVERLAP_X"), "{overlap}: {why}");
+        }
+        for overlap in [792.5, 800.0, 900.0] {
+            let why = pyramid(4, 8, (0.0, overlap), 0).unwrap_err().to_string();
+            assert!(why.contains("OVERLAP_Y"), "{overlap}: {why}");
+        }
+        // A re-saved slide states the overlap in its own pixels.
+        assert!(pyramid(400, 4, (990.0 / 8.0, 0.0), 3).is_ok());
+        assert!(pyramid(400, 4, (990.5 / 8.0, 0.0), 3).unwrap_err().to_string().contains("OVERLAP_X"));
+        assert_eq!(pyramid(4, 4, (1000.0, 900.0), 0).expect("one frame").levels[0].width, 1000);
     }
 
     /// What the sub-tiles of an axis come to when added up one at a time,

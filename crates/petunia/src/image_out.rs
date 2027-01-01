@@ -25,6 +25,7 @@ use petunia_core::{Error, MetadataDetail, Note, Region, Result, SampleType, Scan
 
 /// A single-picture file format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ImageFormat {
     Png,
     /// `quality` 1 to 100.

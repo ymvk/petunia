@@ -240,7 +240,8 @@ impl ForPaste {
 }
 
 /// Paste `src` from raw subblock `bytes` (optionally hi/lo packed and/or BGR)
-/// into `dst`, using SIMD hi/lo unpack and BGR->RGB swap per row.
+/// into `dst` in the order of the machine, using SIMD hi/lo unpack and BGR->RGB
+/// swap per row.
 fn paste_raw_bytes(
     bytes: &[u8],
     pixel_type: PixelType,
@@ -273,6 +274,7 @@ fn paste_raw_bytes(
         if bgr {
             bgr_to_rgb(out, ch, bps);
         }
+        petunia_kernels::swap::little_endian(out, bps);
     }
 }
 
@@ -453,7 +455,7 @@ fn decode_jpeg_xr(data: &[u8], pixel_type: PixelType, w: u32, h: u32, part: Leve
     // for a stand-alone subblock read and 1 inside a `par_tiles` worker, so the
     // two levels compose instead of oversubscribing.
     let threads = petunia_core::concurrency::inner_parallelism();
-    let (got_w, got_h, got_ch, buf) = petunia_jpeg_xr::reconstruct::with_threads(threads, || {
+    let (got_w, got_h, got_ch, mut buf) = petunia_jpeg_xr::with_threads(threads, || {
         use petunia_jpeg_xr::{decode_region_u16, decode_region_u8, decode_tile_u16, decode_tile_u8};
         match (st.bytes(), whole) {
             (2, true) => decode_tile_u16(data).map(|t| (t.width, t.height, t.components, t.data)),
@@ -469,11 +471,13 @@ fn decode_jpeg_xr(data: &[u8], pixel_type: PixelType, w: u32, h: u32, part: Leve
             "CZI JPEG-XR subblock decoded {got_w}x{got_h}x{got_ch}, directory says {w}x{h}x{ch}"
         )));
     }
+    // The codec hands out little-endian samples.
+    petunia_kernels::swap::little_endian(&mut buf, st.bytes());
     Ok(buf)
 }
 
 /// Uncompressed chunky bytes, in place, to an RGB-ordered buffer of exactly
-/// the subblock's size.
+/// the subblock's size, its samples in the order of the machine.
 fn finish_uncompressed(
     mut buf: Vec<u8>,
     pixel_type: PixelType,
@@ -495,6 +499,7 @@ fn finish_uncompressed(
     if pixel_type.is_bgr() && ch >= 3 {
         bgr_to_rgb(&mut buf, ch as usize, bps);
     }
+    petunia_kernels::swap::little_endian(&mut buf, bps);
     Ok(buf)
 }
 
@@ -594,7 +599,10 @@ mod tests {
         let pixels: Vec<u8> = (0..32).collect();
         let frame = petunia_zstd::encode(&pixels, 3, false);
         let decode = |w, h| decode_subblock(&frame, Compression::Zstd0, PixelType::Gray16, w, h);
-        assert_eq!(decode(4, 4).unwrap().as_slice(), pixels);
+        let samples = decode(4, 4).unwrap();
+        for (got, want) in samples.as_slice().as_chunks::<2>().0.iter().zip(pixels.as_chunks::<2>().0) {
+            assert_eq!(u16::from_ne_bytes(*got), u16::from_le_bytes(*want));
+        }
         for (w, h) in [(4, 5), (1 << 20, 1 << 24), (u32::MAX, u32::MAX)] {
             assert!(decode(w, h).is_err(), "{w}x{h}");
             let whole = LevelRect::new(0, 0, w, h);
@@ -641,7 +649,7 @@ mod tests {
             let low = samples[..n].iter().map(|s| *s as u8);
             low.chain(samples[..n].iter().map(|s| (*s >> 8) as u8)).collect()
         };
-        let pixels: Vec<u8> = samples[..6].iter().flat_map(|s| s.to_le_bytes()).collect();
+        let pixels: Vec<u8> = samples[..6].iter().flat_map(|s| s.to_ne_bytes()).collect();
         for read in every_path(&zstd1_packed(&packed(6)), Compression::Zstd1, PixelType::Gray16, 3, 2) {
             assert_eq!(read.unwrap(), pixels);
         }
@@ -649,12 +657,66 @@ mod tests {
             assert!(read.is_err(), "path {path} read {read:?}");
         }
         // Without the packing, bytes after the pixels are left unread.
-        let mut longer = pixels.clone();
+        let mut longer: Vec<u8> = samples[..6].iter().flat_map(|s| s.to_le_bytes()).collect();
         longer.extend_from_slice(&[7, 7, 7, 7]);
         let frame = petunia_zstd::encode(&longer, 3, false);
         for read in every_path(&frame, Compression::Zstd0, PixelType::Gray16, 3, 2) {
             assert_eq!(read.unwrap(), pixels);
         }
+    }
+
+    /// The file holds little-endian samples, and every path hands out those of
+    /// the machine, red first.
+    #[test]
+    fn samples_are_in_the_order_of_the_machine_on_every_path() {
+        let wide: [u16; 12] = std::array::from_fn(|i| 0x0102 + 0x1011 * i as u16);
+        let floats: [f32; 12] = std::array::from_fn(|i| 0.1 + 37.5 * i as f32);
+        // The samples of four pixels, as stored and as read.
+        fn colours<T: Copy, const N: usize>(samples: &[T; 12], bytes: impl Fn(T) -> [u8; N]) -> Vec<u8> {
+            samples.as_chunks::<3>().0.iter().flat_map(|&[b, g, r]| [r, g, b]).flat_map(bytes).collect()
+        }
+        for (pixel_type, stored, want) in [
+            (PixelType::Gray16, wide[..4].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(), wide[..4].iter().flat_map(|v| v.to_ne_bytes()).collect()),
+            (PixelType::Bgr48, wide.iter().flat_map(|v| v.to_le_bytes()).collect(), colours(&wide, u16::to_ne_bytes)),
+            (PixelType::Gray32Float, floats[..4].iter().flat_map(|v| v.to_le_bytes()).collect(), floats[..4].iter().flat_map(|v| v.to_ne_bytes()).collect()),
+            (PixelType::Bgr96Float, floats.iter().flat_map(|v| v.to_le_bytes()).collect(), colours(&floats, f32::to_ne_bytes)),
+        ] {
+            let frame = petunia_zstd::encode(&stored, 3, false);
+            let headed = [&[1][..], &frame].concat();
+            for (compression, data) in [(Compression::Uncompressed, &stored), (Compression::Zstd0, &frame), (Compression::Zstd1, &headed)] {
+                for (path, read) in every_path(data, compression, pixel_type, 2, 2).into_iter().enumerate() {
+                    assert_eq!(read.unwrap(), want, "{pixel_type:?}, {compression:?}, path {path}");
+                }
+            }
+        }
+    }
+
+    /// A JPEG XR subblock of 16-bit samples comes back as numbers of the
+    /// machine too, whole and in part. Coefficients of next to nothing leave
+    /// them about half the range, which is 128 with its bytes swapped.
+    #[test]
+    fn wide_jpeg_xr_samples_are_in_the_order_of_the_machine() {
+        // A grey image of 16 x 16 pixels in one tile: its headers, the places
+        // of the three bands of coefficients, and bands of nothing but zeros.
+        let headers = [0x11, 0x44, 0x44, 0x02, 0x00, 0x00, 0x00, 0x0F, 0x00, 0x00, 0x00, 0x0F, 0x01, 0x00, 0x80, 0xA0, 0x28, 0x08];
+        let mut data = [&b"WMPHOTO\0"[..], &headers, &[0, 1]].concat();
+        const BAND: u16 = 404;
+        for at in [0, BAND, 2 * BAND, 0] {
+            data.extend_from_slice(&at.to_be_bytes());
+        }
+        for _ in 0..3 {
+            data.extend_from_slice(&[0, 0, 1, 0]);
+            data.resize(data.len() + usize::from(BAND) - 4, 0);
+        }
+        let numbers = |bytes: &[u8]| -> Vec<u16> { bytes.as_chunks::<2>().0.iter().map(|s| u16::from_ne_bytes(*s)).collect() };
+        let [whole, pasted, lent] = every_path(&data, Compression::JpegXr, PixelType::Gray16, 16, 16).map(Result::unwrap);
+        assert!(whole == pasted && whole == lent);
+        let whole = numbers(&whole);
+        assert!(whole.iter().all(|s| s.abs_diff(0x8000) < 16), "{whole:?}");
+        let part = decode_subblock_for_paste(&data, Compression::JpegXr, PixelType::Gray16, 16, 16, LevelRect::new(3, 2, 7, 5)).unwrap();
+        let ForPaste::Part { pixels, .. } = part else { panic!("a part was asked for") };
+        let want: Vec<u16> = (2..5).flat_map(|y| whole[y * 16 + 3..y * 16 + 7].to_vec()).collect();
+        assert_eq!(numbers(pixels.as_slice()), want);
     }
 
     /// JPEG XR subblocks are decoded as 8-bit or 16-bit samples. One of

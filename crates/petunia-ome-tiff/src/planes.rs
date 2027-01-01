@@ -73,6 +73,11 @@ pub(crate) struct TiffFile {
 impl TiffFile {
     pub(crate) fn new(source: Arc<dyn Source>) -> Result<TiffFile> {
         let (reader, ifds) = TiffReader::from_source(Arc::clone(&source))?;
+        Ok(TiffFile::from_parsed(source, reader, ifds))
+    }
+
+    /// [`TiffFile::new`] over the directories that were walked already.
+    pub(crate) fn from_parsed(source: Arc<dyn Source>, reader: TiffReader, ifds: Vec<Ifd>) -> TiffFile {
         let mut reduced: HashMap<usize, Vec<usize>> = HashMap::new();
         let mut last = None;
         for (i, ifd) in ifds.iter().enumerate() {
@@ -82,7 +87,7 @@ impl TiffFile {
                 reduced.entry(full).or_default().push(i);
             }
         }
-        Ok(TiffFile { source, reader, ifds, reduced, numbered: None, levels: Mutex::default() })
+        TiffFile { source, reader, ifds, reduced, numbered: None, levels: Mutex::default() }
     }
 
     /// The first page's `ImageDescription`, empty when it has none.

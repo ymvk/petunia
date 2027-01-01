@@ -150,11 +150,6 @@ pub fn inverse_1d_53_cas(buf: &mut [i32], cas: u32) {
     }
 }
 
-/// Back-compat wrapper assuming `cas = 0`.
-pub fn inverse_1d_53(buf: &mut [i32]) {
-    inverse_1d_53_cas(buf, 0);
-}
-
 /// 9-7 irreversible lifting constants (ISO/IEC 15444-1 Table F.4), written
 /// as f32 literals so the rounding of every sample is reproducible.
 ///
@@ -166,9 +161,7 @@ pub fn inverse_1d_53(buf: &mut [i32]) {
 ///
 /// The two deviations are only correct together. Restoring the Table E-1 gain
 /// in the dequantizer requires changing `TWO_INV_K` to `1/K` in the same edit,
-/// or every detail band comes out `2^gain` too large. That is why
-/// `quant::subband_gain` computes the Table E-1 values and nothing on this
-/// path calls it.
+/// or every detail band comes out `2^gain` too large.
 const ALPHA: f32 = -1.586_134_3;
 const BETA: f32 = -0.052_980_118;
 const GAMMA: f32 = 0.882_911_1;
@@ -180,7 +173,6 @@ const TWO_INV_K: f32 = 1.625_732_4;
 ///
 /// `cas` is the parity offset from Annex B.5, where `cas = 0` means even
 /// indices carry L samples and `cas = 1` means odd indices carry L samples.
-/// Callers that pre-interleave assuming `cas = 0` can use [`inverse_1d_97`].
 pub fn inverse_1d_97_cas(buf: &mut [f32], cas: u32) {
     let n = buf.len() as isize;
     if n < 2 {
@@ -234,74 +226,6 @@ pub fn inverse_1d_97_cas(buf: &mut [f32], cas: u32) {
         buf[k as usize] -= ALPHA * (lm + lp);
         k += 2;
     }
-}
-
-/// Back-compat wrapper assuming `cas = 0`.
-pub fn inverse_1d_97(buf: &mut [f32]) {
-    inverse_1d_97_cas(buf, 0);
-}
-
-/// Interleave two half-length subbands (low-pass `lo` of even indices +
-/// high-pass `hi` of odd indices) into one full-length buffer.
-///
-/// `parity_even_first = true` means the leftmost sample is an L sample, the
-/// typical Part-1 default.
-pub fn interleave_i32(lo: &[i32], hi: &[i32], parity_even_first: bool) -> Vec<i32> {
-    let total = lo.len() + hi.len();
-    let mut out = vec![0i32; total];
-    if parity_even_first {
-        for (i, &v) in lo.iter().enumerate() {
-            if 2 * i < total {
-                out[2 * i] = v;
-            }
-        }
-        for (i, &v) in hi.iter().enumerate() {
-            if 2 * i + 1 < total {
-                out[2 * i + 1] = v;
-            }
-        }
-    } else {
-        for (i, &v) in hi.iter().enumerate() {
-            if 2 * i < total {
-                out[2 * i] = v;
-            }
-        }
-        for (i, &v) in lo.iter().enumerate() {
-            if 2 * i + 1 < total {
-                out[2 * i + 1] = v;
-            }
-        }
-    }
-    out
-}
-
-pub fn interleave_f32(lo: &[f32], hi: &[f32], parity_even_first: bool) -> Vec<f32> {
-    let total = lo.len() + hi.len();
-    let mut out = vec![0.0f32; total];
-    if parity_even_first {
-        for (i, &v) in lo.iter().enumerate() {
-            if 2 * i < total {
-                out[2 * i] = v;
-            }
-        }
-        for (i, &v) in hi.iter().enumerate() {
-            if 2 * i + 1 < total {
-                out[2 * i + 1] = v;
-            }
-        }
-    } else {
-        for (i, &v) in hi.iter().enumerate() {
-            if 2 * i < total {
-                out[2 * i] = v;
-            }
-        }
-        for (i, &v) in lo.iter().enumerate() {
-            if 2 * i + 1 < total {
-                out[2 * i + 1] = v;
-            }
-        }
-    }
-    out
 }
 
 /// Run the 1-D inverse 5-3 across every row, then every column.
@@ -634,51 +558,18 @@ impl<T> Subbands<'_, T> {
     }
 }
 
-/// The subbands of a 9-7 level.
-pub type Subbands97<'a> = Subbands<'a, f32>;
-
-/// One level of the inverse 9-7 transform, built from its four subbands.
+/// One level of the inverse 9-7 transform, built from its four subbands. The
+/// low-pass one is in samples, and the detail ones `hl`, `lh` and `hh` are as
+/// the entropy decoder gives them, with their quantisation steps `[s_hl, s_lh,
+/// s_hh]`.
 ///
 /// Rows are lifted on their low-pass and high-pass halves as the subbands
-/// hold them, and the column pass trails the row pass by one row per lifting
-/// step, so the level is one sweep over a few rows at a time. Every sample
-/// goes through the same operations, in the same order, as [`inverse_2d_97`]
-/// over the interleaved grid, so the two agree bit for bit. `None` when the
-/// subbands do not have the sizes [`Subbands97`] gives.
-#[multiversion::multiversion(targets("x86_64+avx2"))]
-pub fn inverse_level_97(bands: &Subbands97, w: usize, h: usize, px: usize, py: usize) -> Option<Vec<f32>> {
-    if !bands.fit(w, h, px, py) {
-        return None;
-    }
-    // Every row is written whole before the vertical steps read it.
-    let mut out = crate::recycle::overwritten(w * h);
-    if out.is_empty() {
-        return Some(out);
-    }
-    let lw = low_count(w, px);
-    let (mut lo, mut hi) = (vec![0.0f32; lw], vec![0.0f32; w - lw]);
-    for t in 0..h + 4 {
-        if t < h {
-            bands.row_halves(t, py, &mut lo, &mut hi);
-            let v_gain = if h >= 2 {
-                Some(if t & 1 == py { K_GAIN } else { TWO_INV_K })
-            } else {
-                None
-            };
-            row_97(&mut lo, &mut hi, px, &mut out[t * w..(t + 1) * w], v_gain);
-        }
-        if h >= 2 {
-            vertical_steps_97(&mut out, w, h, t, py);
-        }
-    }
-    Some(out)
-}
-
-/// [`inverse_level_97`] taking raw `i32` detail subbands (`hl`, `lh`, `hh`)
-/// and their quantisation scales `[s_hl, s_lh, s_hh]`, fusing dequantisation
-/// into the row-half loads without allocating intermediate `Vec<f32>` detail
-/// buffers. Every floating-point operation executes in the same order as
-/// dequantising first, so output is bit-for-bit identical.
+/// hold them, a detail sample multiplied by its step as it is taken in, and
+/// the column pass trails the row pass by one row per lifting step, so the
+/// level is one sweep over a few rows at a time. Every sample goes through the
+/// same operations, in the same order, as [`inverse_2d_97`] over the
+/// interleaved grid of samples, so the two agree bit for bit. `None` when the
+/// subbands do not have the sizes [`Subbands`] gives.
 #[allow(clippy::too_many_arguments)]
 #[multiversion::multiversion(targets("x86_64+avx2"))]
 pub(crate) fn inverse_level_97_dequant(
@@ -747,7 +638,7 @@ pub(crate) fn inverse_level_97_dequant(
 }
 
 /// One level of the inverse 5-3 transform, built from its four subbands the
-/// way [`inverse_level_97`] builds a 9-7 level, and equal to
+/// way [`inverse_level_97_dequant`] builds a 9-7 level, and equal to
 /// [`inverse_2d_53`] over the interleaved grid. `None` when the subbands do
 /// not fit the level.
 pub fn inverse_level_53(bands: &Subbands<i32>, w: usize, h: usize, px: usize, py: usize) -> Option<Vec<i32>> {
@@ -766,6 +657,7 @@ pub fn inverse_level_53(bands: &Subbands<i32>, w: usize, h: usize, px: usize, py
 /// contents on entry do not matter. `false`, with `out` untouched, when the
 /// subbands do not have the sizes [`Subbands`] gives or `out` is not `w * h`
 /// long.
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))] // see the crate root
 pub fn inverse_level_53_into(
     bands: [&[i32]; 4],
     w: usize,
@@ -940,6 +832,7 @@ fn pair_halves(x: &mut [i32], y: &[i32], back: bool, step: impl Fn(&mut i32, i32
 /// The column-pass steps that row `t` of the row pass makes ready, being
 /// lifting step `s` (2 to 5) on row `t - s + 1`. Step 1 (vertical gain) was
 /// already fused into [`row_97`].
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))] // see the crate root
 fn vertical_steps_97(out: &mut [f32], w: usize, n: usize, t: usize, py: usize) {
     let low = |k: usize| k & 1 == py;
     for (s, c) in [(2, DELTA), (3, GAMMA), (4, BETA), (5, ALPHA)] {
@@ -962,6 +855,7 @@ fn vertical_steps_97(out: &mut [f32], w: usize, n: usize, t: usize, py: usize) {
 /// and `k + 1`; on the halves that is index `i - 1` and `i` or `i` and
 /// `i + 1` of the other half, depending on the parity, and the whole-sample
 /// mirror at either end becomes the half's own end sample.
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))] // see the crate root
 fn row_97(lo: &mut [f32], hi: &mut [f32], cas: usize, out: &mut [f32], v_gain: Option<f32>) {
     if lo.len() + hi.len() < 2 {
         // A single sample passes through unscaled horizontally, then takes any

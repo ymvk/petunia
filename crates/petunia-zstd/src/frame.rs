@@ -21,6 +21,7 @@ pub(crate) const MAX_BLOCK: usize = 128 * 1024;
 
 /// A parsed zstd frame header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct FrameHeader {
     /// `Frame_Content_Size`, when the header declares it.
     pub content_size: Option<u64>,

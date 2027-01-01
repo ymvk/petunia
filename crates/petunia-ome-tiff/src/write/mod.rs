@@ -58,6 +58,7 @@ use tiff_out::{Field, TiffWriter, tags};
 /// also need an encoder petunia does not have, since the vendored codec only
 /// decodes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum TiffCompression {
     /// Store tiles uncompressed.
     ///
@@ -99,6 +100,9 @@ impl TiffCompression {
 
 /// TIFF-side encode knobs, the counterpart of the Zarr writer's
 /// `EncodeOptions`.
+///
+/// A minor version may add a field, so end a literal with
+/// `..Default::default()`.
 #[derive(Debug, Clone, Copy)]
 pub struct TiffEncodeOptions {
     /// Tile size as `(width, height)`.
@@ -106,6 +110,10 @@ pub struct TiffEncodeOptions {
     /// TIFF requires both to be multiples of 16; anything else is rounded up,
     /// because a file with a non-conforming tile size is one many readers
     /// reject rather than one that merely performs badly.
+    ///
+    /// A tile over 256 MiB of pixels has each side cut to the level it is
+    /// written for, since a tile is stored whole and all of it past the level
+    /// is padding. The levels of one image can then differ in tile size.
     pub tile: (u32, u32),
     /// Tile compression. Deflate by default.
     ///
@@ -176,9 +184,10 @@ struct PlaneAddr {
     samples: u32,
 }
 
-/// The tile offsets and byte counts of one written level.
+/// The tile size, the tile offsets and the byte counts of one written level.
 struct WrittenLevel {
     shape: LevelShape,
+    tile: (u32, u32),
     offsets: Vec<u64>,
     byte_counts: Vec<u64>,
 }
@@ -323,10 +332,16 @@ impl OmeTiffWriter {
         first_ifd: bool,
         base_um: Option<[f64; 2]>,
     ) -> Result<(u64, Vec<tiff_out::EntryPlacement>)> {
+        let samples = addr.samples.max(1);
         let mut written: Vec<WrittenLevel> = plan
             .levels
             .iter()
-            .map(|level| WrittenLevel { shape: level.shape, offsets: Vec::new(), byte_counts: Vec::new() })
+            .map(|level| WrittenLevel {
+                shape: level.shape,
+                tile: level_tile(tile, level.shape, samples),
+                offsets: Vec::new(),
+                byte_counts: Vec::new(),
+            })
             .collect();
 
         // A level read from the source, and the levels downsampled from it
@@ -346,24 +361,24 @@ impl OmeTiffWriter {
             let mut above = (head.width, head.height);
             let mut end = li + 1;
             while let Some(LevelSource::Downsample { factors, method }) = plan.levels.get(end).map(|l| l.from) {
-                let stage = Stage::new(above, factors, method, addr.samples.max(1), head.sample_type, tile.1)?;
+                let stage = Stage::new(above, factors, method, samples, head.sample_type, written[end].tile.1)?;
                 above = (stage.out_w, stage.out_h);
                 stages.push(stage);
                 end += 1;
             }
-            let band = band_rows(head, addr.samples.max(1), tile.1);
+            let band = band_rows(head, samples, written[li].tile.1);
             let mut y0 = 0;
             while y0 < head.height {
                 let y1 = (y0 + band).min(head.height);
                 let mut strips = vec![read_rows(pyramid, k, addr, head, y0, y1)?];
-                self.encode_strip(w, &strips[0], tile, &mut written[li])?;
+                self.encode_strip(w, &strips[0], &mut written[li])?;
                 for (s, stage) in stages.iter_mut().enumerate() {
                     let mut made = Vec::new();
                     for strip in strips {
                         made.extend(stage.push(strip)?);
                     }
                     for strip in &made {
-                        self.encode_strip(w, strip, tile, &mut written[li + 1 + s])?;
+                        self.encode_strip(w, strip, &mut written[li + 1 + s])?;
                     }
                     strips = made;
                 }
@@ -377,13 +392,13 @@ impl OmeTiffWriter {
         let mut sub_offsets = Vec::with_capacity(written.len().saturating_sub(1));
         for lv in written.iter().skip(1) {
             let um = level_um(base_um, base_width, lv.shape.width);
-            let mut fields = self.level_fields(lv, addr, tile, pyramid, true, um);
+            let mut fields = self.level_fields(lv, addr, pyramid, true, um);
             let (at, _) = w.write_ifd(&mut fields, 0)?;
             sub_offsets.push(at);
         }
 
         let base = &written[0];
-        let mut fields = self.level_fields(base, addr, tile, pyramid, false, base_um);
+        let mut fields = self.level_fields(base, addr, pyramid, false, base_um);
         if !sub_offsets.is_empty() {
             fields.push(Field::ifd8(tags::SUB_IFDS, &sub_offsets));
         }
@@ -404,7 +419,6 @@ impl OmeTiffWriter {
         &self,
         lv: &WrittenLevel,
         addr: PlaneAddr,
-        tile: (u32, u32),
         pyramid: &petunia_core::Image,
         reduced: bool,
         um: Option<[f64; 2]>,
@@ -427,8 +441,8 @@ impl OmeTiffWriter {
             Field::short(tags::PHOTOMETRIC, &[photometric]),
             Field::short(tags::SAMPLES_PER_PIXEL, &[samples as u16]),
             Field::short(tags::PLANAR_CONFIGURATION, &[1]),
-            Field::long(tags::TILE_WIDTH, &[tile.0]),
-            Field::long(tags::TILE_LENGTH, &[tile.1]),
+            Field::long(tags::TILE_WIDTH, &[lv.tile.0]),
+            Field::long(tags::TILE_LENGTH, &[lv.tile.1]),
             Field::long8(tags::TILE_OFFSETS, &lv.offsets),
             Field::long8(tags::TILE_BYTE_COUNTS, &lv.byte_counts),
             Field::short(
@@ -469,14 +483,14 @@ impl OmeTiffWriter {
     /// The tiles are cut and compressed on every thread the caller has, and
     /// written in order after. TIFF tiles are always full-size, so one at the
     /// right or bottom edge is padded with zeros.
-    fn encode_strip(&self, w: &mut TiffWriter, strip: &Array, tile: (u32, u32), level: &mut WrittenLevel) -> Result<()> {
-        let (tw, th) = (tile.0 as usize, tile.1 as usize);
+    fn encode_strip(&self, w: &mut TiffWriter, strip: &Array, level: &mut WrittenLevel) -> Result<()> {
+        let (tw, th) = (level.tile.0 as usize, level.tile.1 as usize);
         let (width, height) = (strip.width() as usize, strip.height() as usize);
         let cols = width.div_ceil(tw);
         let px = strip.channels() as usize * strip.sample_type().bytes();
         // A tile is one buffer, so its bytes must be a size a buffer can have.
         if tw.checked_mul(th).and_then(|n| n.checked_mul(px)).is_none_or(|n| n > isize::MAX as usize) {
-            return Err(too_large(tile));
+            return Err(too_large(level.tile));
         }
         let pixels = strip.as_slice();
         let threads = petunia_core::concurrency::inner_parallelism();
@@ -518,6 +532,22 @@ fn cut_tile(pixels: &[u8], (width, height): (usize, usize), px: usize, (x0, y0):
 /// with no multiple of 16 at or above it in 32 bits is an error.
 fn round_tile(n: u32) -> Result<u32> {
     n.max(16).checked_next_multiple_of(16).ok_or_else(|| too_large((n, n)))
+}
+
+/// The pixels of one tile a level is given whatever its size, 256 MiB, which
+/// is a tile of 8192 x 8192 pixels of four bytes.
+const TILE_BYTES: u64 = 256 << 20;
+
+/// The tile size a level is written with. That is the one `asked` for, already
+/// rounded to multiples of 16. For a tile over [`TILE_BYTES`] each side of it
+/// is no longer than the level needs.
+fn level_tile(asked: (u32, u32), level: LevelShape, samples: u32) -> (u32, u32) {
+    let pixel = u64::from(samples) * level.sample_type.bytes() as u64;
+    if (u64::from(asked.0) * u64::from(asked.1)).saturating_mul(pixel) <= TILE_BYTES {
+        return asked;
+    }
+    let cut = |side: u32, level: u32| round_tile(level).map_or(side, |all| side.min(all));
+    (cut(asked.0, level.width), cut(asked.1, level.height))
 }
 
 fn too_large(tile: (u32, u32)) -> Error {
@@ -764,6 +794,23 @@ mod tests {
     }
 
     #[test]
+    fn a_tile_of_a_usual_size_is_as_it_was_asked_for() {
+        let level = |width, height, sample_type| LevelShape { timepoints: 1, channels: 3, depth: 1, height, width, sample_type };
+        let small = level(40, 24, SampleType::U8);
+        // 8192 x 8192 x 4 bytes is the bound itself.
+        for (side, samples) in [(16, 3), (512, 3), (4096, 3), (8192, 3), (8192, 4)] {
+            assert_eq!(level_tile((side, side), small, samples), (side, side), "{side} x {samples}");
+        }
+        assert_eq!(level_tile((8208, 8192), small, 4), (48, 32));
+        assert_eq!(level_tile((8192, 8192), level(40, 24, SampleType::U16), 3), (48, 32));
+        // A level the tile lies inside of keeps it, whatever it takes.
+        assert_eq!(level_tile((20_000, 20_000), level(30_000, 25_000, SampleType::U8), 3), (20_000, 20_000));
+        assert_eq!(level_tile((20_000, 20_000), level(30_000, 5_000, SampleType::U8), 3), (20_000, 5_008));
+        // The largest level there can be has no multiple of 16 above it.
+        assert_eq!(level_tile((u32::MAX - 15, 16), level(u32::MAX, 1, SampleType::F64), 4), (u32::MAX - 15, 16));
+    }
+
+    #[test]
     fn resolution_tags_convert_microns_to_pixels_per_centimetre() {
         // 0.5 um/px = 20000 px/cm.
         let (num, den) = px_per_cm(0.5).expect("expressible");
@@ -884,20 +931,56 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// A tile whose bytes no buffer can hold is refused, and nothing is left
-    /// behind under the name asked for.
+    /// A tile side with no multiple of 16 above it is refused, and nothing is
+    /// left behind under the name asked for.
     #[test]
-    fn a_tile_of_more_bytes_than_a_buffer_holds_is_refused() {
+    fn a_tile_side_no_tiff_can_state_is_refused() {
         let dir = std::env::temp_dir().join(format!("petunia-ome-tiff-tile-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let array = Array::from_raw(vec![7u8; 40 * 24 * 3], [1, 1, 24, 40, 3], petunia_core::ChannelStorage::Interleaved, SampleType::U8).unwrap();
         let scan = petunia_core::Scan::from_array(array, petunia_core::Metadata::new());
-        for side in [u32::MAX - 15, u32::MAX] {
-            let path = dir.join(format!("{side}.ome.tiff"));
-            let writer = OmeTiffWriter::default().with_encoding(TiffEncodeOptions { tile: (side, side), ..TiffEncodeOptions::default() });
-            let refused = writer.write(&scan, &path, &WriteOptions::default());
-            assert!(matches!(refused, Err(Error::InvalidOperation { .. })), "a side of {side}");
-            assert!(!path.exists());
+        let path = dir.join("a.ome.tiff");
+        let writer = OmeTiffWriter::default().with_encoding(TiffEncodeOptions { tile: (u32::MAX, u32::MAX), ..TiffEncodeOptions::default() });
+        let refused = writer.write(&scan, &path, &WriteOptions::default());
+        assert!(matches!(refused, Err(Error::InvalidOperation { .. })));
+        assert!(!path.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A tile far larger than the image is cut to each level, so that it takes
+    /// the memory of the level and not of the size asked for, and the levels
+    /// read back as they were.
+    #[test]
+    fn a_tile_far_larger_than_the_image_is_cut_to_each_level() {
+        let dir = std::env::temp_dir().join(format!("petunia-ome-tiff-cut-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (w, h) = (300u32, 200u32);
+        let pixels: Vec<u8> = (0..w * h * 3).map(|i| (i * 7 + i / 5) as u8).collect();
+        let array = Array::from_raw(pixels.clone(), [1, 1, h, w, 3], petunia_core::ChannelStorage::Interleaved, SampleType::U8).unwrap();
+        let scan = petunia_core::Scan::from_array(array, petunia_core::Metadata::new());
+        let levels = WriteOptions { levels: petunia_core::LevelPolicy::Rebuild(3), ..WriteOptions::default() };
+        let write = |name: &str, tile| {
+            let path = dir.join(name);
+            let writer = OmeTiffWriter::default().with_encoding(TiffEncodeOptions { tile, ..TiffEncodeOptions::default() });
+            writer.write(&scan, &path, &levels).unwrap();
+            crate::Scan::open(&path).unwrap().to_scan()
+        };
+        let plain = write("plain.ome.tiff", (512, 512));
+        for (name, tile, want) in [
+            ("square", (20_000, 20_000), [(304, 208), (160, 112), (80, 64)]),
+            ("huge", (100_000, 100_000), [(304, 208), (160, 112), (80, 64)]),
+            ("largest", (u32::MAX - 15, u32::MAX - 15), [(304, 208), (160, 112), (80, 64)]),
+            // A side that fits the level is as it was asked for.
+            ("tall", (64, 10_000_000), [(64, 208), (64, 112), (64, 64)]),
+        ] {
+            let scan = write(&format!("{name}.ome.tiff"), tile);
+            let (image, other) = (scan.default_image().unwrap(), plain.default_image().unwrap());
+            for (k, want) in want.into_iter().enumerate() {
+                let info = image.level_info(k).unwrap();
+                assert_eq!((info.tile_width, info.tile_height), want, "{name}, level {k}");
+                let read = |image: &petunia_core::Image| image.read(petunia_core::Region::all().level(k).interleaved()).unwrap();
+                assert!(read(image).as_slice() == read(other).as_slice(), "{name}, level {k}");
+            }
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

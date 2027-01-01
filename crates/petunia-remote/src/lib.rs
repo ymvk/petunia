@@ -55,11 +55,18 @@
 //! On macOS this holds for `file`, `http`, `webdav` and `ftp`. The system
 //! checks a server's certificate through services that a forked process cannot
 //! use, so an encrypted scheme is an error in the child of a process that has
-//! read a slide on several threads or from a URL, and a program whose workers read over `https` there starts
-//! them another way, as Python does by default.
+//! read a slide on several threads or from a URL, and a program whose workers
+//! read over `https` there starts them another way, as Python does by default.
 //!
 //! A server may send a request on to another address. In such a child that
 //! is followed to an address that is not encrypted and to no other.
+//!
+//! One thing is not made anew in a child. The storage layer builds a client
+//! for the whole process the first time anything is opened from a URL. A
+//! process forked from one thread while another is in that first open has the
+//! client half built for good, and its own opens from a URL never return.
+//! Opening one URL before the fork avoids it, as does starting the workers
+//! another way than by a fork.
 //!
 //! # URL schemes
 //!
@@ -322,7 +329,8 @@ impl HttpRangeSource {
     ///
     /// [`Error::InvalidFormat`] for an unparseable URL or one with no object
     /// name, [`Error::UnsupportedFormat`] for an unknown scheme, and
-    /// [`Error::Io`] when the object can't be reached or stat'd.
+    /// [`Error::Io`] when the object can't be reached or stat'd, of the kind
+    /// [`NotFound`](std::io::ErrorKind::NotFound) when it is not there.
     pub fn open(url: &str) -> Result<Self> {
         Self::open_with(url, &options::RemoteOptions::default())
     }
@@ -342,7 +350,14 @@ impl HttpRangeSource {
         let shown = operator::shown(url);
         // The thread only waits for the answer here, as it does in a read.
         let len = process::waiting(|| throttled(link.throttle.as_ref(), opts.retry, || link.op.stat(&link.key)))
-            .map_err(|e| io_err(format!("cannot stat {shown}: {}", told(&e))))?
+            .map_err(|e| {
+                // A missing object is told by its kind, as a missing file is.
+                let kind = match e.kind() {
+                    opendal::ErrorKind::NotFound => std::io::ErrorKind::NotFound,
+                    _ => std::io::ErrorKind::Other,
+                };
+                Error::Io(std::io::Error::new(kind, format!("cannot stat {shown}: {}", told(&e))))
+            })?
             .content_length();
 
         Ok(HttpRangeSource {
@@ -712,6 +727,22 @@ mod tests {
         assert_eq!(&buf, b"remote");
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// An open asks for what is there and makes nothing, neither the file nor
+    /// the folder it would lie in.
+    #[test]
+    fn a_missing_file_is_not_found_and_not_made() {
+        let folder = std::env::temp_dir().join(format!("petunia-remote-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        for path in [folder.join("a.svs"), folder.join("deep").join("a.svs"), folder.with_extension("svs")] {
+            let url = url::Url::from_file_path(&path).expect("absolute path").to_string();
+            match HttpRangeSource::open(&url) {
+                Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+                other => panic!("{url} is not a missing file: {other:?}"),
+            }
+            assert!(!folder.exists(), "opening {url} made its folder");
+        }
     }
 }
 

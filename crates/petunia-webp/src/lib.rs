@@ -102,6 +102,7 @@ pub(crate) enum Out<'o> {
 
 /// What a file's headers say about its image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Info {
     /// Width in pixels.
     pub width: u32,
@@ -206,7 +207,8 @@ pub fn decode_into(data: &[u8], channels: Channels, out: &mut [u8]) -> Result<In
 /// The buffer has the size the file's header gives, of up to 16,384 pixels
 /// a side, and a file of a few bytes can be an image of one colour of any
 /// size. For data of unknown origin, read [`info`] first and refuse an image
-/// there is no room for.
+/// there is no room for. A file whose data ends early fails at the row where
+/// it ends, and the rows after it are never written.
 ///
 /// # Errors
 ///

@@ -465,6 +465,7 @@ impl Level {
         if let Some(how) = self.narrow {
             narrow_samples(&mut raw, how, &format!("/{}", self.array.path()), &starts, &sizes)?;
         }
+        petunia_kernels::swap::little_endian(&mut raw, self.bytes_per_sample);
         Ok(raw)
     }
 
@@ -601,7 +602,9 @@ impl LevelBackend for Level {
                 let (starts, sizes) = self.subset_bounds(
                     sel.plane.t, sel.c.0, n_c, sel.plane.z, y0, y1, x0, x1,
                 );
-                return self.array.read_into(&starts, &sizes, budget, out);
+                self.array.read_into(&starts, &sizes, budget, out)?;
+                petunia_kernels::swap::little_endian(out, self.bytes_per_sample);
+                return Ok(());
             }
             for ci in 0..n_c {
                 let (starts, sizes) = self.subset_bounds(
@@ -610,6 +613,7 @@ impl LevelBackend for Level {
                 let off = ci as usize * plane_bytes;
                 self.array.read_into(&starts, &sizes, budget, &mut out[off..off + plane_bytes])?;
             }
+            petunia_kernels::swap::little_endian(out, self.bytes_per_sample);
             return Ok(());
         }
         let decoded = self.decode(rect, sel, layout)?;

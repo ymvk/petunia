@@ -283,6 +283,7 @@ fn collect_dir(
 
 /// What a level-3 pass found.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct StoreReport {
     /// Every finding, from the documents and from the cross-references.
     pub report: Report,

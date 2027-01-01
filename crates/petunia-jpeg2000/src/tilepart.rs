@@ -15,9 +15,8 @@
 //! of packet bodies until the next `SOT` or the terminating `EOC`.
 //!
 //! This module produces a `Vec<TilePart>` listing each tile-part's
-//! tile index, tile-part index, total tile-part count (if known),
-//! and a byte range into the codestream holding the packet bodies.
-//! No entropy decoding happens here.
+//! tile index and the byte range of the codestream that holds its packet
+//! bodies. No entropy decoding happens here.
 
 use crate::codestream::CodestreamHeader;
 use crate::error::{DecodeError, Result};
@@ -28,16 +27,6 @@ use crate::markers;
 pub struct TilePart {
     /// `Isot`, the 0-based tile index.
     pub tile_index: u16,
-    /// `TPsot`, the tile-part index for this tile.
-    pub tile_part_index: u8,
-    /// `TNsot`, the total tile-parts for this tile (0 means unknown).
-    pub tile_parts_total: u8,
-    /// `Psot`, the tile-part length in bytes, including SOT marker and length
-    /// field.
-    ///
-    /// May be zero for the last tile-part of the last tile (spec-legal sentinel
-    /// meaning "until end of codestream").
-    pub psot: u32,
     /// Byte offset of the SOT marker within the codestream.
     pub sot_offset: usize,
     /// Byte offset of the first packet body byte (just past SOD).
@@ -49,7 +38,10 @@ pub struct TilePart {
 /// Walk every tile-part in the codestream, starting immediately after the main
 /// header.
 ///
-/// Handles the `Psot = 0` sentinel by scanning for the next marker.
+/// A tile-part whose `Psot` is zero, which the standard allows the last one,
+/// runs to the next marker, for which the data is scanned. `TPsot` and `TNsot`,
+/// the tile-part's number and how many its tile has, are not looked at, since
+/// the tile-parts of a tile are taken in the order they come.
 pub fn walk_tile_parts(
     codestream: &[u8],
     header: &CodestreamHeader,
@@ -91,8 +83,6 @@ pub fn walk_tile_parts(
             codestream[sot_off + 8],
             codestream[sot_off + 9],
         ]);
-        let tpsot = codestream[sot_off + 10];
-        let tnsot = codestream[sot_off + 11];
 
         // Advance past the SOT segment itself; remaining tile-part
         // header segments are length-prefixed as usual.
@@ -153,9 +143,6 @@ pub fn walk_tile_parts(
         }
         out.push(TilePart {
             tile_index: isot,
-            tile_part_index: tpsot,
-            tile_parts_total: tnsot,
-            psot,
             sot_offset: sot_off,
             body_offset: sod_off,
             body_end,
@@ -216,9 +203,9 @@ mod tests {
         let parts = walk_tile_parts(&bytes, &header).unwrap();
         assert_eq!(parts.len(), 1);
         assert_eq!(parts[0].tile_index, 0);
-        assert_eq!(parts[0].tile_part_index, 0);
-        assert_eq!(parts[0].tile_parts_total, 1);
-        assert_eq!(parts[0].psot, 0);
-        assert!(parts[0].body_offset <= parts[0].body_end);
+        // The tile-part's header is the 12 bytes of its SOT and its SOD, and its
+        // body the nothing before the EOC.
+        let eoc = bytes.len() - 2;
+        assert_eq!((parts[0].sot_offset, parts[0].body_offset, parts[0].body_end), (eoc - 14, eoc, eoc));
     }
 }

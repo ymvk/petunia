@@ -116,6 +116,13 @@ pub(crate) fn lazy_bands() -> bool {
 #[cfg(test)]
 pub(crate) static TWO_SCAN_BLOCKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread asked a tag tree whether a packet includes a
+    /// code-block.
+    pub(crate) static ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Whether HT cleanup blocks go to the two-scan decoder (always, outside
 /// tests).
 pub(crate) fn two_scan_cleanup() -> bool {

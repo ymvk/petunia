@@ -665,6 +665,58 @@ mod tests {
         }
     }
 
+    /// A read makes what it returns and no more, wherever it starts. A tile
+    /// is as large as the manifest says, so a read of one pixel at a tile's
+    /// corner does not take the rest of the tile with it. It still reads where
+    /// the image that covers the other end of the tile is damaged.
+    #[test]
+    fn a_read_at_the_corner_of_a_tile_leaves_the_rest_of_it() {
+        let dir = Folder(std::env::temp_dir().join(format!("petunia-mrxs-corner-{}", std::process::id())));
+        let slide = dir.0.join("slide");
+        std::fs::create_dir_all(&slide).unwrap();
+        let ini = "[GENERAL]\nIMAGENUMBER_X = 2\nIMAGENUMBER_Y = 1\nCameraImageDivisionsPerSide = 1\n\
+             [HIERARCHICAL]\nINDEXFILE = Index.dat\nPAGEELEMENTCOUNT = 2\nHIER_COUNT = 1\nNONHIER_COUNT = 1\n\
+             HIER_0_NAME = Slide zoom level\nHIER_0_COUNT = 1\nHIER_0_SECTION = LAYER_0_SECTION\n\
+             HIER_0_VAL_0_SECTION = LAYER_0_LEVEL_0_SECTION\n\
+             NONHIER_0_NAME = VIMSLIDE_POSITION_BUFFER\nNONHIER_0_COUNT = 1\n\
+             NONHIER_0_SECTION = NONHIERLAYER_0_SECTION\nNONHIER_0_VAL_0 = default\n\
+             NONHIER_0_VAL_0_SECTION = NONHIERLAYER_0_LEVEL_0_SECTION\n\
+             [DATAFILE]\nFILE_COUNT = 1\nFILE_0 = Data0000.dat\n\
+             [LAYER_0_LEVEL_0_SECTION]\nDIGITIZER_WIDTH = 4\nDIGITIZER_HEIGHT = 4\nOVERLAP_X = 2\n\
+             IMAGE_FORMAT = BMP24\nIMAGE_CONCAT_FACTOR = 0\n";
+        // The second camera stands two pixels on, and its image starts a byte
+        // into the first one's, where none does.
+        let mut images = data(10);
+        let (image, positions) = (crate::data_files::DATA_FILE_HEADER_LEN as u32, images.len() as u32);
+        for x in [0i32, 2] {
+            images.push(1);
+            images.extend([x, 0].into_iter().flat_map(i32::to_le_bytes));
+        }
+        // The two roots, each of one record, and the page of each record.
+        let mut index = b"01.02".to_vec();
+        index.resize(156, 0);
+        let level = [2, 0, 0, image, 54 + 48, 0, 1, image + 1, 54 + 47, 0];
+        let layer = [1, 0, 0, 0, positions, 18, 0];
+        let words = [(37, &[64u32, 68][..]), (64, &[72, 128]), (72, &level), (128, &layer)];
+        for (at, words) in words {
+            for (i, word) in words.iter().enumerate() {
+                index[at + 4 * i..at + 4 * i + 4].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+        for (path, bytes) in [
+            (dir.0.join("slide.mrxs"), Vec::new()),
+            (slide.join(SLIDEDAT_INI), ini.into()),
+            (slide.join("Index.dat"), index),
+            (slide.join("Data0000.dat"), images),
+        ] {
+            std::fs::write(path, bytes).unwrap();
+        }
+        let scan = Scan::open(dir.0.join("slide.mrxs")).unwrap().to_scan();
+        assert_eq!(scan.default_image().unwrap().dimensions(), (6, 4));
+        assert!(scan.read(petunia_core::Region::bbox(0, 0, 4, 4)).is_err());
+        assert_eq!(scan.read(petunia_core::Region::bbox(0, 0, 1, 1)).unwrap().as_slice(), [10; 3]);
+    }
+
     /// A manifest of a few hundred bytes may state millions of camera rows.
     /// The slide opens and reads its one image where the index puts it, in
     /// the last of them, and its fill colour everywhere else.

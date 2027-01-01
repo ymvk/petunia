@@ -318,19 +318,20 @@ impl<'a> Stream<'a> {
                 let mut coded = vec![0u32; row_width * h];
                 let mut done = 0usize;
                 let start = self.bits;
-                self.pixels::<_, false>(&mut coded[..], row_width * h, row_width, &groups, meta.as_ref(), cache, &mut |px, rows_done| {
+                let read = self.pixels::<_, false>(&mut coded[..], row_width * h, row_width, &groups, meta.as_ref(), cache, &mut |px, rows_done| {
                     for y in done..rows_done {
                         let row = &px[y * row_width..][..row_width];
                         emit(&mut out, y, undo.row(y, |r| r.copy_from_slice(row)));
                     }
                     done = rows_done;
-                })?;
+                });
                 if ends_per_code && self.bits.overran() {
                     // Decode again from the same place, this time testing the
                     // end before each code; the pixels come out the same.
                     self.bits = start;
                     self.pixels::<_, true>(&mut coded[..], row_width * h, row_width, &groups, meta.as_ref(), cache, &mut |_, _| {})?;
                 } else {
+                    read?;
                     self.check()?;
                 }
             }
@@ -494,7 +495,8 @@ impl<'a> Stream<'a> {
 
     /// Decode `total` coded pixels into `out`, `width` a row. `flush` hears
     /// how many rows are complete each time a row completes. With
-    /// `END_EACH`, a code that starts past the end of the input fails.
+    /// `END_EACH`, a code that starts past the end of the input fails, and
+    /// without it a row that ends there does, once `flush` has heard of it.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn pixels<C: Coded + ?Sized, const END_EACH: bool>(
@@ -625,6 +627,9 @@ impl<'a> Stream<'a> {
                 col = 0;
                 row += 1;
                 flush(out, row);
+                if !END_EACH && bits.overran() {
+                    return Err(Error::Truncated("VP8L stream"));
+                }
             }
             let Some(code) = reference else {
                 continue;
@@ -660,6 +665,9 @@ impl<'a> Stream<'a> {
                     (row, col) = (row + col / width, col % width);
                 }
                 flush(out, row);
+                if !END_EACH && bits.overran() {
+                    return Err(Error::Truncated("VP8L stream"));
+                }
             }
         }
         // Once more, for a last row that a copy ended.
@@ -1020,6 +1028,96 @@ mod tests {
                 assert_eq!(px[..3], opaque[..]);
             }
         }
+    }
+
+    /// The bits of an alpha chunk's stream of `h` rows of three palette
+    /// indices, 0 to 3, and the plane it holds. The palette has a colour more
+    /// than an index of four bits counts, and index `i` in it has `i + 1` for
+    /// its green, the alpha.
+    fn an_alpha_stream(h: usize) -> (Vec<u8>, Vec<u8>) {
+        let mut bits: Vec<u8> = Vec::new();
+        let mut put = |n: u32, value: u32| bits.extend((0..n).map(|i| (value >> i & 1) as u8));
+        // A code of one symbol, in eight bits or, for 0 and 1, one.
+        let one = |put: &mut dyn FnMut(u32, u32), wide: bool, symbol: u32| {
+            put(2, 0b01);
+            put(1, u32::from(wide));
+            put(if wide { 8 } else { 1 }, symbol);
+        };
+        put(1, 1); // a transform...
+        put(2, 3); // ...the palette...
+        put(8, 17 - 1); // ...of 17 colours, each a step of green on
+        put(1, 0);
+        for step in [1, 0, 0, 0, 0] {
+            one(&mut put, false, step);
+        }
+        put(1, 0); // no more transforms
+        put(1, 0); // no colour cache
+        put(1, 0); // no meta prefix codes
+        // Green: 0 to 3 of two bits each, by a code-length code of one bit
+        // for a length of 2, `0`, and one for a run of zeros, `1`.
+        put(1, 0);
+        put(4, 5 - 4); // lengths for 17, 18, 0, 1, 2
+        for len in [0, 1, 0, 0, 1] {
+            put(3, len);
+        }
+        put(1, 0); // every symbol
+        put(4, 0);
+        for _ in 0..2 {
+            put(1, 1);
+            put(7, 138 - 11);
+        }
+        // Red, blue, alpha and distance. The wide ones make the bits before
+        // the indices odd in number, so that a byte can end inside an index.
+        for wide in [false, false, false, true] {
+            one(&mut put, wide, 0);
+        }
+        let mut want = Vec::new();
+        for i in 0..3 * h {
+            // The last index has a zero for its last bit, which is what the
+            // bits past the end read as.
+            let index = if i == 3 * h - 1 { 2 } else { (i * i / 5) as u32 % 4 };
+            put(1, index >> 1);
+            put(1, index & 1);
+            want.push(index as u8 + 1);
+        }
+        (bits, want)
+    }
+
+    /// A stream of palette indices for an alpha plane may end inside its last
+    /// index, and its last row is written all the same. One that ends before
+    /// it, or any other stream that is read past its end, fails.
+    #[test]
+    fn an_alpha_stream_may_end_inside_its_last_index() {
+        let packed = |bits: &[u8]| -> Vec<u8> { bits.chunks(8).map(|b| b.iter().rev().fold(0, |v, &bit| v << 1 | bit)).collect() };
+        // As many rows as make a byte end before the last bit.
+        let (h, bits, want) =
+            (40..44).map(|h| (h, an_alpha_stream(h))).find(|(_, (bits, _))| bits.len() % 8 == 1).map(|(h, (b, w))| (h, b, w)).unwrap();
+        let decoded = |stream: &[u8]| {
+            let mut plane = vec![0; 3 * h];
+            super::decode_headerless(stream, 3, h, crate::Out::Green(&mut plane)).map(|()| plane)
+        };
+        assert_eq!(decoded(&packed(&bits)).unwrap(), want);
+        let cut = packed(&bits[..bits.len() - 1]);
+        assert_eq!(cut.len(), bits.len() / 8);
+        assert_eq!(decoded(&cut).unwrap(), want);
+        assert!(decoded(&cut[..cut.len() - 1]).is_err());
+    }
+
+    /// Where the codes end, so does the decode, and the rows after it are
+    /// left as they were.
+    #[test]
+    fn no_row_is_decoded_past_the_end_of_the_codes() {
+        let whole = a_body_of_256_groups(512, 5);
+        let (n, row) = (3 * 512 * 512, 3 * 512);
+        let mut want = vec![0; n];
+        super::decode(&whole, crate::Out::Rgb(&mut want)).unwrap();
+        // A bit a pixel, and the last 256 rows cut off.
+        let cut = &whole[..whole.len() - 256 * 512 / 8];
+        let mut out = vec![7; n];
+        assert!(super::decode(cut, crate::Out::Rgb(&mut out)).is_err());
+        let rows = out.chunks_exact(row).take_while(|r| r.iter().any(|&b| b != 7)).count();
+        assert!((256..260).contains(&rows), "{rows} rows of 512 were written");
+        assert_eq!(out[..256 * row], want[..256 * row]);
     }
 
     /// RGB output keeps no alpha while it decodes, and is the RGBA output

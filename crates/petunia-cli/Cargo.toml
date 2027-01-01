@@ -18,6 +18,12 @@ path = "src/main.rs"
 # would also take the facade library's place, as both are named `petunia`.
 doc = false
 
+# Runs `petunia view`, so it is built only with the feature that has the command:
+# `cargo test -p petunia-cli --features viewer`.
+[[test]]
+name = "view_without_display"
+required-features = ["viewer"]
+
 [dependencies]
 # Library facade. Its default set reads and writes every format, so
 # `petunia convert in.<any> out.<zarr|ome.zarr|ozx>` works on every supported

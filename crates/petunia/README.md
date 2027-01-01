@@ -85,7 +85,7 @@ for note in &report.notes {
 ```rust
 use petunia::{open_remote, open_remote_with, OpenOptions};
 
-// Open a slide by URL; the format comes from the URL's extension (`remote`).
+// Open a slide by URL (`remote`); the format comes from the URL's extension, and a TIFF's from its metadata.
 // `petunia::open` takes the same URL. Failed requests retry and stalled ones time out
 let slide = open_remote("https://example.org/slide.svs")?;
 
@@ -118,7 +118,7 @@ Every feature but `remote` is on by default, and `all` names the same set.
 
 | Area | Features |
 | --- | --- |
-| Readers | `svs` (Aperio SVS), `ndpi` (Hamamatsu NDPI), `ome-tiff` (`.ome.tif`, `.companion.ome`), `ome-zarr` (`.ome.zarr`, `.zarr`, `.ozx`), `tiff` (generic and ImageJ), `philips`, `trestle`, `huron`, `ventana` (BIF), `qptiff`, `czi`, `zvi`, `vsi`, `kfbio`, `isyntax`, `dicom` (WSI folders), `vms`, `scn`, `mrxs`, `jpeg`, `png` |
+| Readers | `svs` (Aperio SVS), `ndpi` (Hamamatsu NDPI), `ome-tiff` (`.ome.tif`, `.tif` with OME-XML, `.companion.ome`), `ome-zarr` (`.ome.zarr`, `.zarr`, `.ozx`), `tiff` (generic and ImageJ), `philips`, `trestle`, `huron`, `ventana` (BIF), `qptiff`, `czi`, `zvi`, `vsi`, `kfbio`, `isyntax`, `dicom` (WSI folders), `vms`, `scn`, `mrxs`, `jpeg`, `png` |
 | Writers | `ome-zarr-write` (OME-Zarr, `.zarr`, `.ozx`, HCS plates), `ome-tiff-write` (pyramidal OME-TIFF), `image-write` (PNG, JPEG, plain TIFF) |
 | Extras | `icc` (ICC to sRGB), `remote` (http, https, s3, gs, azure, webdav; off by default) |
 

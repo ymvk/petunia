@@ -87,6 +87,7 @@ pub enum Severity {
 
 /// One departure from the specification, and where in the document it is.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct Diagnostic {
     pub severity: Severity,
     /// An RFC 6901 JSON pointer into the document being validated.
@@ -152,6 +153,7 @@ impl std::fmt::Display for Diagnostic {
 
 /// Everything a validation pass found, in document order.
 #[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
 pub struct Report {
     pub diagnostics: Vec<Diagnostic>,
 }

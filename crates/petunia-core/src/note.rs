@@ -34,6 +34,7 @@ pub enum Impact {
 /// keeps its spelling, in backticks, and belongs later in the sentence where
 /// it can.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Note {
     pub impact: Impact,
     pub message: String,

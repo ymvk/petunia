@@ -112,6 +112,7 @@ pub use petunia_core::MetadataDetail;
 /// The `bytes` codec, little-endian, is always emitted, and one of these is
 /// added on top.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub enum Codec {
     /// No compression, so raw little-endian bytes per chunk.
     ///
@@ -175,6 +176,9 @@ impl Codec {
 ///
 /// Applies to [`write_zarr`] (the only array) and to every level of
 /// [`write_ome_zarr`] / [`write_ozx`] (each level shares the same options).
+///
+/// A minor version may add a field, so end a literal with
+/// `..Default::default()`.
 #[derive(Debug, Clone)]
 #[derive(Default)]
 pub struct EncodeOptions {
@@ -189,7 +193,9 @@ pub struct EncodeOptions {
     /// rank, with one index per chunk on every axis before it, so
     /// `[1024, 1024]` gives `[1, 1024, 1024]` on a `(c, y, x)`
     /// array. A shape of any other rank that differs from the
-    /// array's falls back to the default.
+    /// array's falls back to the default. A side longer than the
+    /// array is cut to it, in whole inner chunks where there are
+    /// any.
     ///
     /// When [`Self::inner_chunk_shape`] is `Some`, this becomes
     /// the shard shape; inner chunks of `inner_chunk_shape`
@@ -212,7 +218,8 @@ pub struct EncodeOptions {
     /// entry (no fractional inner-chunks per shard). A two-entry
     /// shape is the `(y, x)` plane, as for `chunk_shape`, and a
     /// shape of any other rank that differs from the array's is
-    /// an error.
+    /// an error. An inner chunk over 256 MiB of pixels has each
+    /// side cut to the array, since the rest of it is padding.
     pub inner_chunk_shape: Option<Vec<u64>>,
     /// Compression codec applied to each inner chunk, or to each outer chunk
     /// when sharding is off.
@@ -237,6 +244,7 @@ pub struct EncodeOptions {
 /// revision is newest. Reading every revision costs nothing and is
 /// unconditional; writing the newest is an explicit choice.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum NgffWriteVersion {
     /// v0.5, on Zarr v3, with `attributes.ome` and `axes` on the multiscales
     /// object.
@@ -288,6 +296,7 @@ impl NgffWriteVersion {
 /// `"type": "mean"` on a store whose levels came out of an Aperio SVS would be
 /// a claim about pixels petunia never computed.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct DownsampleInfo {
     /// `multiscales[].type`.
     pub method: String,
@@ -361,6 +370,9 @@ impl DownsampleInfo {
 /// Built by [`OmeZarrWriter`] from the reader's `Scan`. [`OmeMeta::default`]
 /// yields [`MetadataDetail::Minimal`], so callers that don't supply it get the
 /// original structural-only output.
+///
+/// A minor version may add a field, so end a literal with
+/// `..Default::default()`.
 #[derive(Debug, Clone)]
 pub struct OmeMeta {
     pub detail: MetadataDetail,
@@ -437,6 +449,9 @@ impl Default for OmeMeta {
 
 /// Multiscale (pyramid) configuration for [`write_ome_zarr`] and
 /// [`write_ozx`].
+///
+/// A minor version may add a field, so end a literal with
+/// `..Default::default()`.
 #[derive(Debug, Clone)]
 pub struct MultiscaleOptions {
     /// Number of resolution levels (level 0 included).

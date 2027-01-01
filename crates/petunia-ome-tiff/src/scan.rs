@@ -31,6 +31,7 @@ use petunia_core::{
     LevelInfo, LevelRect, Metadata, Note, Photometric, Plane, Result, Source,
 };
 use petunia_core::annotation::Annotations;
+use petunia_tiff::ome::{holds_ome_element, is_ome_document};
 use petunia_tiff::InnerLevel;
 
 use crate::ome_xml::{self, OmeImage, OmeMetadata};
@@ -53,6 +54,7 @@ pub struct Scan {
     properties: Metadata,
     default_idx: usize,
     notes: Vec<Note>,
+    mismatch: Option<String>,
 }
 
 /// The file whose OME-XML describes a scan.
@@ -73,7 +75,7 @@ impl Document {
         };
         match metadata_alone(&*source)? {
             Some(text) => Ok(Some(text)),
-            None => Ok(Some(TiffFile::new(source)?.description()?).filter(|text| is_ome(text))),
+            None => Ok(Some(TiffFile::new(source)?.description()?).filter(|text| holds_ome_element(text))),
         }
     }
 }
@@ -110,18 +112,64 @@ impl Scan {
         Self::parse(source, None)
     }
 
+    /// [`Scan::open`] for a caller that has opened the file at `path` and
+    /// walked its directories already. `reader` and `ifds` are what
+    /// [`TiffReader::from_source`] returned for this `source`, and are not
+    /// read again. Without a `path` it is [`Scan::from_source`].
+    ///
+    /// A caller that chose this reader by what the file holds
+    /// ([`is_ome_tiff`](crate::is_ome_tiff)), with no name that says so, asks
+    /// [`Scan::mismatch`] as well.
+    ///
+    /// # Errors
+    ///
+    /// As [`Scan::open`].
+    pub fn from_parsed(source: Arc<dyn Source>, reader: TiffReader, ifds: Vec<Ifd>, path: Option<&Path>) -> Result<Self> {
+        let file = TiffFile::from_parsed(Arc::clone(&source), reader, ifds);
+        Self::build(source, Stored::Tiff(file), path)
+    }
+
+    /// What in the OME-XML does not fit the file opened, or `None` when it
+    /// describes the file's pages.
+    ///
+    /// Software that crops, resizes or splits an OME-TIFF may keep the
+    /// description it found, and the file then holds the metadata of another
+    /// one. The scan reads what such metadata allows, as an OME-TIFF's name
+    /// asks for. Where no name does, the file is better read without it.
+    ///
+    /// The metadata does not fit when it is cut off, describes no image, gives
+    /// an image of the file another size than its pages have or more planes
+    /// than the file has pages for, or places no plane in the file. Metadata
+    /// that names a file which is not there is no mismatch, and is a note.
+    pub fn mismatch(&self) -> Option<&str> {
+        self.mismatch.as_deref()
+    }
+
     fn parse(source: Arc<dyn Source>, path: Option<&Path>) -> Result<Self> {
+        let stored = tiff_or_metadata(&source)?;
+        Self::build(source, stored, path)
+    }
+
+    /// The scan of `source`, which holds `stored` and is the file at `path`.
+    fn build(source: Arc<dyn Source>, stored: Stored, path: Option<&Path>) -> Result<Self> {
         let mut notes = Vec::new();
+        let mut mismatch = None;
         // OME-XML lives in the first IFD's ImageDescription, or is the file.
-        let (here, own) = match tiff_or_metadata(&source)? {
+        let (here, own) = match stored {
             Stored::Metadata(text) => (None, ome_xml::parse(&text)?),
             Stored::Tiff(file) => {
                 let description = file.description()?;
                 // A description that is not OME-XML makes one series.
-                let own = if is_ome(&description) { ome_xml::parse(&description)? } else { OmeMetadata::default() };
+                let own = if holds_ome_element(&description) { ome_xml::parse(&description)? } else { OmeMetadata::default() };
+                if own.images.is_empty() && own.binary_only.is_none() {
+                    mismatch = Some("it describes no image".to_owned());
+                } else if !ends_whole(&description) {
+                    mismatch = Some("it is cut off".to_owned());
+                }
                 (Some(file), own)
             }
         };
+        let in_a_tiff = here.is_some();
         let own_uuid = own.uuid.clone();
         let mut document = Document::Here(Arc::clone(&source));
         let (mut ome, home) = match own.binary_only.as_ref().map(|b| b.metadata_file.as_deref().unwrap_or_default()) {
@@ -192,6 +240,9 @@ impl Scan {
             series.push((rank, i, pyramid));
         }
         series.sort_by_key(|(rank, i, _)| (*rank, *i));
+        if in_a_tiff && mismatch.is_none() {
+            mismatch = misfit(&series, &plans, &ome.images, &numbers);
+        }
         // Of a set that holds an image per file, the one opened is meant.
         let default_idx = series.iter().position(|(_, i, _)| plans[*i].is_in_file_opened()).unwrap_or(0);
         let main = series.get(default_idx).and_then(|(_, i, _)| ome.images.get(*i));
@@ -203,13 +254,39 @@ impl Scan {
             .collect();
         let pyramids = series.into_iter().enumerate().map(|(k, (_, _, pyramid))| pyramid.at(k)).collect();
 
-        Ok(Scan { document, targets, pyramids, properties, default_idx, notes })
+        Ok(Scan { document, targets, pyramids, properties, default_idx, notes, mismatch })
     }
 }
 
-/// Whether `text` is an OME-XML document.
-fn is_ome(text: &str) -> bool {
-    text.contains("<OME") || text.contains(":OME")
+/// Whether the OME-XML document `text` runs to the end tag of its `OME`
+/// element. One that is cut off may still describe some of its images.
+fn ends_whole(text: &str) -> bool {
+    let last = text.rsplit_once("</").and_then(|(_, tag)| tag.split('>').next());
+    last.and_then(|name| name.rsplit(':').next()).is_some_and(|name| name.trim_end() == "OME")
+}
+
+/// How the metadata does not fit the pages of the file opened.
+///
+/// `series` are the pyramids of the images, each with its place in `plans`,
+/// the pages it has, in `images`, what the metadata says of it, and in
+/// `numbers`, its number there.
+fn misfit(series: &[(Rank, usize, SeriesPyramid)], plans: &[SeriesPlan], images: &[OmeImage], numbers: &[usize]) -> Option<String> {
+    let mut ours = series.iter().filter(|(_, i, _)| plans[*i].is_in_file_opened()).peekable();
+    if ours.peek().is_none() {
+        return Some("it describes no page of this file".into());
+    }
+    ours.find_map(|(_, i, pyramid)| {
+        // Pages whose metadata is not there are one image that it says
+        // nothing of.
+        let image = images.get(*i)?;
+        let (stated, stored) = ((image.pixels.size_x, image.pixels.size_y), pyramid.desc.base_dimensions);
+        if stated != stored {
+            return Some(format!("its image {} is {} x {} pixels and the page {} x {}", numbers[*i], stated.0, stated.1, stored.0, stored.1));
+        }
+        let SeriesPlan::InOrder { chain, .. } = &plans[*i] else { return None };
+        let planes = sizes_of(image, chain.len()).iter().fold(1, |n: u64, &size| n.saturating_mul(size.into()));
+        (planes > chain.len() as u64).then(|| format!("its image {} has {planes} planes and the file {} pages for them", numbers[*i], chain.len()))
+    })
 }
 
 /// What a file of a set is.
@@ -231,7 +308,7 @@ fn tiff_or_metadata(source: &Arc<dyn Source>) -> Result<Stored> {
 fn metadata_alone(source: &dyn Source) -> Result<Option<String>> {
     let head = source.range(0, source.len().min(4096) as usize)?;
     let text = String::from_utf8_lossy(&head);
-    if !text.trim_start_matches('\u{feff}').trim_start().starts_with('<') || !is_ome(&text) {
+    if !is_ome_document(&text) {
         return Ok(None);
     }
     let len = usize::try_from(source.len()).map_err(|_| Error::InvalidFormat("an OME-XML file too large to read".into()))?;
@@ -952,5 +1029,103 @@ mod tests {
             let want: Vec<_> = on.iter().flat_map(|&p| [tile(p, 1), tile(p, 2)]).collect();
             assert_eq!(std::mem::take(&mut *far.told.lock().unwrap()), want, "plane {z}, channels {c:?}");
         }
+    }
+
+    /// A TIFF of `n` grey pages of 8 x 6 pixels, the first with `description`.
+    fn described(description: &str, n: u32) -> Arc<dyn Source> {
+        let mut bytes = b"II*\0\x08\0\0\0".to_vec();
+        for p in 0..n {
+            let at = bytes.len() as u32;
+            let text = if p == 0 { description } else { "no description" };
+            let (text_at, pixels_at) = (at + 2 + 9 * 12 + 4, at + 2 + 9 * 12 + 4 + text.len() as u32);
+            let entries = [
+                (256, 4, 1, 8),
+                (257, 4, 1, 6),
+                (258, 3, 1, 8),
+                (259, 3, 1, 1),
+                (262, 3, 1, 1),
+                (270, 2, text.len() as u32, text_at),
+                (273, 4, 1, pixels_at),
+                (278, 4, 1, 6),
+                (279, 4, 1, 48),
+            ];
+            bytes.extend(9u16.to_le_bytes());
+            for (tag, ty, count, value) in entries {
+                bytes.extend([u16::to_le_bytes(tag), u16::to_le_bytes(ty)].concat());
+                bytes.extend([u32::to_le_bytes(count), u32::to_le_bytes(value)].concat());
+            }
+            bytes.extend(if p + 1 < n { pixels_at + 48 } else { 0 }.to_le_bytes());
+            bytes.extend(text.as_bytes());
+            bytes.extend([p as u8; 48]);
+        }
+        Arc::new(petunia_core::MemSource::new(bytes))
+    }
+
+    fn image(sizes: &str, tiff_data: &str) -> String {
+        format!(r#"<Image ID="a"><Pixels DimensionOrder="XYZCT" Type="uint8" {sizes} SizeC="1" SizeT="1" PhysicalSizeX="0.5">{tiff_data}</Pixels></Image>"#)
+    }
+
+    /// The metadata of a file that was cropped, resized, split or cut short is
+    /// told from that of the file it is in.
+    #[test]
+    fn metadata_of_other_pages_is_a_mismatch() {
+        let three = r#"SizeX="8" SizeY="6" SizeZ="3""#;
+        let single = image(&three.replace('3', "1"), "");
+        let set = |file: &str| image(three, &format!(r#"<TiffData FirstZ="0" IFD="0"><UUID FileName="{file}">urn:uuid:{file}</UUID></TiffData>"#));
+        let mismatch = |text: &str| Scan::from_source(described(text, 3)).unwrap().mismatch().map(str::to_owned);
+        for fits in [
+            format!("<OME>{}</OME>", image(three, "")),
+            format!("<OME>{}</OME >\n<!-- written last -->\n", image(three, "<TiffData/>")),
+            format!(r#"<?xml version="1.0"?><x:OME xmlns:x="o">{}</x:OME>"#, image(three, r#"<TiffData IFD="2"/><TiffData FirstZ="1" IFD="0"/><TiffData FirstZ="2" IFD="1"/>"#)),
+            // A page no image names is no harm, and neither are planes that the
+            // metadata places nowhere.
+            format!("<OME>{single}</OME>"),
+            format!("<OME>{}</OME>", image(three, r#"<TiffData FirstZ="1" IFD="0" PlaneCount="1"/>"#)),
+            // The file under the name it had, and the metadata of a set that is
+            // not there, which a note says.
+            format!("<OME>{}</OME>", set("a")),
+            r#"<OME><BinaryOnly MetadataFile="set.companion.ome"/></OME>"#.to_owned(),
+        ] {
+            assert_eq!(mismatch(&fits), None, "{fits}");
+        }
+        for (text, why) in [
+            (String::new(), "it describes no image"),
+            ("<OME></OME>".into(), "it describes no image"),
+            (format!("<OME>{}", image(three, "@").split_once('@').unwrap().0), "it describes no image"),
+            (format!("<OME>{single}"), "it is cut off"),
+            (format!("<OME>{}</OME>", image(r#"SizeX="8" SizeY="7" SizeZ="3""#, "")), "its image 0 is 8 x 7 pixels and the page 8 x 6"),
+            (format!("<OME>{}{}</OME>", single, image(r#"SizeX="4" SizeY="6" SizeZ="2""#, "")), "its image 1 is 4 x 6 pixels and the page 8 x 6"),
+            (format!("<OME>{}</OME>", image(r#"SizeX="8" SizeY="6" SizeZ="4""#, "<TiffData/>")), "its image 0 has 4 planes and the file 3 pages for them"),
+        ] {
+            assert_eq!(mismatch(&text).as_deref(), Some(why), "{text}");
+        }
+    }
+
+    /// Directories that were walked already give the scan that walking them
+    /// again gives, with the folder that the other files of a set are in.
+    #[test]
+    fn a_parsed_file_is_the_file_opened() {
+        let dir = std::env::temp_dir().join(format!("petunia-ome-tiff-parsed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let place = |z: u32, file: &str| format!(r#"<TiffData FirstZ="{z}" PlaneCount="1"><UUID FileName="{file}">urn:uuid:{file}</UUID></TiffData>"#);
+        let text = format!(r#"<OME UUID="urn:uuid:a.tif">{}</OME>"#, image(r#"SizeX="8" SizeY="6" SizeZ="2""#, &(place(0, "a.tif") + &place(1, "b.tif"))));
+        let source = described(&text, 1);
+        for name in ["a.tif", "b.tif"] {
+            std::fs::write(dir.join(name), source.range(0, source.len() as usize).unwrap()).unwrap();
+        }
+        let parsed = |path: Option<&Path>| {
+            let (reader, ifds) = TiffReader::from_source(Arc::clone(&source)).unwrap();
+            let scan = Scan::from_parsed(Arc::clone(&source), reader, ifds, path).unwrap();
+            assert_eq!(scan.mismatch(), None);
+            scan.to_scan()
+        };
+        let path = dir.join("a.tif");
+        let planes = |scan: &petunia_core::Scan| (scan.image(0).unwrap().axes().z.size, scan.notes().to_vec());
+        assert_eq!(planes(&parsed(Some(&path))), planes(&Scan::open(&path).unwrap().to_scan()));
+        assert_eq!(planes(&parsed(Some(&path))), (2, Vec::new()));
+        assert_eq!(planes(&parsed(None)), planes(&Scan::from_source(Arc::clone(&source)).unwrap().to_scan()));
+        assert_eq!(planes(&parsed(None)).0, 1);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -417,7 +417,8 @@ pub fn write(
 ///     The chunk shape as `(width, height)` or `"WxH"`, such as `(1024, 512)`
 ///     for chunks 1024 pixels wide. Each chunk holds one channel, focal plane and timepoint. With
 ///     `shard` set, it is the shape of a shard. For an OME-TIFF it is the tile
-///     size, 512x512 by default.
+///     size, 512x512 by default. A chunk larger than the image is cut to it,
+///     as is an OME-TIFF tile over 256 MiB.
 /// shard : tuple[int, int] or str, optional
 ///     The shape of the chunks inside each shard, in the form of `chunk`. It
 ///     must divide `chunk` evenly, and setting it writes a sharded store.

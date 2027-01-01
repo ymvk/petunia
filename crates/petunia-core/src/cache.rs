@@ -377,6 +377,7 @@ impl Shard {
 
 /// Hit / miss / occupancy counters, summed across shards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct CacheStats {
     pub hits: u64,
     pub misses: u64,

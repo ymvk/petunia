@@ -198,7 +198,7 @@ mod lent_read_tests {
                 for x in 0..w {
                     let blank = c == 1 && (16..32).contains(&y) && (32..48).contains(&x);
                     let v = if blank { 0 } else { (c * 7919 + y * 131 + x * 3 + 1) as u16 };
-                    data.extend_from_slice(&v.to_le_bytes());
+                    data.extend_from_slice(&v.to_ne_bytes());
                 }
             }
         }
@@ -240,6 +240,68 @@ mod lent_read_tests {
         }
     }
 
+    /// A store holds little-endian samples and an image those of the machine,
+    /// on every way in and out. Those are the whole-image and the streaming
+    /// writer, with the levels they make, and the reads by plane, by pixel and
+    /// into a buffer of the caller's.
+    #[test]
+    fn samples_are_stored_little_endian_and_read_as_the_machine_has_them() {
+        use crate::write::{write_ome_zarr_rebuild_streaming, DownsampleMethod, OmeMeta, StreamShape};
+        let (h, w) = (4u32, 6u32);
+        let value = |c: u32, y: u32, x: u32| (0x0102 + c * 0x1001 + y * 0x0210 + x * 0x0102) as u16;
+        let samples: Vec<u16> = (0..3).flat_map(|c| (0..h).flat_map(move |y| (0..w).map(move |x| value(c, y, x)))).collect();
+        let bytes: Vec<u8> = samples.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        let img = Array::from_raw(bytes.clone(), [1, 1, h, w, 3], ChannelStorage::Planar, SampleType::U16).unwrap();
+        let dir = std::env::temp_dir().join(format!("petunia-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let opts = EncodeOptions { chunk_shape: Some(vec![h as u64, w as u64]), codec: Codec::None, ..Default::default() };
+        let (whole, streamed) = (dir.join("whole.ome.zarr"), dir.join("streamed.ome.zarr"));
+        // Miri hands out byte buffers that no wider sample is aligned in,
+        // which a change of layout casts, so nothing changes layout there.
+        let aligned = !cfg!(miri);
+        let img = if aligned { img.to_layout(ChannelStorage::Interleaved) } else { img };
+        let levels = MultiscaleOptions { method: Some(DownsampleMethod::Point), ..MultiscaleOptions::pyramid(1 + u32::from(aligned)) };
+        write_ome_zarr(&whole, &img, &opts, &levels).unwrap();
+        let plane = (h * w * 2) as usize;
+        write_ome_zarr_rebuild_streaming(
+            &streamed,
+            &StreamShape { timepoints: 1, channels: 3, depth: 1, height: h, width: w, sample_type: SampleType::U16 },
+            2,
+            (2, 2),
+            DownsampleMethod::Point,
+            |_, _, c: (u32, u32), _, _, _| Ok(bytes[c.0 as usize * plane..c.1 as usize * plane].to_vec()),
+            &opts,
+            &OmeMeta::default(),
+            1,
+        )
+        .unwrap();
+        for path in [&whole, &streamed] {
+            let what = path.display();
+            let stored: Vec<u8> = (0..3).flat_map(|c| std::fs::read(path.join(format!("0/c/{c}/0/0"))).unwrap()).collect();
+            assert_eq!(stored, samples.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(), "{what}");
+            let scan = Scan::open(path).unwrap().to_scan();
+            let got = scan.default_image().unwrap();
+            let numbers = |bytes: &[u8]| -> Vec<u16> { bytes.as_chunks::<2>().0.iter().map(|s| u16::from_ne_bytes(*s)).collect() };
+            assert_eq!(numbers(got.read(Region::bbox(0, 0, w, h).planar()).unwrap().as_slice()), samples, "{what}");
+            if aligned {
+                let by_pixel: Vec<u16> = (0..h).flat_map(|y| (0..w).flat_map(move |x| (0..3).map(move |c| value(c, y, x)))).collect();
+                assert_eq!(numbers(got.read(Region::bbox(0, 0, w, h).interleaved()).unwrap().as_slice()), by_pixel, "{what}");
+            }
+            let mut lent = vec![0u8; bytes.len()];
+            got.read_into(Region::bbox(0, 0, w, h).planar(), &mut lent).unwrap();
+            assert_eq!(numbers(&lent), samples, "{what}");
+            if got.level_count() == 1 {
+                continue;
+            }
+            // The second level holds every other sample of every other row.
+            let half: Vec<u16> = (0..3).flat_map(|c| (0..h / 2).flat_map(move |y| (0..w / 2).map(move |x| value(c, 2 * y, 2 * x)))).collect();
+            let level = got.read(Region::bbox(0, 0, w, h).level(1).planar()).unwrap();
+            assert_eq!(numbers(level.as_slice()), half, "{what}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A store that declares x before y reads as the image it describes: the
     /// array's first in-plane axis runs across, so the picture is the stored
     /// one transposed. Made here by swapping the two axes' names in a store
@@ -270,7 +332,7 @@ mod lent_read_tests {
         assert_eq!(got.level_dimensions(0), Some((h, w)));
         let px = |a: &Array, c: u32, y: u32, x: u32, wd: u32, hg: u32| {
             let i = ((c * hg + y) * wd + x) as usize * 2;
-            u16::from_le_bytes([a.as_slice()[i], a.as_slice()[i + 1]])
+            u16::from_ne_bytes([a.as_slice()[i], a.as_slice()[i + 1]])
         };
         for (rx, ry, rw, rh) in [(0u32, 0u32, h, w), (3, 5, 20, 31), (17, 16, 16, 16)] {
             let part = got.read(Region::bbox(rx, ry, rw, rh).planar()).unwrap();

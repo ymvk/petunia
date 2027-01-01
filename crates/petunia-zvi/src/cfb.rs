@@ -206,9 +206,8 @@ impl Cfb {
         // Total sectors in the file, the bound every chain walk is checked
         // against. Sector n lives at (n+1)*sector_size, so the count is
         // (len - header) / sector_size rounded down.
-        let total_sectors = (source.len().saturating_sub(sector_size.max(512) as u64)
-            / sector_size as u64) as usize
-            + 1;
+        let whole = source.len().saturating_sub(sector_size.max(512) as u64) / sector_size as u64;
+        let total_sectors = usize::try_from(whole).unwrap_or(usize::MAX).saturating_add(1);
 
         let mut cfb = Cfb {
             source,
@@ -399,7 +398,7 @@ impl Cfb {
         if size > self.source.len() {
             return Err(bad(format!("stream {path:?} of {size} bytes in a file of {}", self.source.len())));
         }
-        let mut out = vec![0u8; size as usize];
+        let mut out = vec![0u8; addressed(path, size)?];
         self.read_into(e, 0, &mut out)?;
         Ok(out)
     }
@@ -447,7 +446,7 @@ impl Cfb {
         let mut done = 0usize;
         let mut pos = offset;
         while done < buf.len() {
-            let idx = (pos / unit as u64) as usize;
+            let idx = usize::try_from(pos / unit as u64).map_err(|_| bad(format!("a read at {pos}, past any chain")))?;
             let within = (pos % unit as u64) as usize;
             let sector = plan
                 .chain
@@ -510,6 +509,16 @@ impl Cfb {
         let plan = Plan { chain: Chain::new(&chain), size: e.size, mini };
         self.read_plan(&plan, offset, buf)
     }
+}
+
+/// The length of a stream of `size` bytes that is read whole.
+///
+/// # Errors
+///
+/// [`Error::InvalidFormat`] for more bytes than a buffer holds, which on a
+/// 32-bit target is a stream of 2 GiB.
+fn addressed(path: &str, size: u64) -> Result<usize> {
+    isize::try_from(size).map(isize::unsigned_abs).map_err(|_| bad(format!("stream {path:?} of {size} bytes is more than a buffer holds")))
 }
 
 /// A stream's resolved sector chain.
@@ -717,6 +726,18 @@ mod tests {
         assert!(e.contains("FAT sectors"), "{e}");
         let read = served.1.load(std::sync::atomic::Ordering::Relaxed);
         assert!(read <= 2 * len, "{read} bytes read of a file of {len}");
+    }
+
+    /// A stream read whole is as long as its entry says, or an error where no
+    /// buffer is that long. Cut to the bits of a count, 4 GiB and 100 bytes
+    /// would be a stream of 100.
+    #[test]
+    fn a_stream_larger_than_a_buffer_is_an_error() {
+        assert_eq!(addressed("/Image/Tags/Contents", 1234).unwrap(), 1234);
+        for size in [(1u64 << 31) + 5, (1 << 32) + 100] {
+            assert_eq!(addressed("/Thumbnail", size).ok(), isize::try_from(size).ok().map(isize::unsigned_abs));
+        }
+        assert!(addressed("/Thumbnail", 1 << 63).is_err());
     }
 
     /// Unallocated directory slots (`type == 0`) become empty placeholders

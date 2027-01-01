@@ -19,7 +19,7 @@ use petunia::Plane;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::WindowEvent;
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::window::{Window, WindowAttributes, WindowId};
 
 use super::camera::Camera;
@@ -29,6 +29,7 @@ use super::decode::{
 };
 use super::render::{self, CompositeInstance, CompositeRenderer, TileInstance, TileRenderer};
 use super::slide::ViewSlide;
+use super::startup;
 use super::tiles::{DecodedTile, TileCache, TileKey, TilePayload, TILE_SIZE};
 
 mod chrome;
@@ -103,7 +104,7 @@ pub fn run(
     font: Option<PathBuf>,
     logo: Option<PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let event_loop = EventLoop::new().map_err(|e| format!("create event loop: {e}"))?;
+    let event_loop = startup::event_loop()?;
     // On-demand redraw: the loop parks until an event. We re-arm a
     // redraw ourselves while tiles are still decoding (see `redraw`).
     event_loop.set_control_flow(ControlFlow::Wait);
@@ -117,7 +118,7 @@ pub fn run(
     };
     event_loop
         .run_app(&mut app)
-        .map_err(|e| format!("event loop: {e}"))?;
+        .map_err(|e| format!("event loop: {}", startup::reason(&e)))?;
     app.outcome()
 }
 
@@ -147,14 +148,14 @@ struct App {
 impl App {
     /// Take the result of setting the viewer up. `false` means there is
     /// nothing to run, and the event loop should stop.
-    fn started(&mut self, result: Result<Running, Box<dyn std::error::Error>>) -> bool {
+    fn started(&mut self, result: Result<Running, String>) -> bool {
         match result {
             Ok(running) => {
                 self.running = Some(running);
                 true
             }
-            Err(e) => {
-                self.startup_error = Some(e.to_string());
+            Err(reason) => {
+                self.startup_error = Some(format!("could not open the window: {reason}"));
                 false
             }
         }
@@ -292,13 +293,9 @@ impl ApplicationHandler for App {
         if self.running.is_some() {
             return;
         }
-        let result = Running::new(
-            event_loop,
-            &self.inputs,
-            self.cache_mb,
-            self.font.as_deref(),
-            self.logo.as_deref(),
-        );
+        let result = startup::attempt(|| {
+            Running::new(event_loop, &self.inputs, self.cache_mb, self.font.as_deref(), self.logo.as_deref())
+        });
         if !self.started(result) {
             event_loop.exit();
         }
@@ -375,7 +372,7 @@ impl Running {
                         .with_title("petunia view")
                         .with_inner_size(PhysicalSize::new(1280, 800)),
                 )
-                .map_err(|e| format!("create window: {e}"))?,
+                .map_err(|e| format!("create window: {}", startup::reason(&e)))?,
         );
 
         let size = window.inner_size();
@@ -388,7 +385,7 @@ impl Running {
         });
         let surface = instance
             .create_surface(window.clone())
-            .map_err(|e| format!("create surface: {e}"))?;
+            .map_err(|e| format!("no graphics driver can draw on it: {e}"))?;
 
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
@@ -419,13 +416,14 @@ impl Running {
         }))
         .map_err(|e| format!("request device: {e}"))?;
 
+        // Both lists are empty when the adapter cannot draw on the surface.
         let caps = surface.get_capabilities(&adapter);
-        let format = caps
-            .formats
-            .iter()
-            .copied()
-            .find(|f| f.is_srgb())
-            .unwrap_or(caps.formats[0]);
+        let formats = &caps.formats;
+        let (Some(&format), Some(&alpha_mode)) =
+            (formats.iter().find(|f| f.is_srgb()).or(formats.first()), caps.alpha_modes.first())
+        else {
+            return Err("the GPU adapter cannot draw on the window".into());
+        };
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
@@ -433,7 +431,7 @@ impl Running {
             height: size.height.max(1),
             present_mode: wgpu::PresentMode::Fifo,
             desired_maximum_frame_latency: 2,
-            alpha_mode: caps.alpha_modes[0],
+            alpha_mode,
             view_formats: vec![],
         };
         surface.configure(&device, &config);

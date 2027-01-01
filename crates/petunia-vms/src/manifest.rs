@@ -274,7 +274,7 @@ pub fn parse_manifest(text: &str) -> Result<Manifest> {
 pub(crate) fn named_file(dir: &Path, name: &str, what: &str) -> Result<PathBuf> {
     // A name without folders is not looked for, since opening the file says
     // whether it is there, and asking first made an open a sixth slower.
-    if !name.contains('\\') && Path::new(name).file_name() == Some(name.as_ref()) {
+    if petunia_core::source::is_file_name(name) {
         return Ok(dir.join(name));
     }
     petunia_core::source::sibling(dir, name).ok_or_else(|| {

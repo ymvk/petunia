@@ -300,7 +300,7 @@ fn a_viewer_that_cannot_start_fails_the_run() {
     assert!(!keep_running, "with nothing to run, the event loop must be told to stop");
     assert!(app.running.is_none());
     let error = app.outcome().expect_err("the run must fail").to_string();
-    assert_eq!(error, "no suitable GPU adapter: none found");
+    assert_eq!(error, "could not open the window: no suitable GPU adapter: none found");
 }
 
 /// A run whose start-up never failed ends well, as it does when the window

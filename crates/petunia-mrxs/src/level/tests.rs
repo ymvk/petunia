@@ -77,7 +77,10 @@ fn build_placements(
     let placer = Placer::new(pyramid, level, side, side, positions);
     let mut out = Vec::new();
     for entry in entries {
-        placer.place(entry, |_, _, p| out.push(p))?;
+        placer.place(entry, |p| {
+            out.push(p);
+            true
+        })?;
     }
     Ok(out)
 }
@@ -185,7 +188,11 @@ fn bands_find_what_a_whole_level_places() {
                 let got = bands.meeting(&placer, rect).expect("meeting");
                 assert_eq!(got, want, "divisions {divisions}, positioned {positioned}, level {}, {rect:?}", level.level);
             }
-            assert_eq!(bands.count(&placer).expect("count"), whole.len());
+            // The buffer stops short, so a level may have a few more pieces
+            // than there are records. It then keeps none, and counts those of
+            // cameras that took nothing.
+            let count = bands.count(&placer).expect("count");
+            assert!(count == whole.len() || (!bands.kept && count > whole.len()));
         }
     }
 }
@@ -320,9 +327,341 @@ fn a_survey_finds_what_a_walk_of_every_camera_finds() {
     assert_eq!(checked, 4 * 7 * 5 * 25 * 6);
 }
 
+/// Numbers that look drawn by chance and are the same on every run.
+struct Dice(u64);
+
+impl Dice {
+    /// A number from 0 up to `n`.
+    fn below(&mut self, n: u32) -> u32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        ((self.0 >> 20) % u64::from(n)) as u32
+    }
+}
+
+/// The placement that shows at each pixel of `rect` once `list` has painted.
+fn owners(list: &[Placement], rect: (i64, i64, i64, i64)) -> Vec<Option<Placement>> {
+    let w = (rect.2 - rect.0) as usize;
+    let mut out = vec![None; w * (rect.3 - rect.1) as usize];
+    for p in list {
+        let slot = slot_on(p, rect);
+        if slot.is_empty() {
+            continue;
+        }
+        for y in slot.y0..slot.y1 {
+            out[y as usize * w + slot.x0 as usize..y as usize * w + slot.x1 as usize].fill(Some(*p));
+        }
+    }
+    out
+}
+
+/// What a read of `rect` paints on a level that keeps no placements.
+fn placed_anew(bands: &Placements, placer: &Placer, rect: (i64, i64, i64, i64)) -> Vec<Placement> {
+    let mut out = Vec::new();
+    for image in bands.images(rect) {
+        placer.place_within(&image, rect, |p| out.push(p)).expect("placements");
+    }
+    out
+}
+
+/// A read that places its pieces anew paints every pixel as one that keeps
+/// the level's placements does. The images hold more pixels than they own on
+/// the grid, as many, or fewer, and are cut into pieces wider than a pixel or
+/// far narrower. The grid is a whole number of frames or not, the camera
+/// positions are recorded for none of it, for all of it or up to somewhere in
+/// a row, some cameras took nothing, and the index lists some images twice.
+#[test]
+fn pieces_placed_anew_paint_as_kept_ones_do() {
+    let mut dice = Dice(0x9E37_79B9_7F4A_7C15);
+    let (mut shown, mut painted_over) = (0, 0);
+    for case in 0..if cfg!(miri) { 30 } else { 1500 } {
+        let divisions = [1, 2, 4, 1, 2, 4, 3][dice.below(7) as usize];
+        let levels = 2 + dice.below(6);
+        let concat = 1 << (levels - 1);
+        let (across, down) = (1 + dice.below(3 * concat), 1 + dice.below(3 * concat));
+        let side0 = [1, 2, 3, 8, 21, 48][dice.below(6) as usize];
+        let mut pyramid = grid_of(divisions, (across, down), side0, levels, true);
+        let at = levels as usize - 1;
+        {
+            let level = &mut pyramid.levels[at];
+            let of = |dice: &mut Dice| [side0, side0, 1 + dice.below(4), 1 + dice.below(90)][dice.below(4) as usize];
+            (level.image_width, level.image_height) = (of(&mut dice), of(&mut dice));
+            let tiles = f64::from(level.tiles_per_image);
+            (level.tile_w, level.tile_h) = (f64::from(level.image_width) / tiles, f64::from(level.image_height) / tiles);
+        }
+        let level = &pyramid.levels[at];
+        let cameras_x = (across / divisions).max(1);
+        let cameras = cameras_x * (down / divisions).max(1);
+        let step = (side0 * divisions) as i32 - (dice.below(3) * side0 / 4) as i32;
+        let records = [0, dice.below(cameras + 1), cameras][dice.below(3) as usize];
+        let positions = (0..records)
+            .map(|cp| {
+                let off = |dice: &mut Dice| dice.below(1 + side0 / 2) as i32;
+                if dice.below(9) == 0 {
+                    return Position { flag: 0, x: 0, y: 0 };
+                }
+                Position { flag: 1, x: (cp % cameras_x) as i32 * step + off(&mut dice), y: (cp / cameras_x) as i32 * step + off(&mut dice) }
+            })
+            .collect();
+        let buf = PositionBuffer { positions, compressed: false, has_meaningful_flags: true };
+        let mut entries: Vec<HierEntry> = (0..down)
+            .step_by(concat as usize)
+            .flat_map(|y| (0..across).step_by(concat as usize).map(move |x| y * across + x))
+            .enumerate()
+            .map(|(i, image)| HierEntry { image, offset: i as u32, length: 0, file: 0 })
+            .collect();
+        for _ in 0..dice.below(4) {
+            let (a, b) = (dice.below(entries.len() as u32) as usize, dice.below(entries.len() as u32) as usize);
+            entries.swap(a, b);
+            entries.push(HierEntry { offset: 1000 + a as u32, ..entries[a] });
+        }
+        let placer = Placer::new(&pyramid, level, side0, side0, Some(&buf));
+        let whole = build_placements(&pyramid, level, side0, &entries, Some(&buf)).expect("placements");
+        let bands = Placements::new(&placer, &entries);
+        let (w, h) = (i64::from(across * side0 / concat) + 3, i64::from(down * side0 / concat) + 3);
+        for rect in [(0, 0, w, h), (w / 2, h / 2, w / 2 + 1, h / 2 + 1), (w / 3, 0, w / 3 + 5, h), (-2, h / 4, w, h / 4 + 2)] {
+            let kept: Vec<Placement> = whole.iter().filter(|p| p.meets(rect)).copied().collect();
+            let anew = placed_anew(&bands, &placer, rect);
+            let what = format!(
+                "case {case}: {across} x {down} images of {side0} px, {divisions} to a frame, {records} of {cameras} records, level \
+                 images {} x {} cut by {}, {rect:?}",
+                level.image_width, level.image_height, level.tiles_per_image
+            );
+            assert!(owners(&anew, rect) == owners(&kept, rect), "{what}");
+            // It leaves pieces out and adds none, and keeps their order.
+            let mut rest = kept.iter();
+            assert!(anew.iter().all(|p| rest.any(|k| k == p)), "{what}");
+            shown += anew.len();
+            painted_over += kept.len() - anew.len();
+        }
+    }
+    assert!(cfg!(miri) || shown > 50_000 && painted_over > 50_000, "{shown} shown, {painted_over} painted over");
+}
+
+/// An image may be cut into a piece for each of its pixels, over a grid of
+/// cameras that nothing in the slide stands for. Past what a slide has, the
+/// level keeps none of them, and a read places the ones it shows. A level
+/// whose cameras have records keeps what a read has built, one placement for
+/// each at most, and so does one with few pieces or whose images are placed
+/// whole.
+#[test]
+fn a_level_keeps_no_more_placements_than_the_slide_has_cameras() {
+    let read = |bands: &Placements, placer: &Placer, rect| {
+        let (pieces, jobs) = bands.pieces(placer, rect).expect("pieces");
+        let kept: usize = bands.built.iter().filter_map(|band| band.get()).map(|band| band.as_ref().expect("a band").len()).sum();
+        (matches!(pieces, Pieces::Placed(_)), jobs, kept)
+    };
+    let (images, side) = (512, 512);
+    let pyramid = grid(1, images, side, 10, true);
+    let level = &pyramid.levels[9];
+    assert_eq!((level.tiles_per_image, level.width, level.height), (512, 512, 512));
+    let whole = (0, 0, 512, 512);
+
+    // No records: a quarter of a million pieces from one entry.
+    let placer = Placer::new(&pyramid, level, side, side, None);
+    let bands = Placements::new(&placer, &[entry(0)]);
+    let (placed, jobs, kept) = read(&bands, &placer, whole);
+    assert_eq!((placed, kept, jobs.len()), (false, 0, 1));
+    assert_eq!(jobs[0].dst, LevelRect::new(0, 0, 512, 512));
+    let (_, jobs, kept) = read(&bands, &placer, (17, 30, 20, 31));
+    assert_eq!((kept, jobs[0].dst), (0, LevelRect::new(0, 0, 3, 1)));
+    assert_eq!(placed_anew(&bands, &placer, (17, 30, 20, 31)).len(), 3);
+    assert_eq!(bands.count(&placer).expect("count"), 512 * 512);
+
+    // A quarter as many are kept on the manifest's word, and no more than a
+    // level may have.
+    let quarter = Placer::new(&pyramid, &pyramid.levels[8], side, side, None);
+    for (entries, kept) in [(1, 256 * 256), (2, 0)] {
+        let bands = Placements::new(&quarter, &[entry(0), entry(256)][..entries]);
+        assert_eq!(read(&bands, &quarter, (0, 0, 1, 1)).2, kept, "{entries} entries");
+    }
+    assert!((256 * 256..2 * 256 * 256).contains(&KEPT_UNPROVEN));
+
+    // One for every camera.
+    let positions = |count: u32| PositionBuffer {
+        positions: (0..count).map(|cp| Position { flag: 1, x: (cp % images * side) as i32, y: (cp / images * side) as i32 }).collect(),
+        compressed: false,
+        has_meaningful_flags: true,
+    };
+    let all = positions(images * images);
+    let placer = Placer::new(&pyramid, level, side, side, Some(&all));
+    let bands = Placements::new(&placer, &[entry(0)]);
+    let (placed, _, kept) = read(&bands, &placer, (0, 0, 1, 1));
+    assert_eq!((placed, kept, bands.count(&placer).expect("count")), (true, 512 * 512, 512 * 512));
+    // The same image over and over.
+    let bands = Placements::new(&placer, &[entry(0); 50]);
+    let (placed, jobs, kept) = read(&bands, &placer, whole);
+    assert_eq!((placed, kept, jobs.len()), (false, 0, 1));
+    // Records for all but the last few.
+    let most = positions(images * images - 5);
+    let placer = Placer::new(&pyramid, level, side, side, Some(&most));
+    let bands = Placements::new(&placer, &[entry(0)]);
+    let (placed, jobs, kept) = read(&bands, &placer, whole);
+    assert_eq!((placed, kept, jobs.len()), (false, 0, 1));
+
+    // Images placed whole need no records.
+    let placer = Placer::new(&pyramid, &pyramid.levels[0], side, side, None);
+    let entries: Vec<HierEntry> = (0..600).map(entry).collect();
+    let bands = Placements::new(&placer, &entries);
+    let (placed, _, kept) = read(&bands, &placer, (0, 0, 1, 1));
+    assert_eq!((placed, kept), (true, 512));
+}
+
+/// The most pieces an image can be cut into is one for each pixel of the
+/// largest image a placement can number, four billion. A read of one corner
+/// steps through none of the ones it does not show.
+#[test]
+fn a_read_steps_through_no_more_pieces_than_it_shows() {
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // How many pieces a read of `rect` places, `most` or fewer.
+        let shows = |bands: &Placements, placer: &Placer, rect, most: usize| {
+            let mut found = 0;
+            for image in bands.images(rect) {
+                let piece = |_| {
+                    found += 1;
+                    assert!(found <= most, "more than {most} pieces show in {rect:?}");
+                };
+                placer.place_within(&image, rect, piece).expect("placements");
+            }
+            found
+        };
+        let (images, side) = (1 << 16, (1 << 16) - 1);
+        let pyramid = grid(1, images, side, 17, true);
+        let level = &pyramid.levels[16];
+        assert_eq!((level.tiles_per_image, level.width, level.height), (images, u64::from(side), u64::from(side)));
+        // On the grid the slots lie side by side. Where a level-0 image is a
+        // pixel, they round to one end or the other of the one its image has
+        // on the level.
+        for (side0, most) in [(side, 65), (1, 2)] {
+            let placer = Placer::new(&pyramid, level, side0, side0, None);
+            let bands = Placements::new(&placer, &[entry(0); 4]);
+            for (x, y) in [(0, 0), (30_000, 41), (65_471, 65_471)] {
+                let rect = (x, y, x + 64, y + 64);
+                let found = shows(&bands, &placer, rect, most * most);
+                assert!(found >= 64 * 64 || side0 == 1, "{found} pieces show in {rect:?}");
+            }
+        }
+        // A grid of 32,767 cameras and a half across, over rows that all
+        // share the level's first pixel or two.
+        let pyramid = grid(2, side, side, 17, true);
+        let level = &pyramid.levels[16];
+        assert_eq!(level.tiles_per_image, images / 2);
+        let placer = Placer::new(&pyramid, level, side, 1, None);
+        let bands = Placements::new(&placer, &[entry(0)]);
+        assert!(shows(&bands, &placer, (0, 0, i64::from(side), 1), 2 * 32_768) >= 32_767);
+        done.send(()).expect("the test waits");
+    });
+    wait.recv_timeout(std::time::Duration::from_secs(30)).expect("every piece was stepped through, or a read placed too many");
+}
+
+/// The pieces of an image paint rows first, in the order of its cut, however
+/// many the level says it has a side.
+#[test]
+fn pieces_paint_in_order_past_any_number_a_side() {
+    // The images are cut into 262,144 pieces a side, of which the 64 that
+    // hold a pixel lie on top of each other at the level's one pixel.
+    let images = 1 << 18;
+    let pyramid = grid(1, images, 1, 19, true);
+    let mut level = pyramid.levels[18].clone();
+    assert_eq!((level.tiles_per_image, level.width, level.height), (images, 1, 1));
+    (level.image_width, level.image_height) = (8, 8);
+    (level.tile_w, level.tile_h) = (8.0 / f64::from(images), 8.0 / f64::from(images));
+    let positions = vec![Position { flag: 1, x: 9, y: 9 }; 64];
+    let buf = PositionBuffer { positions, compressed: false, has_meaningful_flags: true };
+    let placer = Placer::new(&pyramid, &level, 1, 1, Some(&buf));
+    let bands = Placements::new(&placer, &[entry(0)]);
+    assert!(bands.kept);
+    let found = bands.meeting(&placer, (0, 0, 2, 2)).expect("meeting");
+    let cuts: Vec<(u16, u16)> = found.iter().map(|p| (p.src_y, p.src_x)).collect();
+    let rows_first: Vec<(u16, u16)> = (0..8).flat_map(|y| (0..8).map(move |x| (y, x))).collect();
+    assert_eq!(cuts, rows_first);
+}
+
+/// The camera positions `at`, as a slide records them.
+fn recorded_at(at: &[(i32, i32)]) -> PositionBuffer {
+    let positions = at.iter().map(|&(x, y)| Position { flag: 1, x, y }).collect();
+    PositionBuffer { positions, compressed: false, has_meaningful_flags: true }
+}
+
+/// A manifest may state camera frames so large that the next row of them lies
+/// further down than any count of pixels reaches. The rows an image can show
+/// in then go on without end. They do not wrap to none, which would leave the
+/// image out of a read with no word of it.
+#[test]
+fn a_band_that_reaches_past_any_row_is_read() {
+    let pyramid = grid(u32::MAX, 1, 64, 1, true);
+    let buf = recorded_at(&[(0, 0)]);
+    let placer = Placer::new(&pyramid, &pyramid.levels[0], u32::MAX, u32::MAX, Some(&buf));
+    assert_eq!(placer.survey(&[0]).0, [(-2, i64::MAX)]);
+    let found = Placements::new(&placer, &[entry(0)]).meeting(&placer, (0, 0, 64, 64)).expect("placements");
+    let slots: Vec<_> = found.iter().map(|p| (p.pos_x, p.pos_y, p.dst_width, p.dst_height)).collect();
+    assert_eq!(slots, [(0, 0, 64, 64)]);
+}
+
+/// A slot is as long as the way to the next camera, and one longer than a
+/// placement holds is an error, however long it is. Cut to the bits of a
+/// count, a slot of 2^32 + 64 pixels would be one of 64.
+#[test]
+fn a_slot_longer_than_a_placement_holds_is_an_error() {
+    let pyramid = grid(1, 3, 64, 1, true);
+    // The camera in the middle lies at the slide's corner. The ones after it
+    // across and down have no record, so they are where the grid puts them,
+    // two frames in.
+    let buf = recorded_at(&[(0, 0), (64, 0), (128, 0), (0, 64), (1, 1)]);
+    let slot = |w0: u32, h0: u32| {
+        let placer = Placer::new(&pyramid, &pyramid.levels[0], w0, h0, Some(&buf));
+        let mut slot = None;
+        placer.place(&entry(4), |p| slot.replace((p.dst_width, p.dst_height)).is_none()).map(|()| slot)
+    };
+    let long = (1 << 31) + 32;
+    assert_eq!(slot(64, 64).expect("placed"), Some((127, 127)));
+    assert!(slot(long, 64).is_err(), "2^32 + 63 pixels across");
+    assert!(slot(64, long).is_err(), "2^32 + 63 pixels down");
+}
+
+/// A camera past the 2^32nd has no record of its own, and is not taken for
+/// the one its number comes to when it is cut to 32 bits, which here is the
+/// first, at the slide's corner.
+#[test]
+fn a_camera_past_any_32_bit_number_has_no_record() {
+    let (across, side) = (1 << 16, 4);
+    let pyramid = grid_of(1, (across, across + 1), side, 1, true);
+    let buf = recorded_at(&[(0, 0), (4, 0)]);
+    let placer = Placer::new(&pyramid, &pyramid.levels[0], side, side, Some(&buf));
+    // The camera below this one is number 2^32.
+    let mut slots = Vec::new();
+    placer
+        .place(&entry((across - 1) * across), |p| {
+            slots.push((p.pos_x, p.pos_y, p.dst_width, p.dst_height));
+            true
+        })
+        .expect("placements");
+    assert_eq!(slots, [(0, 4 * (across as i32 - 1), 4, 4)]);
+}
+
 /// An index entry of the image numbered `image`.
 fn entry(image: u32) -> HierEntry {
     HierEntry { image, offset: 0, length: 0, file: 0 }
+}
+
+/// The last image of a grid as long as a manifest can state has no neighbour,
+/// and is as wide and high as its cut.
+#[test]
+fn the_last_image_of_the_longest_grid_has_none_after_it() {
+    for (across, down) in [(u32::MAX, 1), (1, u32::MAX)] {
+        let pyramid = grid_of(3, (across, down), 1, 2, true);
+        let placer = Placer::new(&pyramid, &pyramid.levels[1], 1, 1, None);
+        let mut found = Vec::new();
+        placer.place(&entry(u32::MAX - 1), |p| {
+            found.push(p);
+            true
+        }).expect("a placement");
+        assert_eq!(found.iter().map(|p| (p.dst_width, p.dst_height)).collect::<Vec<_>>(), [(1, 1)]);
+        // A grid narrower than a frame has no whole camera to number a row by.
+        assert!(across == 1 || (found[0].pos_x, found[0].pos_y) == (i32::MAX, 0));
+    }
 }
 
 /// A manifest may state any number of camera rows and columns, and a level

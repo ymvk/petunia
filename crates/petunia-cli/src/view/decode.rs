@@ -462,18 +462,18 @@ fn sample_to_f32(data: &[u8], st: SampleType, off: usize) -> f32 {
     match st {
         SampleType::U8 => data[off] as f32,
         SampleType::I8 => (data[off] as i8) as f32,
-        SampleType::U16 => u16::from_le_bytes([data[off], data[off + 1]]) as f32,
-        SampleType::I16 => i16::from_le_bytes([data[off], data[off + 1]]) as f32,
+        SampleType::U16 => u16::from_ne_bytes([data[off], data[off + 1]]) as f32,
+        SampleType::I16 => i16::from_ne_bytes([data[off], data[off + 1]]) as f32,
         SampleType::U32 => {
-            u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]) as f32
+            u32::from_ne_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]) as f32
         }
         SampleType::I32 => {
-            i32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]) as f32
+            i32::from_ne_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]) as f32
         }
         SampleType::F32 => {
-            f32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]])
+            f32::from_ne_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]])
         }
-        SampleType::F64 => f64::from_le_bytes([
+        SampleType::F64 => f64::from_ne_bytes([
             data[off],
             data[off + 1],
             data[off + 2],

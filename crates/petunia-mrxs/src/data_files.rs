@@ -25,7 +25,7 @@ use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use petunia_core::source::{open_file, sibling};
+use petunia_core::source::{is_file_name, open_file, sibling};
 use petunia_core::Source;
 
 use crate::error::{Error, Result};
@@ -139,7 +139,7 @@ impl DataFiles {
 /// A bare file name, which is what scanners write, is not looked for here,
 /// since opening it says whether it is there.
 fn located(slide_dir: &Path, name: &str) -> Option<PathBuf> {
-    if Path::new(name).file_name() == Some(name.as_ref()) && !name.contains('\\') {
+    if is_file_name(name) {
         return Some(slide_dir.join(name));
     }
     sibling(slide_dir, name)

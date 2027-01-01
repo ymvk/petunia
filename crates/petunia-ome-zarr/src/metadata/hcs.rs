@@ -24,6 +24,7 @@ use super::read_root_attrs;
 /// `column_index`; the `path` is the relative directory inside the
 /// store, e.g. `"A/1"`.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct PlateInfo {
     pub name: Option<String>,
     pub version: Option<String>,
@@ -43,6 +44,7 @@ pub struct WellEntry {
 }
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct AcquisitionInfo {
     pub id: u32,
     pub name: Option<String>,
@@ -55,12 +57,14 @@ pub struct AcquisitionInfo {
 /// Each entry in `images` points at a field-of-view subgroup (a regular
 /// multiscales image) by relative path.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct WellInfo {
     pub version: Option<String>,
     pub images: Vec<WellImage>,
 }
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct WellImage {
     /// Relative path inside the well group, typically `"0"`,
     /// `"1"`, etc.

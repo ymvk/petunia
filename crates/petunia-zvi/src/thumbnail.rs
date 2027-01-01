@@ -72,16 +72,17 @@ pub fn decode(stream: &[u8]) -> Result<Array> {
     let h = height.unsigned_abs();
     let w = width as u32;
 
-    let row_bytes = (w as usize * 3).div_ceil(4) * 4;
-    let need = data_offset
-        .checked_add(row_bytes * h as usize)
-        .ok_or_else(|| bad("pixel extent overflow"))?;
-    if need > bmp.len() {
+    // Summed as `u64`, which holds any size the header can state. The rows
+    // are in memory once they fit the stream, so nothing after this can wrap.
+    let row_bytes = (u64::from(w) * 3).next_multiple_of(4);
+    let need = data_offset as u64 + row_bytes * u64::from(h);
+    if need > bmp.len() as u64 {
         return Err(bad(format!(
             "needs {need} bytes for {w}x{h} but the BMP is {}",
             bmp.len()
         )));
     }
+    let row_bytes = row_bytes as usize;
 
     let mut out = vec![0u8; w as usize * h as usize * 3];
     for y in 0..h as usize {
@@ -138,6 +139,20 @@ mod tests {
     fn honours_a_top_down_height() {
         let img = decode(&sample(true)).unwrap();
         assert_eq!(&img.as_slice()[0..6], &[255, 0, 0, 0, 255, 0]);
+    }
+
+    /// The header may state any size. A row or a bitmap of more bytes than a
+    /// count holds is an error, where the product cut to a count's bits would
+    /// pass for a bitmap that fits the stream.
+    #[test]
+    fn rejects_a_size_past_any_count() {
+        // Rows of 2^32 + 8 bytes; 2^16 + 1 rows of 65536 bytes; the largest.
+        for (w, h) in [(1_431_655_768i32, 1i32), (21_845, 65_537), (i32::MAX, i32::MIN), (i32::MAX, i32::MAX)] {
+            let mut s = sample(false);
+            s[OLE_PREFIX + 18..OLE_PREFIX + 22].copy_from_slice(&w.to_le_bytes());
+            s[OLE_PREFIX + 22..OLE_PREFIX + 26].copy_from_slice(&h.to_le_bytes());
+            assert!(matches!(decode(&s), Err(Error::InvalidFormat(_))), "{w} x {h}");
+        }
     }
 
     #[test]

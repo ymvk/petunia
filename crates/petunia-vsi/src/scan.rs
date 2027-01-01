@@ -242,6 +242,7 @@ fn decode_preview(bytes: &[u8], p: &Preview) -> Result<Array> {
                 )));
             }
             data.truncate(want);
+            to_native(&mut data, sample_type);
             Array::from_raw(
                 data,
                 [1, 1, p.height, p.width, channels],
@@ -304,11 +305,10 @@ fn decode_tile(
                     bytes.len()
                 )));
             }
-            // Samples are stored little-endian, which is the layout `Array`
-            // already uses, so a 16-bit tile needs no swap on any target this
-            // builds for.
+            let mut data = bytes[..want].to_vec();
+            to_native(&mut data, sample_type);
             Array::from_raw(
-                bytes[..want].to_vec(),
+                data,
                 [1, 1, h, w, channels],
                 ChannelStorage::Interleaved,
                 sample_type,
@@ -319,6 +319,14 @@ fn decode_tile(
             ets::COMPRESSION_RAW,
             ets::COMPRESSION_JPEG2000
         ))),
+    }
+}
+
+/// Put uncompressed samples, which the file stores little-endian, in the order
+/// of the machine, which is an [`Array`]'s.
+fn to_native(samples: &mut [u8], sample_type: SampleType) {
+    if cfg!(target_endian = "big") && sample_type.bytes() == 2 {
+        samples.as_chunks_mut::<2>().0.iter_mut().for_each(|s| s.swap(0, 1));
     }
 }
 
@@ -801,6 +809,23 @@ pub enum VsiLevel {
     Static { info: LevelInfo, vsi: Arc<dyn Source>, preview: Preview },
 }
 
+/// The bytes of a `w` by `h` region of `bpp` bytes a pixel.
+///
+/// # Errors
+///
+/// [`Error::InvalidOperation`] for more bytes than a buffer holds, which on a
+/// 32-bit target is a read of 2 GiB.
+fn read_len(w: u32, h: u32, bpp: usize) -> Result<usize> {
+    (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|n| n.checked_mul(bpp))
+        .filter(|&n| isize::try_from(n).is_ok())
+        .ok_or_else(|| Error::InvalidOperation {
+            operation: "read",
+            reason: format!("a region of {w} x {h} pixels of {bpp} bytes is more bytes than a buffer holds"),
+        })
+}
+
 impl VsiLevel {
     fn bounds(&self, y: (u32, u32), x: (u32, u32)) -> Result<()> {
         let info = self.level_info();
@@ -821,7 +846,7 @@ impl VsiLevel {
                 info.sample_type,
             ));
         }
-        let mut out = petunia_core::array::zeroed_for(out_w as usize * out_h as usize * bpp, info.tiles_under(petunia_core::LevelRect::new(x.0, y.0, x.1, y.1)));
+        let mut out = petunia_core::array::zeroed_for(read_len(out_w, out_h, bpp)?, info.tiles_under(petunia_core::LevelRect::new(x.0, y.0, x.1, y.1)));
         self.read_region_into(plane, y, x, &mut out)?;
         Array::from_raw(
             out,
@@ -898,6 +923,9 @@ impl VsiLevel {
                         src.y1.min(th),
                     );
                     schedule::copy_rect(&bytes[..raw_want], tw as usize * bpp, had, bpp, dst);
+                    if cfg!(target_endian = "big") {
+                        dst.rows_mut().for_each(|row| to_native(row, info.sample_type));
+                    }
                     Ok(())
                 }),
                 ets::COMPRESSION_JPEG2000 => {
@@ -972,7 +1000,7 @@ impl LevelBackend for VsiLevel {
         let info = self.level_info();
         let channels = info.axes.c.size.max(1);
         let bpp = info.sample_type.bytes() * channels as usize;
-        let expected = rect.width() as usize * rect.height() as usize * bpp;
+        let expected = read_len(rect.width(), rect.height(), bpp)?;
         if matches!(self, VsiLevel::Ets { .. })
             && sel.c == (0, channels)
             && layout == ChannelStorage::Interleaved
@@ -1055,6 +1083,21 @@ mod tests {
         }
     }
 
+    /// A region is as many bytes as its samples, and one of more bytes than a
+    /// buffer holds is an error. A product cut to the bits of a count would be
+    /// a short buffer.
+    #[test]
+    fn a_region_larger_than_a_buffer_is_an_error() {
+        for (w, h, bpp) in [(6753, 13196, 3), (0, 3, 3), (1 << 16, 1 << 15, 1), (1 << 16, 1 << 16, 3), (66_982, 76_963, 6)] {
+            let bytes = u64::from(w) * u64::from(h) * bpp as u64;
+            let len = isize::try_from(bytes).ok().map(isize::unsigned_abs);
+            assert_eq!(read_len(w, h, bpp).ok(), len, "{w} x {h} pixels of {bpp} bytes");
+        }
+        // 2^64 bytes, which 64 bits wrap to none, and the largest there is.
+        assert!(read_len(1 << 31, 1 << 31, 4).is_err());
+        assert!(read_len(u32::MAX, u32::MAX, 6).is_err());
+    }
+
     fn segment(marker: u8, body: &[u8]) -> Vec<u8> {
         [&[0xFF, marker][..], &(body.len() as u16 + 2).to_be_bytes(), body].concat()
     }
@@ -1118,6 +1161,27 @@ mod tests {
         let sel = petunia_core::Selection { plane: petunia_core::Plane::default(), c: (0, 3) };
         let e = LevelBackend::decode_tile(&mixed, 0, 0, sel, ChannelStorage::Interleaved).unwrap_err().to_string();
         assert!(e.contains("1 component"), "{e}");
+    }
+
+    /// Uncompressed samples are little-endian, as the file is, and an array's
+    /// are in the order of the machine, whichever way they are read.
+    #[test]
+    fn uncompressed_samples_are_in_the_order_of_the_machine() {
+        let samples: Vec<u16> = (0..256).map(|i| i * 0x0100 + 0x37).collect();
+        let stored: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let bytes = ets::container((16, 16), ets::PIXEL_U16, 1, ets::COMPRESSION_RAW, &[&stored]);
+        let VsiLevel::Ets { level, mut info, .. } = level(1, &[&grey()]) else { unreachable!() };
+        info.sample_type = SampleType::U16;
+        let ets = Arc::new(Ets::open(Arc::new(petunia_core::MemSource::new(bytes))).unwrap());
+        let wide = VsiLevel::Ets { ets, level, info };
+        let read = |a: Array| -> Vec<u16> { a.as_slice().as_chunks::<2>().0.iter().map(|&s| u16::from_ne_bytes(s)).collect() };
+        assert_eq!(read(wide.read_region(0, (0, 16), (0, 16)).unwrap()), samples);
+        let sel = petunia_core::Selection { plane: petunia_core::Plane::default(), c: (0, 1) };
+        let tile = LevelBackend::decode_tile(&wide, 0, 0, sel, ChannelStorage::Interleaved).unwrap();
+        assert_eq!(read(tile), samples);
+        let mut of_file = preview(ifd::COMPRESSION_NONE, (16, 16), 1, vec![(0, 512)]);
+        of_file.bits = 16;
+        assert_eq!(read(decode_preview(&stored, &of_file).unwrap()), samples);
     }
 
     /// A level's pixel is as many samples as its first tile has components,

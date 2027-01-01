@@ -682,6 +682,9 @@ pub enum ChunkCacheMode {
 /// Chunk-cache configuration for an OME-Zarr / `.ozx` read.
 ///
 /// See [`Scan::with_chunk_cache`].
+///
+/// A minor version may add a field, so end a literal with
+/// `..Default::default()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChunkCacheOptions {
     /// The part of a chunk to keep.

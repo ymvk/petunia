@@ -28,6 +28,7 @@ mod camera;
 mod decode;
 mod render;
 mod slide;
+mod startup;
 mod theme;
 mod tiles;
 

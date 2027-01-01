@@ -607,16 +607,8 @@ pub(crate) mod pool {
     /// error when there is no room for them, as for a chunk of a size that
     /// only a damaged `zarr.json` claims.
     pub(crate) fn zeroed(n: usize) -> Result<Vec<u8>> {
-        if n > KEEP_BYTES {
-            let mut room = Vec::<u8>::new();
-            let fits = room.try_reserve_exact(n).is_ok();
-            // Else the compiler may leave the unused allocation out.
-            std::hint::black_box(&room);
-            if !fits {
-                return Err(Error::InvalidFormat(format!("a zarr chunk of {n} bytes does not fit in memory")));
-            }
-        }
-        Ok(vec![0; n])
+        petunia_kernels::mem::try_zeroed(n)
+            .ok_or_else(|| Error::InvalidFormat(format!("a zarr chunk of {n} bytes does not fit in memory")))
     }
 
     /// Call `f` with a buffer of `n` bytes, whose contents are unspecified.

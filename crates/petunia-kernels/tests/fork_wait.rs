@@ -13,6 +13,7 @@
 
 #![cfg(all(unix, not(miri)))]
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -54,7 +55,7 @@ fn while_held(held: impl FnOnce(&dyn Fn()) + Send, wait: impl FnOnce()) {
 }
 
 /// Wait for a value another thread makes, for one another thread changes, and
-/// to change it.
+/// to change it after another thread has changed it and after one has read it.
 fn waits() -> bool {
     let value = OnceValue::new();
     let make = |hold: &dyn Fn()| {
@@ -73,12 +74,33 @@ fn waits() -> bool {
     };
     while_held(change, || assert_eq!(*shared.read(), 1));
     while_held(change, || *shared.write() += 1);
-    *shared.read() == 3 && *value.get_or_init(|| 2) == 1
+    let read = |hold: &dyn Fn()| {
+        let _now = shared.read();
+        hold();
+    };
+    while_held(read, || *shared.write() += 1);
+    *shared.read() == 4 && *value.get_or_init(|| 2) == 1
 }
 
 #[test]
 fn a_thread_that_waited_can_wait_in_a_child() {
     assert!(waits());
+    // A reader of the parent that never lets go in the child.
+    let read_by_another = Arc::new(Shared::new(5));
+    let (reading, over) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let reader = std::thread::spawn({
+        let (value, reading, over) = (read_by_another.clone(), reading.clone(), over.clone());
+        move || {
+            let _now = value.read();
+            reading.store(true, Ordering::SeqCst);
+            while !over.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    });
+    while !reading.load(Ordering::SeqCst) {
+        std::thread::yield_now();
+    }
     // SAFETY: the child waits for threads of its own and leaves with `_exit`,
     // so it never returns into this process's state.
     let child = unsafe { fork() };
@@ -88,7 +110,7 @@ fn a_thread_that_waited_can_wait_in_a_child() {
             // SAFETY: `ended` does nothing but end the process.
             unsafe { signal(fatal, ended) };
         }
-        let code = if waits() { 0 } else { 1 };
+        let code = if waits() && *read_by_another.read() == 5 { 0 } else { 1 };
         // SAFETY: ends the child without running anything else.
         unsafe { _exit(code) };
     }
@@ -105,5 +127,7 @@ fn a_thread_that_waited_can_wait_in_a_child() {
         }
         std::thread::sleep(Duration::from_millis(1));
     }
+    over.store(true, Ordering::SeqCst);
+    reader.join().unwrap();
     assert_eq!(status, 0, "the child, by its wait status");
 }

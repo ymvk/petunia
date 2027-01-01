@@ -370,7 +370,10 @@ impl Ets {
         }
         let record = match self.cells.get(level)? {
             Cells::Dense(cells) => {
-                let at = (plane as usize * rows as usize + y as usize) * cols as usize + x as usize;
+                // Any plane may be asked for. One past the last is a cell past
+                // the last as long as the cell's number does not wrap.
+                let row = (plane as usize).checked_mul(rows as usize)?.checked_add(y as usize)?;
+                let at = row.checked_mul(cols as usize)?.checked_add(x as usize)?;
                 cells.get(at).copied().filter(|&c| c != 0)? as usize - 1
             }
             Cells::Sparse(map) => *map.get(&(x, y, plane))? as usize,
@@ -538,6 +541,18 @@ mod tests {
         let huge = open(container((1 << 31, 1 << 31), PIXEL_U16, 4, COMPRESSION_RAW, &[&[]]));
         let e = huge.raw_tile_bytes().unwrap_err().to_string();
         assert!(e.contains("2147483648x2147483648"), "{e}");
+    }
+
+    /// A plane past the last holds no tile, however large its number. The cell
+    /// of plane `2^31` in a grid two tiles wide is `2^32`, which 32 bits wrap
+    /// to the first.
+    #[test]
+    fn a_plane_past_the_last_has_no_tile() {
+        let ets = open(container((16, 16), PIXEL_U8, 1, COMPRESSION_RAW, &[&[1; 256], &[2; 256]]));
+        assert_eq!(ets.tile(0, 1, 0, 0).unwrap().length, 256);
+        for plane in [1, 1 << 30, 1 << 31, u32::MAX] {
+            assert_eq!(ets.tile(0, 0, 0, plane), None, "plane {plane}");
+        }
     }
 
     /// The three (base, levels, coarsest) triples the corpus states, and which

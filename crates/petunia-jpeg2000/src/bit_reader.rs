@@ -85,14 +85,6 @@ impl<'a> BitReader<'a> {
         Ok(())
     }
 
-    /// Immutable view into the underlying byte slice from the current byte
-    /// position to `end` (exclusive).
-    ///
-    /// Used to hand a packet-body code-block segment to the entropy decoder.
-    pub fn underlying(&self) -> &'a [u8] {
-        self.bytes
-    }
-
     fn load_next_byte(&mut self) -> Result<()> {
         if self.pos >= self.bytes.len() {
             return Err(DecodeError::Truncated {

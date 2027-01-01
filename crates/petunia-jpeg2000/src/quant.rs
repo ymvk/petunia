@@ -28,9 +28,9 @@
 //!   bit-depth R_b of the original samples, must be passed in.
 //!
 //! This module handles the ScalarDerived and ScalarExpounded cases by
-//! computing the per-subband step in f32 from (ε, μ) and applying
-//! it to a slice of i32 coefficients producing f32s. The reversible
-//! path is a no-op cast.
+//! computing the per-subband step in f32 from (ε, μ). The wavelet multiplies
+//! each coefficient by it as it takes the coefficient in. The reversible path
+//! has no step.
 
 x86_v3_items! {
 /// Irreversible step parameters for one subband, extracted from the
@@ -63,54 +63,6 @@ impl StepParams {
         let base = 1.0f32 + self.mantissa as f32 / 2048.0;
         base * exp2f(exp)
     }
-
-    /// Reversible step, always `1 << (R_b - ε)` for the 5-3 wavelet.
-    ///
-    /// This is not a multiplicative step in the usual sense; callers on the
-    /// reversible path should ignore it.
-    pub fn reversible_shift(self) -> i32 {
-        -(self.epsilon as i32)
-    }
-}
-
-/// Per-subband gain applied atop the component bit-depth when computing R_b.
-///
-/// Annex E.1.1 Table E-1 gives the gains for the 9-7 irreversible wavelet.
-/// LL takes 0, LH and HL take 1, and HH takes 2.
-pub fn subband_gain(orientation: Orientation) -> i32 {
-    match orientation {
-        Orientation::Ll => 0,
-        Orientation::Lh | Orientation::Hl => 1,
-        Orientation::Hh => 2,
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Orientation {
-    Ll,
-    Lh,
-    Hl,
-    Hh,
-}
-
-/// Dequantize a slice of sign-magnitude i32 coefficients (as emitted
-/// by the EBCOT Tier-1 decoder) to f32 on the irreversible 9-7 path.
-///
-/// `mb` is the total number of magnitude bit-planes coded for this subband,
-/// which Annex E.1.1 gives as `Mb = G + εb - 1` for a guard-bit count `G`
-/// read from `Scod`. The decoded magnitude has had its trailing bit-plane
-/// zeros filled in by the decoder, so a caller needing the shift applies
-/// `(mb - coded_msb_plane)` outside this function. `coeffs` is taken to hold
-/// full-width integer magnitudes already.
-pub fn dequantize_irreversible(coeffs: &[i32], step: f32) -> Vec<f32> {
-    coeffs
-        .iter()
-        .map(|&q| {
-            let sign = q.signum();
-            let m = q.unsigned_abs() as f32;
-            (sign as f32) * m * step
-        })
-        .collect()
 }
 
 /// `2^x` for integer x as f32, which avoids pulling in `libm`.
@@ -153,13 +105,6 @@ mod tests {
         let packed = 1024u16;
         let sp = StepParams::from_packed(packed);
         assert!((sp.step_size(0) - 1.5).abs() < 1e-6);
-    }
-
-    #[test]
-    fn dequantize_irreversible_applies_step() {
-        let c = vec![1, -2, 0, 4];
-        let out = dequantize_irreversible(&c, 0.5);
-        assert_eq!(out, vec![0.5, -1.0, 0.0, 2.0]);
     }
 }
 }

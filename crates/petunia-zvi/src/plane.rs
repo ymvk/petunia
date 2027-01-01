@@ -112,6 +112,15 @@ impl PlaneHeader {
         self.width as usize * self.bytes_per_pixel() as usize
     }
 
+    /// Where in the stream pixel `x` of row `y` is.
+    ///
+    /// Summed as `u64`, because a plane can hold more bytes than a `usize`
+    /// counts where that is 32 bits.
+    pub(crate) fn offset_of(&self, y: usize, x: usize) -> u64 {
+        let pixel = y as u64 * u64::from(self.width) + x as u64;
+        self.data_offset + pixel * u64::from(self.bytes_per_pixel())
+    }
+
     /// Parse the preamble + header of a plane stream.
     ///
     /// `head` must hold at least the preamble and header; `stream_size` is the
@@ -170,8 +179,8 @@ impl PlaneHeader {
         let pixels = stream_size.checked_sub(data_offset).ok_or_else(|| {
             Error::InvalidFormat("ZVI plane: header extends past end of stream".into())
         })?;
-        let expected = width as u64 * height as u64 * bpp as u64;
-        if pixels != expected {
+        let expected = u128::from(width.unsigned_abs()) * u128::from(height.unsigned_abs()) * u128::from(bpp.unsigned_abs());
+        if u128::from(pixels) != expected {
             return Err(Error::InvalidFormat(format!(
                 "ZVI plane: {pixels} pixel bytes after the header but {width}x{height} at \
                  {bpp} bytes/pixel needs {expected}. The header was located at offset {end}; \
@@ -247,6 +256,31 @@ mod tests {
         b.truncate(b.len() - 2);
         let n = b.len() as u64;
         assert!(matches!(PlaneHeader::parse(&b, n), Err(Error::InvalidFormat(_))));
+    }
+
+    /// The header may state any size, and one of more bytes than a count
+    /// holds is an error rather than a size that the count wraps to.
+    #[test]
+    fn a_size_past_any_count_is_an_error() {
+        // 2^30 by 2^31 - 1 pixels of 8 bytes are 2^64 - 2^33 bytes, and twice
+        // the width is past what 64 bits hold.
+        for (w, h) in [(1 << 30, i32::MAX), (i32::MAX, i32::MAX)] {
+            let mut b = stream(0, 0, 0, 1, 8, 4);
+            b[4..8].copy_from_slice(&w.to_le_bytes());
+            b[8..12].copy_from_slice(&h.to_le_bytes());
+            for size in [28, 28 + (w as u64).wrapping_mul(h as u64).wrapping_mul(8) % 4096] {
+                assert!(matches!(PlaneHeader::parse(&b, size), Err(Error::InvalidFormat(_))), "{w} x {h}");
+            }
+        }
+    }
+
+    /// A row past 4 GiB of a plane is where its pixels are, whatever a
+    /// `usize` counts.
+    #[test]
+    fn a_row_past_four_gib_is_found() {
+        let h = PlaneHeader { width: 70_000, height: 70_000, format: PixelFormat::Gray16, data_offset: 296 };
+        assert_eq!(h.offset_of(0, 3), 296 + 6);
+        assert_eq!(h.offset_of(40_000, 5), 296 + 40_000 * 140_000 + 10);
     }
 
     #[test]

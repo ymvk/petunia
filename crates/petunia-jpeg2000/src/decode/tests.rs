@@ -313,6 +313,111 @@ fn resolutions_without_packets_need_no_data() {
     }
 }
 
+/// An image of `comps` components of 8 by 8 samples in two layers, each
+/// component of one block that both layers add a byte to. `packets` names the
+/// component and the layer of each packet, in the order they come.
+fn two_layers(comps: usize, packets: impl Iterator<Item = (usize, usize)>) -> Flat {
+    let body = packets
+        .flat_map(|(c, layer)| {
+            // Not empty, included, no zero bit-planes, one pass, and a length of
+            // one in three bits. Then included again, and the same.
+            let header = packet_header(["11100001", "1100001"][layer]);
+            [header, vec![(c * 37 % 64 + layer) as u8]].concat()
+        })
+        .collect();
+    Flat { grid: [8, 8, 0, 0, 8, 8, 0, 0], comps: vec![[7, 1, 1]; comps], levels: 0, layers: 2, body, ..Flat::default() }
+}
+
+/// The samples of each component of `stream`, on one thread and on four, and
+/// none of them flat.
+fn read_through(stream: &Flat, what: &str) -> Vec<Vec<i32>> {
+    let bytes = stream.bytes();
+    let [one, four] = [1, 4].map(|threads| {
+        let img = crate::with_threads(threads, || decode_any(&bytes)).unwrap_or_else(|e| panic!("{what}, {threads} threads: {e}"));
+        img.components.into_iter().map(|c| c.samples).collect::<Vec<_>>()
+    });
+    assert_eq!(one, four, "{what}");
+    for (c, samples) in one.iter().enumerate() {
+        assert!(samples.iter().any(|&s| s != 128), "{what}: component {c} was not read");
+    }
+    one
+}
+
+/// A progression whose end component is 0 runs to component 256 (Table A.32),
+/// which is all of them in an image whose component numbers take a byte, in the
+/// main header and in a tile-part's.
+#[test]
+fn a_progression_that_ends_at_component_zero_reads_to_the_last() {
+    // RS, CS, LYE, RE, CE and the order.
+    let poc = |volumes: &[[u8; 7]]| segment(crate::markers::POC, &volumes.concat());
+    for order in 0..=4 {
+        // With one block a component, the last three orders take both layers of
+        // a component together.
+        let by_component = order > 1;
+        let packets = |comps: usize| -> Vec<(usize, usize)> {
+            let all = (0..2).flat_map(move |l| (0..comps).map(move |c| (c, l)));
+            let mut all: Vec<_> = all.collect();
+            if by_component {
+                all.sort();
+            }
+            all
+        };
+        let plain = Flat { order, ..two_layers(3, packets(3).into_iter()) };
+        let want = read_through(&plain, "no progression change");
+        let tile = decode_tile_u8(&plain.bytes()).unwrap().data;
+        for (what, volumes) in [
+            ("the end stated", vec![[0, 0, 0, 2, 1, 3, order]]),
+            ("an end of 255", vec![[0, 0, 0, 2, 1, 255, order]]),
+            ("an end of 0", vec![[0, 0, 0, 2, 1, 0, order]]),
+            // A volume that starts past the last component holds no packets.
+            ("a start past the last", vec![[0, 3, 0, 2, 1, 0, order], [0, 200, 0, 2, 1, 0, order], [0, 0, 0, 2, 1, 0, order]]),
+        ] {
+            // The COD's own order, which the POC overrides, takes them otherwise.
+            let cod = if by_component { 0 } else { 4 };
+            let of = |main: Vec<u8>, in_tile: Vec<u8>| Flat { order: cod, main, tile: in_tile, ..two_layers(3, packets(3).into_iter()) };
+            let other = poc(&[[0, 0, 0, 1, 1, 1, order]]);
+            for (place, stream) in [
+                ("main header", of(poc(&volumes), vec![])),
+                ("tile-part header", of(vec![], poc(&volumes))),
+                ("tile-part header over the main one", of(other, poc(&volumes))),
+            ] {
+                let what = format!("{what} in the {place}, order {order}");
+                assert_eq!(read_through(&stream, &what), want, "{what}");
+                assert_eq!(decode_tile_u8(&stream.bytes()).unwrap().data, tile, "{what}, 8 bits");
+            }
+        }
+        // 256 components, the most whose numbers take a byte. Their end has no
+        // other code.
+        let plain = Flat { order, ..two_layers(256, packets(256).into_iter()) };
+        let changed = Flat { main: poc(&[[0, 0, 0, 2, 1, 0, order]]), ..two_layers(256, packets(256).into_iter()) };
+        assert_eq!(read_through(&changed, "256 components"), read_through(&plain, "256 components, no change"), "order {order}");
+    }
+}
+
+/// Where component numbers take two bytes, an end component of 0 is still 256.
+#[test]
+fn a_wide_end_component_of_zero_is_component_256() {
+    let poc = |volumes: &[(u16, u16, u16, u8)]| {
+        // RS, CS, LYE, RE, CE and the order.
+        let entry = |&(cs, lye, ce, order): &(u16, u16, u16, u8)| {
+            [&[0][..], &cs.to_be_bytes(), &lye.to_be_bytes(), &[1], &ce.to_be_bytes(), &[order]].concat()
+        };
+        segment(crate::markers::POC, &volumes.iter().flat_map(entry).collect::<Vec<_>>())
+    };
+    // The first layer of the first 256 components, and then all that is left
+    // one component after the other, both layers of the last 44 among it.
+    let first = (0..256).map(|c| (c, 0));
+    let rest = (0..256).map(|c| (c, 1)).chain((256..300).flat_map(|c| [(c, 0), (c, 1)]));
+    let of = |ce: u16| Flat { main: poc(&[(0, 1, ce, 0), (0, 2, 16_384, 4)]), ..two_layers(300, first.clone().chain(rest.clone())) };
+    let plain = two_layers(300, (0..2).flat_map(|l| (0..300).map(move |c| (c, l))));
+    let want = read_through(&plain, "no progression change");
+    assert_eq!(read_through(&of(256), "an end of 256"), want);
+    assert_eq!(read_through(&of(0), "an end of 0"), want);
+    // To the last component it is another stream.
+    let other = decode_any(&of(300).bytes()).map(|img| img.components.into_iter().map(|c| c.samples).collect::<Vec<_>>());
+    assert!(other.is_err() || other.is_ok_and(|other| other != want));
+}
+
 /// A tile has one layer or more, in the main header and in a tile-part's.
 #[test]
 fn a_coding_style_of_no_layers_is_refused() {
@@ -519,6 +624,21 @@ fn wide_tiles_hold_the_stored_values_at_every_depth() {
 fn an_image_of_no_components_is_refused() {
     Flat { comps: vec![], ..Flat::default() }.is_refused("no components");
     Flat { comps: vec![], mct: 1, ..Flat::default() }.is_refused("no components and a transform");
+}
+
+/// A tile is of one component or of three, which its header tells before its
+/// data is read.
+#[test]
+fn components_that_make_no_tile_are_refused_before_the_data() {
+    for n in [2, 4, 200] {
+        let of = |body| Flat { comps: vec![[7, 1, 1]; n], levels: 0, body, ..Flat::default() }.bytes();
+        assert_eq!(decode_any(&of(vec![0; n])).unwrap().components.len(), n);
+        for bytes in [of(vec![]), of(vec![0; n])] {
+            for refused in [decode_tile_u8(&bytes).err(), decode_tile_u8_ycc(&bytes).err(), decode_tile_u16(&bytes).err()] {
+                assert!(matches!(&refused, Some(DecodeError::Unsupported(e)) if e.contains(&format!("{n} components"))), "{refused:?}");
+            }
+        }
+    }
 }
 
 #[test]

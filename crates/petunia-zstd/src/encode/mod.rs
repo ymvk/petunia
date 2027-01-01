@@ -33,6 +33,10 @@ const BLOCK: usize = crate::frame::MAX_BLOCK;
 /// The largest window, as a log, 8 MiB, which every decoder accepts.
 const WINDOW_LOG: u32 = 23;
 
+/// The bytes the matcher is given at most, under the 4 GiB its 32-bit
+/// positions tell apart.
+const REACH: usize = 1 << 31;
+
 /// The levels [`encode`] accepts, as the format's reference encoder numbers
 /// them.
 pub const LEVELS: std::ops::RangeInclusive<i32> = -7..=22;
@@ -54,6 +58,12 @@ pub fn encode(input: &[u8], level: i32, checksum: bool) -> Vec<u8> {
 
 /// [`encode`], appending the frame to `out`.
 pub fn encode_into(input: &[u8], level: i32, checksum: bool, out: &mut Vec<u8>) {
+    encode_within(input, level, checksum, out, REACH);
+}
+
+/// [`encode_into`], with the matcher given at most `reach` bytes of the input,
+/// two windows and a block or more.
+fn encode_within(input: &[u8], level: i32, checksum: bool, out: &mut Vec<u8>, reach: usize) {
     let level = level.clamp(*LEVELS.start(), *LEVELS.end());
     let n = input.len();
     let window_log = (usize::BITS - n.saturating_sub(1).leading_zeros()).clamp(10, WINDOW_LOG);
@@ -80,8 +90,17 @@ pub fn encode_into(input: &[u8], level: i32, checksum: bool, out: &mut Vec<u8>) 
     let mut m = Matcher::new(Params::of(level), window, n);
     let (mut seqs, mut lits) = BUFFERS.try_with(Cell::take).unwrap_or_default();
     let mut start = 0;
+    // The byte the matcher counts positions from. A long input moves it on to
+    // the last window before the block, since no match reaches further back.
+    let mut origin = 0;
     loop {
         let end = (start + BLOCK).min(n);
+        if end - origin > reach {
+            // A whole number of windows, which the matcher's tables divide.
+            let by = (start - origin) / window * window - window;
+            m.advance(by);
+            origin += by;
+        }
         let last = end == n;
         let src = &input[start..end];
         let rep = m.rep;
@@ -90,7 +109,7 @@ pub fn encode_into(input: &[u8], level: i32, checksum: bool, out: &mut Vec<u8>) 
         lits.clear();
         if !src.is_empty() {
             // Matched even when run-length coded, so later blocks find it.
-            m.block(input, start, end, &mut seqs, &mut lits);
+            m.block(&input[origin..], start - origin, end - origin, &mut seqs, &mut lits);
         }
         // Bytes that each equal the one before are all the same, and comparing
         // the block with itself one byte on is one call to `memcmp`.
@@ -237,5 +256,121 @@ mod tests {
         matcher::set_kept_base(u32::MAX - 1000);
         assert!(encode(data, 1, false) == want);
         assert!(encode(data, 1, false) == want);
+    }
+
+    /// Phrases drawn from a few, each between bytes of noise, as image data
+    /// repeats. Every copy of a phrase is at a distance of its own, so that it
+    /// is found through the tables and not as a repeat offset.
+    fn records(seed: u64, n: usize) -> Vec<u8> {
+        let phrases = noise(seed, 48 * 300);
+        // A record takes about 23 bytes drawn for its 195, so these last.
+        let mut draw = noise(seed + 1, n / 6 + 1000).into_iter().map(usize::from);
+        let mut out = Vec::with_capacity(n + 340);
+        while out.len() < n {
+            let (k, len, gap) = (draw.next().unwrap() % 48, 45 + draw.next().unwrap(), draw.next().unwrap() % 40);
+            out.extend_from_slice(&phrases[k * 300..][..len]);
+            out.extend((0..gap).map(|_| draw.next().unwrap() as u8));
+        }
+        out.truncate(n);
+        out
+    }
+
+    /// What each block of `frame` takes, coded. Each must decode to its part
+    /// of `input`. The output is a buffer of a few windows that is moved
+    /// along, so that a long frame is never held twice.
+    fn block_sizes(frame: &[u8], input: &[u8]) -> Vec<usize> {
+        let Ok(crate::Header::Frame(h)) = crate::header(frame) else { panic!("no frame header") };
+        assert_eq!(h.content_size, Some(input.len() as u64));
+        let mut dec = crate::Decoder::new();
+        dec.start(&h).unwrap();
+        let window = h.window_size as usize;
+        let mut out = vec![0; 4 * window + BLOCK];
+        let (mut sizes, mut ip, mut pos, mut done) = (Vec::new(), h.len, 0, 0);
+        loop {
+            if pos + BLOCK > out.len() {
+                out.copy_within(pos - window..pos, 0);
+                pos = window;
+            }
+            let (from, at) = (pos, ip);
+            let last = dec.block(&h, frame, &mut ip, &mut out[..], &mut pos).unwrap();
+            assert!(out[from..pos] == input[done..done + pos - from], "block {} decodes to other bytes", sizes.len());
+            done += pos - from;
+            sizes.push(ip - at);
+            if last {
+                break;
+            }
+        }
+        assert_eq!(done, input.len());
+        if h.has_checksum {
+            ip = dec.check(crate::xxh64::xxh64(input), frame, ip).unwrap();
+        }
+        assert_eq!(ip, frame.len());
+        sizes
+    }
+
+    /// The matches of an input that the matcher is given in stretches are
+    /// those it finds with all of it at hand.
+    #[test]
+    #[cfg_attr(miri, ignore = "encodes 25 MiB at each of four levels")]
+    fn a_long_input_in_stretches_gives_the_same_frame() {
+        let window = 1 << WINDOW_LOG;
+        // The matcher's origin moves after 17 MiB and 24, to a window or more
+        // before the block, and each time phrases lie on both sides.
+        let mut input = vec![0; 3 * window + BLOCK];
+        for (seed, at) in [(1, 0), (3, 2 * window - BLOCK), (3, 2 * window + 3 * BLOCK), (5, 3 * window - 2 * BLOCK)] {
+            input[at..at + 3 * BLOCK].copy_from_slice(&records(seed, 3 * BLOCK));
+        }
+        for level in [1, 3, 6, 16] {
+            let whole = encode(&input, level, true);
+            for reach in [2 * window + BLOCK, 2 * window + 2 * BLOCK, 2 * window + 5 * BLOCK] {
+                let mut stretches = Vec::new();
+                encode_within(&input, level, true, &mut stretches, reach);
+                assert!(stretches == whole, "level {level}, {reach} bytes at a time");
+            }
+            block_sizes(&whole, &input);
+        }
+    }
+
+    /// Positions pass what a table slot holds. The bytes before and after are
+    /// the same phrases, and those at the start of the input, whose positions
+    /// have the same low 32 bits as the ones after, are others.
+    #[test]
+    #[ignore = "encodes a little over 4 GiB at every kind of level, with the input in memory"]
+    fn matches_are_right_across_4_gib() {
+        const LINE: usize = 1 << 32;
+        const MIB: usize = 1 << 20;
+        let mut input = vec![0; LINE + 16 * MIB];
+        input[..16 * MIB].copy_from_slice(&records(1, 16 * MIB));
+        input[LINE - 8 * MIB..].copy_from_slice(&records(3, 24 * MIB));
+        let small = &shapes(100_000, 5)[2];
+        let mut failures = Vec::new();
+        for level in [-1, 1, 2, 3, 4, 6, 7, 8, 9, 12, 16, 22] {
+            // What tables that hold no slots yet make of a small frame, which
+            // leaves its own behind.
+            let want = std::thread::scope(|s| s.spawn(|| encode(small, level, true)).join().unwrap());
+            assert!(encode(small, level, true) == want);
+            // The levels that keep their tables from frame to frame clear them
+            // for a frame whose positions pass what a slot holds, and keep
+            // none of its own.
+            let keeps = level < 6;
+            assert!(!keeps || matcher::kept_base() > 1);
+            let cleared = matcher::STARTED_OVER.get();
+            let start = std::time::Instant::now();
+            let frame = encode(&input, level, true);
+            let took = start.elapsed();
+            assert_eq!(matcher::STARTED_OVER.get() - cleared, usize::from(keeps), "level {level}");
+            assert!(!keeps || matcher::kept_base() == 0, "level {level} keeps tables");
+            let sizes = block_sizes(&frame, &input);
+            let blocks = |from: usize, to: usize| sizes[from / BLOCK..to / BLOCK].iter().sum::<usize>();
+            // Two stretches of the phrases, each a window after they start.
+            let before = blocks(LINE - 4 * MIB, LINE);
+            let after = blocks(LINE + 12 * MIB, LINE + 16 * MIB);
+            println!("level {level}: {} bytes in {took:.1?}, 4 MiB before the line in {before}, after it in {after}", frame.len());
+            if after > before + before / 20 {
+                failures.push(format!("level {level}: 4 MiB in {before} bytes before 4 GiB and in {after} after"));
+            }
+            assert!(encode(small, level, true) == want, "a frame after the long one, level {level}");
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }

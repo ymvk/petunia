@@ -14,16 +14,28 @@
 //! a semaphore of its own, which a forked process does not inherit. If the
 //! thread that forked had ever waited so, its next such wait ends the child.
 //! `Mutex`, `Condvar` and joining a thread wait another way, and what is here
-//! waits only on a `Mutex`. Reading a value that is there costs what it does
-//! with the types of the standard library.
+//! waits only on the first two. Reading a value that is there costs what it
+//! does with the types of the standard library.
 
 use std::ops::{Deref, DerefMut};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
+use std::time::{Duration, Instant};
 
 /// Lock `mutex`, whatever a thread that panicked with it did.
 fn lock(mutex: &Mutex<()>) -> MutexGuard<'_, ()> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// `mutex` locked, or `None` when another thread holds it.
+fn try_lock(mutex: &Mutex<()>) -> Option<MutexGuard<'_, ()>> {
+    match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(guard)) => Some(guard.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
 }
 
 /// A value made by its first use, as in an `OnceLock`.
@@ -76,19 +88,56 @@ impl<T: std::fmt::Debug> std::fmt::Debug for OnceValue<T> {
 
 /// A value many threads read at once and one changes, as in an `RwLock`.
 ///
-/// A thread that finds it being changed sleeps until that is done. One that
-/// changes it lets the readers it finds finish without sleeping, so a reader
-/// must be brief with it. Readers that come meanwhile sleep until the change
-/// is made, so readers that keep coming do not keep it waiting.
-#[derive(Default)]
+/// A thread that finds it being changed sleeps until that is done, and one
+/// that is to change it sleeps until the readers it finds have let go. Readers
+/// that come meanwhile wait for the change, so readers that keep coming do
+/// not keep it waiting. A thread that reads the value must not ask for it
+/// again before it lets go, since a change may be waiting for it.
 pub struct Shared<T> {
     /// Locked for writing only under `writing`, and never waited for.
     value: RwLock<T>,
     writing: Mutex<()>,
+    readers: Readers,
+}
+
+/// How a change waits for the threads that read a [`Shared`] value.
+struct Readers {
     /// Whether the thread that holds `writing` is waiting for the readers to
     /// finish. Set and cleared under `writing`.
     waiting: AtomicBool,
+    /// Held by that thread from its look at the value to its sleep, and for a
+    /// moment by a reader that has let go and is about to wake it.
+    door: Mutex<()>,
+    left: Condvar,
+    /// The looks taken and the sleeps begun by all changes so far.
+    #[cfg(test)]
+    counts: (AtomicUsize, AtomicUsize),
 }
+
+/// How many looks a change takes at a value that is being read before it
+/// sleeps, yielding the processor after each. A reader is mostly done before a
+/// thread could have gone to sleep and been woken.
+const LOOKS: usize = 32;
+
+/// How long a change sleeps at least before it looks again without having been
+/// woken. In the tests that is long enough to tell a wake-up that was lost.
+const PATIENCE: Duration = Duration::from_millis(if cfg!(all(test, not(miri))) { 20_000 } else { 1 });
+
+/// How long a reader tries to get the door before it takes the thread that
+/// holds it for one that is not there. Longer than a thread that lost its
+/// processor mostly waits to get it back.
+const DOOR: Duration = Duration::from_millis(if cfg!(all(test, not(miri))) { 500 } else { 20 });
+
+/// A [`Shared`] value while this thread may read it.
+#[must_use = "the value is let go of at once"]
+pub struct Reading<'a, T> {
+    // Let go before the look for a change that waits.
+    value: RwLockReadGuard<'a, T>,
+    _leaving: Leaving<'a>,
+}
+
+/// Wakes a change that waits for the readers, when dropped.
+struct Leaving<'a>(&'a Readers);
 
 /// A [`Shared`] value while one thread may change it.
 pub struct Writing<'a, T> {
@@ -100,21 +149,30 @@ pub struct Writing<'a, T> {
 impl<T> Shared<T> {
     /// A lock around `value`.
     pub const fn new(value: T) -> Self {
-        Shared { value: RwLock::new(value), writing: Mutex::new(()), waiting: AtomicBool::new(false) }
+        let readers = Readers {
+            waiting: AtomicBool::new(false),
+            door: Mutex::new(()),
+            left: Condvar::new(),
+            #[cfg(test)]
+            counts: (AtomicUsize::new(0), AtomicUsize::new(0)),
+        };
+        Shared { value: RwLock::new(value), writing: Mutex::new(()), readers }
     }
 
     /// The value, to read.
     #[inline]
-    pub fn read(&self) -> RwLockReadGuard<'_, T> {
+    pub fn read(&self) -> Reading<'_, T> {
         loop {
             // A reader that came while a change waits for the readers before
             // it would make it wait longer, and with enough of them for good.
             // The flag only keeps readers from overtaking, so a reader that
             // misses it by a moment does no harm.
-            if !self.waiting.load(Ordering::Relaxed) {
+            if !self.readers.waiting.load(Ordering::Relaxed) {
                 match self.value.try_read() {
-                    Ok(value) => return value,
-                    Err(TryLockError::Poisoned(value)) => return value.into_inner(),
+                    Ok(value) => return Reading { value, _leaving: Leaving(&self.readers) },
+                    Err(TryLockError::Poisoned(value)) => {
+                        return Reading { value: value.into_inner(), _leaving: Leaving(&self.readers) };
+                    }
                     Err(TryLockError::WouldBlock) => {}
                 }
             }
@@ -125,30 +183,114 @@ impl<T> Shared<T> {
     /// The value, to change.
     pub fn write(&self) -> Writing<'_, T> {
         let turn = lock(&self.writing);
-        let value = match self.value.try_write() {
-            Ok(value) => value,
-            Err(TryLockError::Poisoned(value)) => value.into_inner(),
-            Err(TryLockError::WouldBlock) => self.after_the_readers(),
+        let value = match self.try_write() {
+            Some(value) => value,
+            None => self.after_the_readers(),
         };
         Writing { value, _turn: turn }
     }
 
+    /// The value locked for a change, or `None` while a thread reads it. For
+    /// the thread that holds `writing`.
+    fn try_write(&self) -> Option<RwLockWriteGuard<'_, T>> {
+        match self.value.try_write() {
+            Ok(value) => Some(value),
+            Err(TryLockError::Poisoned(value)) => Some(value.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        }
+    }
+
     /// The value locked for a change once the threads reading it have let go,
-    /// for the thread that holds `writing`. It yields the processor between
-    /// looks and does not sleep, since a reader has no way to wake it.
+    /// for the thread that holds `writing`.
+    ///
+    /// A reader lets go of the value, looks at `waiting`, and when that is set
+    /// takes the door and wakes this thread. This thread holds the door from
+    /// its look at the value until it sleeps. So either that look finds the
+    /// value let go of, or the reader gets the door once this thread sleeps.
+    ///
+    /// That leaves a reader that finds `waiting` not set yet while this thread
+    /// still finds the value held. Only a fence between the reader's two steps
+    /// would rule it out, and every read would pay for it. Such a reader looked
+    /// before this thread began to yield, so it is seen to let go long before
+    /// the last of those looks. Were it not, this thread would wake by itself
+    /// after as long a sleep as the wait had lasted.
     #[cold]
     fn after_the_readers(&self) -> RwLockWriteGuard<'_, T> {
-        self.waiting.store(true, Ordering::Relaxed);
+        let Readers { waiting, door, left, .. } = &self.readers;
+        waiting.store(true, Ordering::Relaxed);
+        let began = Instant::now();
+        let mut looks = 0;
         let value = loop {
-            match self.value.try_write() {
-                Ok(value) => break value,
-                Err(TryLockError::Poisoned(value)) => break value.into_inner(),
-                Err(TryLockError::WouldBlock) => std::thread::yield_now(),
+            // A reader about to wake this thread may hold the door. In a
+            // forked process it may be one that is not there to leave it, so
+            // this thread looks again and does not wait for the door.
+            let door = if looks < LOOKS { None } else { try_lock(door) };
+            if let Some(value) = self.try_write() {
+                break value;
+            }
+            looks += 1;
+            #[cfg(test)]
+            self.readers.count(door.is_some());
+            match door {
+                Some(door) => drop(left.wait_timeout(door, began.elapsed().max(PATIENCE))),
+                None => std::thread::yield_now(),
             }
         };
         // With the value locked, readers sleep on `writing` by themselves.
-        self.waiting.store(false, Ordering::Relaxed);
+        waiting.store(false, Ordering::Relaxed);
         value
+    }
+}
+
+impl Readers {
+    /// Wake the change that waits, for a reader that has let go.
+    ///
+    /// The door is free but for moments. In a forked process it may be held
+    /// for good by a thread that is not there, so the reader goes on without
+    /// it after a while. The change then misses this call at worst, and wakes
+    /// by itself.
+    #[cold]
+    #[inline(never)]
+    fn wake(&self) {
+        let until = Instant::now() + DOOR;
+        while try_lock(&self.door).is_none() && Instant::now() < until {
+            std::thread::yield_now();
+        }
+        self.left.notify_one();
+    }
+
+    #[cfg(test)]
+    fn count(&self, sleeps: bool) {
+        self.counts.0.fetch_add(1, Ordering::Relaxed);
+        self.counts.1.fetch_add(usize::from(sleeps), Ordering::Relaxed);
+        if sleeps {
+            // More time for a reader to leave between the look and the sleep.
+            std::thread::yield_now();
+        }
+    }
+}
+
+impl Drop for Leaving<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if self.0.waiting.load(Ordering::Relaxed) {
+            self.0.wake();
+        }
+    }
+}
+
+impl<T: Default> Default for Shared<T> {
+    fn default() -> Self {
+        Shared::new(T::default())
+    }
+}
+
+impl<T> Deref for Reading<'_, T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.value
     }
 }
 
@@ -168,12 +310,51 @@ impl<T> DerefMut for Writing<'_, T> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::time::{Duration, Instant};
-
     use super::*;
 
     const ROUNDS: usize = if cfg!(miri) { 5 } else { 300 };
+
+    /// Add one to `value`, and say whether that was done without waiting for a
+    /// wake-up that never came. In Miri a reader may miss the flag.
+    #[must_use]
+    fn change(value: &Shared<usize>) -> bool {
+        let began = Instant::now();
+        *value.write() += 1;
+        cfg!(miri) || began.elapsed() < PATIENCE / 2
+    }
+
+    /// The looks taken and the sleeps begun for changes of `value`.
+    fn counts(value: &Shared<usize>) -> (usize, usize) {
+        let (looks, sleeps) = &value.readers.counts;
+        (looks.load(Ordering::Relaxed), sleeps.load(Ordering::Relaxed))
+    }
+
+    /// Change `value` while another thread reads it, which does `leave` with it
+    /// once `ready` says so, or after a long time in which it did not.
+    fn change_among(
+        value: &Shared<usize>,
+        ready: impl Fn() -> bool + Sync,
+        leave: impl FnOnce(Reading<'_, usize>) + Send,
+    ) {
+        let reading = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let reader = s.spawn(|| {
+                let now = value.read();
+                reading.store(true, Ordering::Release);
+                let until = Instant::now() + PATIENCE.max(Duration::from_secs(5)) / 5;
+                while !ready() && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                leave(now);
+            });
+            while !reading.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            let woken = change(value);
+            let _ = reader.join();
+            assert!(woken, "a wake-up was lost");
+        });
+    }
 
     #[test]
     fn one_thread_makes_a_value_for_all() {
@@ -253,6 +434,116 @@ mod tests {
             changed.store(true, Ordering::Relaxed);
         });
         assert_eq!(*value.read(), 1);
+    }
+
+    #[test]
+    fn a_change_sleeps_while_a_reader_goes_on() {
+        let value = Shared::new(0);
+        change_among(
+            &value,
+            || counts(&value).1 > 0,
+            |_now| std::thread::sleep(Duration::from_millis(100)),
+        );
+        assert_eq!(*value.read(), 1);
+        // One sleep, or a few when something else ends it. With no wake-up a
+        // change sleeps for a millisecond, two, four and so on.
+        let (looks, _) = counts(&value);
+        assert!(looks < LOOKS + 30, "{looks} looks");
+    }
+
+    /// A reader that leaves about when the change goes to sleep, a little
+    /// earlier or later each time.
+    #[test]
+    fn a_reader_that_leaves_as_the_change_falls_asleep_wakes_it() {
+        let (value, held, over) = (Shared::new(0), AtomicUsize::new(0), AtomicBool::new(false));
+        let until = Instant::now() + Duration::from_millis(500);
+        let going_on = || !over.load(Ordering::Relaxed);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for round in 1.. {
+                    let now = value.read();
+                    let before = counts(&value).0;
+                    held.store(round, Ordering::Release);
+                    while going_on() && counts(&value).0 < before + LOOKS - 1 {
+                        std::hint::spin_loop();
+                    }
+                    (0..round * 61 % 512).for_each(|_| std::hint::spin_loop());
+                    drop(now);
+                    while going_on() && *value.read() < round {
+                        std::thread::yield_now();
+                    }
+                    if !going_on() {
+                        return;
+                    }
+                }
+            });
+            let mut round = 0;
+            let woken = loop {
+                round += 1;
+                while held.load(Ordering::Acquire) < round {
+                    std::thread::yield_now();
+                }
+                let woken = change(&value);
+                if !woken || Instant::now() > until || cfg!(miri) && round == 5 {
+                    break woken;
+                }
+            };
+            over.store(true, Ordering::Relaxed);
+            assert!(woken, "a wake-up was lost in round {round}");
+        });
+    }
+
+    /// Several readers that hold the value for longer than a change looks for
+    /// it, and leave one after another while it sleeps.
+    #[test]
+    fn a_change_waits_for_every_reader() {
+        let (value, over) = (Shared::new(0), AtomicUsize::new(0));
+        let rounds = ROUNDS / 5;
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                s.spawn(|| {
+                    let woken = (0..rounds).all(|_| change(&value));
+                    over.fetch_add(1, Ordering::Relaxed);
+                    assert!(woken, "a wake-up was lost");
+                });
+            }
+            for reader in 0..4u64 {
+                let (value, over) = (&value, &over);
+                s.spawn(move || {
+                    let mut wait = reader;
+                    while over.load(Ordering::Relaxed) < 2 {
+                        let now = value.read();
+                        let was = *now;
+                        wait = (wait * 5 + 3) % 64;
+                        std::thread::sleep(Duration::from_micros(wait * 32));
+                        assert_eq!(*now, was);
+                        drop(now);
+                    }
+                });
+            }
+        });
+        assert_eq!(*value.read(), 2 * rounds);
+    }
+
+    #[test]
+    fn a_reader_that_panics_lets_the_change_in() {
+        let value = Shared::new(0);
+        change_among(&value, || counts(&value).1 > 0, |_now| panic!("while reading"));
+        assert_eq!(*value.read(), 1);
+        assert!(change(&value));
+        assert_eq!(*value.read(), 2);
+    }
+
+    /// In a forked process the door may be held by a thread that is not there.
+    #[test]
+    fn a_door_held_for_good_holds_up_nobody() {
+        let value = Shared::new(0);
+        let _held = lock(&value.readers.door);
+        for round in 1..3 {
+            let looked = || counts(&value).0 > round * (LOOKS + 5);
+            change_among(&value, looked, |now| drop(now));
+        }
+        assert_eq!((*value.read(), counts(&value).1), (2, 0));
     }
 
     #[test]

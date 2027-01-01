@@ -35,7 +35,7 @@ pub struct CodestreamHeader {
     /// A component's quantization comes from its QCC entry if present,
     /// otherwise from `qcd`. Key is the component index.
     pub qcc: std::collections::HashMap<u16, QcdSegment>,
-    /// Per-component ROI maxshift values from RGN (Annex A.6.6 + Annex H).
+    /// Per-component ROI maxshift values from RGN (Annex A.6.3 + Annex H).
     ///
     /// Key is component index; value is SPrgn (shift bits). Absent means
     /// roishift=0 for that component.
@@ -84,11 +84,18 @@ pub struct CocOverride {
 /// (resno, compno, layno) to walk with a specific progression order.
 #[derive(Debug, Clone, Copy)]
 pub struct PocEntry {
+    /// The first resolution.
     pub rs: u8,
+    /// The first component. One past the image's last has no packets.
     pub cs: u16,
+    /// The layer after the last one.
     pub lye: u16,
+    /// The resolution after the last one.
     pub re: u8,
+    /// The component after the last one, which may lie past the image's. A
+    /// segment that writes it as 0 means 256, and 256 is what stands here.
     pub ce: u16,
+    /// The order of the packets, as the coding style numbers them.
     pub ppoc: u8,
 }
 
@@ -275,7 +282,7 @@ pub fn parse_main_header(bytes: &[u8]) -> Result<CodestreamHeader> {
             }
             markers::RGN => {
                 let seg = read_segment(&mut cur, "RGN")?;
-                // Annex A.6.6: Crgn (1 or 2 bytes), Srgn (1), SPrgn (1).
+                // Annex A.6.3: Crgn (1 or 2 bytes), Srgn (1), SPrgn (1).
                 let ncomp = siz.as_ref().map(|s| s.components.len()).unwrap_or(0);
                 if ncomp < 257 && seg.len() >= 3 {
                     let crgn = seg[0] as u16;
@@ -365,7 +372,7 @@ pub fn parse_main_header(bytes: &[u8]) -> Result<CodestreamHeader> {
             ppm_stream[off + 3],
         ]) as usize;
         off += 4;
-        if off + nppm > ppm_stream.len() {
+        if nppm > ppm_stream.len() - off {
             break;
         }
         ppm.push(ppm_stream[off..off + nppm].to_vec());
@@ -437,6 +444,14 @@ pub fn peek_size(bytes: &[u8]) -> Option<(u32, u32)> {
     }
     let word = |at: usize| u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
     Some((word(8).checked_sub(word(16))?, word(12).checked_sub(word(20))?))
+}
+
+/// How many components the SIZ segment right after SOC states, read without
+/// parsing the header. `None` when the bytes don't start so.
+pub(crate) fn peek_components(bytes: &[u8]) -> Option<u16> {
+    // SOC (2), SIZ marker (2), Lsiz (2), Rsiz (2) and eight sizes of 4.
+    let count = bytes.strip_prefix(&[0xFF, 0x4F, 0xFF, 0x51])?.get(36..38)?;
+    Some(u16::from_be_bytes([count[0], count[1]]))
 }
 
 /// How many tiles the SIZ segment right after SOC lays over the image, read
@@ -559,27 +574,33 @@ pub(crate) fn parse_siz(seg: &[u8], pos: usize) -> Result<SizSegment> {
     })
 }
 
+/// One progression of a `POC` segment (Annex A.6.6). It has `RSpoc` in a byte,
+/// `CSpoc` in one or, with `wide_comp`, two, `LYEpoc` in two, `REpoc` in one,
+/// `CEpoc` in as many as `CSpoc` and `Ppoc` in one.
 pub(crate) fn parse_poc_entry(bytes: &[u8], wide_comp: bool) -> PocEntry {
-    // Layout (Annex A.6.4):
-    //   RSpoc (1), CSpoc (1 or 2), LYEpoc (2), REpoc (1),
-    //   CEpoc (1 or 2), Ppoc (1).
-    if wide_comp {
-        let rs = bytes[0];
-        let cs = u16::from_be_bytes([bytes[1], bytes[2]]);
-        let lye = u16::from_be_bytes([bytes[3], bytes[4]]);
-        let re = bytes[5];
-        let ce = u16::from_be_bytes([bytes[6], bytes[7]]);
-        let ppoc = bytes[8];
-        PocEntry { rs, cs, lye, re, ce, ppoc }
+    let (rs, cs, lye, re, ce, ppoc) = if wide_comp {
+        (
+            bytes[0],
+            u16::from_be_bytes([bytes[1], bytes[2]]),
+            u16::from_be_bytes([bytes[3], bytes[4]]),
+            bytes[5],
+            u16::from_be_bytes([bytes[6], bytes[7]]),
+            bytes[8],
+        )
     } else {
-        let rs = bytes[0];
-        let cs = bytes[1] as u16;
-        let lye = u16::from_be_bytes([bytes[2], bytes[3]]);
-        let re = bytes[4];
-        let ce = bytes[5] as u16;
-        let ppoc = bytes[6];
-        PocEntry { rs, cs, lye, re, ce, ppoc }
-    }
+        (
+            bytes[0],
+            u16::from(bytes[1]),
+            u16::from_be_bytes([bytes[2], bytes[3]]),
+            bytes[4],
+            u16::from(bytes[5]),
+            bytes[6],
+        )
+    };
+    // Table A.32 gives an end of 0 the meaning 256 in both widths. In one byte
+    // it is the only way to write the end of an image of 256 components.
+    let ce = if ce == 0 { 256 } else { ce };
+    PocEntry { rs, cs, lye, re, ce, ppoc }
 }
 
 /// Refuse coding parameters outside their range. That is more decomposition
@@ -779,6 +800,20 @@ mod tests {
         // An offset past the size is no size.
         b[16..20].copy_from_slice(&400u32.to_be_bytes());
         assert_eq!(peek_size(&b), None);
+    }
+
+    /// By Table A.32 the end component is 256 when its field is 0, in one byte and
+    /// in two, and every other field is what it says.
+    #[test]
+    fn an_end_component_of_zero_is_256() {
+        let fields = |e: PocEntry| (e.rs, e.cs, e.lye, e.re, e.ce, e.ppoc);
+        for (ce, want) in [(0, 256), (4, 4), (255, 255)] {
+            assert_eq!(fields(parse_poc_entry(&[1, 3, 2, 5, 33, ce, 4], false)), (1, 3, 0x205, 33, want, 4));
+        }
+        for (ce, want) in [(0u16, 256), (256, 256), (300, 300), (16_384, 16_384)] {
+            let [high, low] = ce.to_be_bytes();
+            assert_eq!(fields(parse_poc_entry(&[0, 1, 3, 0, 1, 2, high, low, 3], true)), (0, 0x103, 1, 2, want, 3));
+        }
     }
 
     /// A minimal well-formed SIZ body, being a 256x256 image with one 8-bit

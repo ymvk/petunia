@@ -22,13 +22,16 @@
 //! 1. [`decode_headers`] dispatches on the leading bytes. An Annex A tag-based
 //!    file (`II 0x01BC ...`) flows through [`container`] to locate the embedded
 //!    codestream, a bare codestream (`WMPHOTO\0 ...`) is parsed directly, and
-//!    [`header`] parses `CODED_IMAGE()` down to the tile index table.
-//! 2. [`tile`] frames the frequency-mode band packets and their headers.
-//! 3. [`mod@decode`] walks the DC, lowpass, highpass and flexbits bands through
-//!    [`mb`] (macroblock syntax), [`vlc`] (adaptive code tables) and [`model`]
+//!    `header` parses `CODED_IMAGE()` down to the tile index table.
+//! 2. `tile` frames the frequency-mode band packets and their headers.
+//! 3. `decode` walks the DC, lowpass, highpass and flexbits bands through
+//!    `mb` (macroblock syntax), `vlc` (adaptive code tables) and `model`
 //!    (context models), then predicts and dequantizes.
-//! 4. [`reconstruct`] runs the two-level inverse transform and overlap filters
-//!    from [`transform`], then formats the output.
+//! 4. `reconstruct` runs the two-level inverse transform and overlap filters
+//!    from `transform`, then formats the output.
+//!
+//! [`with_threads`] sets how many threads one decode may use, which is one
+//! unless a caller says so.
 //!
 //! # Coverage
 //!
@@ -42,10 +45,15 @@
 //!
 //! # x86-64-v3
 //!
-//! On x86_64 the modules that parse and decode a codestream, [`header`] and
+//! On x86_64 the modules that parse and decode a codestream, `header` and
 //! steps 2 to 4, are compiled twice, once for the x86-64 baseline and once for
 //! x86-64-v3 (AVX2, BMI2, LZCNT and the rest), and each codestream decodes on
 //! the second where the CPU has those features.
+
+// The compiler inlines a private function into its only caller, however large
+// both are. The `inline(never)` attributes that name the crate root keep the hot
+// functions of that kind where they stood when the speed of the decoder was
+// measured, which is out of line, but for those the x86-64 copy had inlined.
 
 // The modules `x86_v3_copy!` compiles a second time wrap their items in
 // this. Here it passes them through; inside the copy it stamps them.
@@ -53,24 +61,31 @@ macro_rules! x86_v3_items {
     ($($items:tt)*) => { $($items)* };
 }
 
-pub mod bits;
-mod codestream;
-pub mod container;
+// `tile`, `decode` and `reconstruct` are public for the tools that take a
+// codestream apart band by band, and are no part of the interface.
+#[doc(hidden)]
 pub mod decode;
+#[doc(hidden)]
+pub mod reconstruct;
+#[doc(hidden)]
+pub mod tile;
+
+pub mod container;
 pub mod error;
-pub mod header;
-pub mod mb;
-pub mod model;
+
+mod bits;
+mod codestream;
+mod header;
+mod mb;
+mod model;
 mod output;
 mod pixel_format;
-pub mod reconstruct;
 mod recycle;
 mod stream;
 #[cfg(test)]
 mod tests;
-pub mod tile;
-pub mod transform;
-pub mod vlc;
+mod transform;
+mod vlc;
 
 petunia_macros::x86_v3_copy! {
     mod v3 = [
@@ -82,8 +97,11 @@ petunia_macros::x86_v3_copy! {
 }
 
 pub use error::{DecodeError, Result};
-pub use header::CodedImage;
-pub use reconstruct::Rect;
+pub use header::{
+    BandsPresent, CodedImage, ImageHeader, ImagePlaneHeader, InternalClrFmt, OutputBitDepth, OutputClrFmt, OverlapMode,
+    QpSet,
+};
+pub use output::{Rect, Samples, with_threads};
 
 /// Locate the codestream in `data` (stripping an Annex A container if one is
 /// present) and parse its image-layer headers.
@@ -131,7 +149,7 @@ pub struct TileU16 {
 /// they also fix the output width. All three keep the codestream's channel
 /// order, which for colour is red, green, blue whatever pixel format the
 /// container names (see [`container::FileDirectory::pixel_format`]).
-pub fn decode(data: &[u8]) -> Result<(header::ImageHeader, usize, reconstruct::Samples)> {
+pub fn decode(data: &[u8]) -> Result<(ImageHeader, usize, Samples)> {
     let (ih, components, f) = decode_window(data, None, false)?;
     Ok((ih, components, f.into_samples()))
 }
@@ -151,7 +169,7 @@ pub fn decode(data: &[u8]) -> Result<(header::ImageHeader, usize, reconstruct::S
 pub fn decode_region(
     data: &[u8],
     rect: Rect,
-) -> Result<(header::ImageHeader, usize, reconstruct::Samples)> {
+) -> Result<(ImageHeader, usize, Samples)> {
     let (ih, components, f) = decode_window(data, Some(rect), false)?;
     Ok((ih, components, f.into_samples()))
 }
@@ -162,7 +180,7 @@ fn decode_window(
     data: &[u8],
     rect: Option<Rect>,
     le16: bool,
-) -> Result<(header::ImageHeader, usize, output::Formatted)> {
+) -> Result<(ImageHeader, usize, output::Formatted)> {
     let (codestream, alpha_slice) = if container::is_container(data) {
         let ifd = container::parse(data)?;
         (
@@ -203,10 +221,10 @@ fn decode_window(
 
 /// Interleave a single-channel plane into `base` as a trailing channel.
 fn append_channel(
-    base: reconstruct::Samples,
-    extra: reconstruct::Samples,
+    base: Samples,
+    extra: Samples,
     components: usize,
-) -> Result<reconstruct::Samples> {
+) -> Result<Samples> {
     fn weave<T: Copy + Default>(base: &[T], extra: &[T], components: usize) -> Vec<T> {
         let mut out = Vec::with_capacity(base.len() + extra.len());
         for (px, a) in base.chunks_exact(components).zip(extra) {
@@ -217,21 +235,21 @@ fn append_channel(
     }
 
     match (base, extra) {
-        (reconstruct::Samples::U8(b), reconstruct::Samples::U8(a)) => {
+        (Samples::U8(b), Samples::U8(a)) => {
             if b.len() != a.len() * components {
                 return Err(DecodeError::OutOfRange(
                     "alpha codestream size does not match the primary image".into(),
                 ));
             }
-            Ok(reconstruct::Samples::U8(weave(&b, &a, components)))
+            Ok(Samples::U8(weave(&b, &a, components)))
         }
-        (reconstruct::Samples::U16(b), reconstruct::Samples::U16(a)) => {
+        (Samples::U16(b), Samples::U16(a)) => {
             if b.len() != a.len() * components {
                 return Err(DecodeError::OutOfRange(
                     "alpha codestream size does not match the primary image".into(),
                 ));
             }
-            Ok(reconstruct::Samples::U16(weave(&b, &a, components)))
+            Ok(Samples::U16(weave(&b, &a, components)))
         }
         // The two codestreams carry independent output bit depths; a mismatch
         // would need a conversion policy we have no fixture to pin down.
@@ -262,10 +280,10 @@ pub fn decode_region_u8(data: &[u8], rect: Rect) -> Result<TileU8> {
     Ok(tile_u8(rect.width, rect.height, components, samples))
 }
 
-fn tile_u8(width: u32, height: u32, components: usize, samples: reconstruct::Samples) -> TileU8 {
+fn tile_u8(width: u32, height: u32, components: usize, samples: Samples) -> TileU8 {
     let data = match samples {
-        reconstruct::Samples::U8(v) => v,
-        reconstruct::Samples::U16(v) => v.iter().map(|&s| (s >> 8) as u8).collect(),
+        Samples::U8(v) => v,
+        Samples::U16(v) => v.iter().map(|&s| (s >> 8) as u8).collect(),
     };
     TileU8 {
         width,
@@ -303,14 +321,14 @@ fn tile_u16(width: u32, height: u32, components: usize, f: output::Formatted) ->
         output::Formatted::Samples(s) => s,
     };
     let data = match samples {
-        reconstruct::Samples::U16(v) => {
+        Samples::U16(v) => {
             let mut out = Vec::with_capacity(v.len() * 2);
             for s in v {
                 out.extend_from_slice(&s.to_le_bytes());
             }
             out
         }
-        reconstruct::Samples::U8(v) => {
+        Samples::U8(v) => {
             let mut out = Vec::with_capacity(v.len() * 2);
             for s in v {
                 out.push(s);

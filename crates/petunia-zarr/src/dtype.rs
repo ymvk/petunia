@@ -162,6 +162,9 @@ impl DataType {
                 _ => return Err(bad()),
             };
             return match self {
+                // The format names one bit pattern, and a cast may hand back a
+                // NaN of either sign.
+                DataType::Float32 if f.is_nan() => Ok(f32::NAN.to_le_bytes().to_vec()),
                 DataType::Float32 => Ok((f as f32).to_le_bytes().to_vec()),
                 DataType::Float64 => Ok(f.to_le_bytes().to_vec()),
                 DataType::Float16 => Ok(f16_bits(f).to_le_bytes().to_vec()),

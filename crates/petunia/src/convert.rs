@@ -46,6 +46,7 @@ pub use crate::ome_zarr::write::NgffWriteVersion;
 ///
 /// [`convert_auto`] infers it from the destination path's extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum OutputFormat {
     Zarr,
     OmeZarr,
@@ -105,6 +106,9 @@ pub use petunia_core::LevelPolicy as ConvertLevels;
 pub use petunia_core::MetadataDetail as MetadataLevel;
 
 /// Everything [`convert`] needs beyond a source and a destination.
+///
+/// A minor version may add a field, so end a literal with
+/// `..Default::default()`.
 #[derive(Debug, Clone, Default)]
 pub struct ConvertOptions {
     pub format: Option<OutputFormat>,

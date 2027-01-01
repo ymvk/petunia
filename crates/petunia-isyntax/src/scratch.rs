@@ -50,6 +50,10 @@ impl Plane {
     /// Samples a cache line holds.
     const LINE: usize = 64 / size_of::<i32>();
 
+    /// The most samples a plane can be made of, which leaves room for the line
+    /// that aligns them.
+    pub(crate) const MOST: usize = isize::MAX as usize / size_of::<i32>() - Self::LINE;
+
     /// `n` zeros.
     pub(crate) fn zeroed(n: usize) -> Self {
         let held = vec![0; n + Self::LINE];

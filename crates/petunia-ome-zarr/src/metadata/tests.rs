@@ -474,6 +474,30 @@ mod v06_tests {
     }
 }
 
+mod url_tests {
+    use super::super::{load_from_store, names_a_url};
+    use std::path::Path;
+
+    #[test]
+    fn a_drive_is_no_scheme() {
+        for url in ["s3://bucket/a.ome.zarr", "https://example.org/a.zarr", "FILE:///a.zarr", "s3+x://a"] {
+            assert!(names_a_url(url), "{url}");
+        }
+        for path in ["C://slides/a.ome.zarr", "/slides/a.ome.zarr", r"C:\slides\a.zarr", r"\\host\share\a.zarr", "://a", "a b://c", "x/s3://a"] {
+            assert!(!names_a_url(path), "{path}");
+        }
+    }
+
+    /// A URL handed to the open of a local store is sent to the remote one,
+    /// and a path that is not there is not.
+    #[test]
+    fn only_a_url_is_sent_to_the_remote_open() {
+        let told = |path: &str| load_from_store(Path::new(path)).unwrap_err().to_string();
+        assert!(told("s3://no-such-bucket/a.ome.zarr").contains("open_remote"));
+        assert!(!told("C://no-such-folder/a.ome.zarr").contains("open_remote"));
+    }
+}
+
 mod containment_tests {
     use super::super::load_from_store;
     use serde_json::json;

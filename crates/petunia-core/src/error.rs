@@ -27,6 +27,7 @@ pub enum Axis {
 
 /// Everything that can go wrong opening or reading a slide.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
     Io(io::Error),
     OutOfBounds { axis: &'static str, index: u32, bound: u32 },

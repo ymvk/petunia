@@ -34,6 +34,18 @@ const TAG_STRIP_OFFSETS: u16 = 273;
 const TAG_SAMPLES_PER_PIXEL: u16 = 277;
 const TAG_STRIP_BYTE_COUNTS: u16 = 279;
 
+/// The tags a [`Preview`] is made of.
+const WANTED: [u16; 8] = [
+    TAG_IMAGE_WIDTH,
+    TAG_IMAGE_LENGTH,
+    TAG_BITS_PER_SAMPLE,
+    TAG_COMPRESSION,
+    TAG_PHOTOMETRIC,
+    TAG_STRIP_OFFSETS,
+    TAG_SAMPLES_PER_PIXEL,
+    TAG_STRIP_BYTE_COUNTS,
+];
+
 /// Uncompressed, which is the slide preview.
 pub const COMPRESSION_NONE: u16 = 1;
 /// JPEG 2000, the code written for every compressed preview.
@@ -68,12 +80,11 @@ impl Preview {
 }
 
 fn u16_at(b: &[u8], o: usize) -> Option<u16> {
-    b.get(o..o + 2).map(|v| u16::from_le_bytes([v[0], v[1]]))
+    b.get(o..)?.first_chunk().map(|v| u16::from_le_bytes(*v))
 }
 
 fn u32_at(b: &[u8], o: usize) -> Option<u32> {
-    b.get(o..o + 4)
-        .map(|v| u32::from_le_bytes([v[0], v[1], v[2], v[3]]))
+    b.get(o..)?.first_chunk().map(|v| u32::from_le_bytes(*v))
 }
 
 /// Byte width of a TIFF field type, or `None` for one this reader never meets.
@@ -87,9 +98,16 @@ fn type_size(t: u16) -> Option<usize> {
     }
 }
 
-/// Every value of one IFD entry, widened to `u64`.
-fn values(bytes: &[u8], entry: usize) -> Option<(u16, Vec<u64>)> {
+/// Every value of one IFD entry that a preview needs, widened to `u64`.
+///
+/// `left` is how many values the directories may still have. The values of a
+/// file are bytes of it, and crafted entries could all name the same ones, so
+/// an entry of more than are left is skipped.
+fn values(bytes: &[u8], entry: usize, left: &mut usize) -> Option<(u16, Vec<u64>)> {
     let tag = u16_at(bytes, entry)?;
+    if !WANTED.contains(&tag) {
+        return None;
+    }
     let typ = u16_at(bytes, entry + 2)?;
     let count = u32_at(bytes, entry + 4)? as usize;
     let size = type_size(typ)?;
@@ -101,8 +119,10 @@ fn values(bytes: &[u8], entry: usize) -> Option<(u16, Vec<u64>)> {
     } else {
         u32_at(bytes, entry + 8)? as usize
     };
-    let mut out = Vec::with_capacity(count.min(1 << 16));
-    for i in 0..count.min(1 << 16) {
+    let count = count.min(1 << 16);
+    *left = left.checked_sub(count)?;
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
         let o = base.checked_add(i.checked_mul(size)?)?;
         out.push(match size {
             1 => *bytes.get(o)? as u64,
@@ -128,6 +148,7 @@ pub fn previews(bytes: &[u8]) -> Result<Vec<Preview>> {
     let mut at = u32_at(bytes, 4).unwrap_or(0) as usize;
     let mut out = Vec::new();
     let mut seen = 0usize;
+    let mut left = bytes.len();
     while at != 0 && seen < 64 {
         seen += 1;
         let Some(count) = u16_at(bytes, at) else { break };
@@ -141,7 +162,7 @@ pub fn previews(bytes: &[u8]) -> Result<Vec<Preview>> {
         let mut counts: Vec<u64> = Vec::new();
         for i in 0..count as usize {
             let entry = at + 2 + i * 12;
-            let Some((tag, v)) = values(bytes, entry) else { continue };
+            let Some((tag, v)) = values(bytes, entry, &mut left) else { continue };
             match tag {
                 TAG_IMAGE_WIDTH => width = v.first().copied(),
                 TAG_IMAGE_LENGTH => height = v.first().copied(),
@@ -183,6 +204,34 @@ pub fn previews(bytes: &[u8]) -> Result<Vec<Preview>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Directories may all name the same bytes for their strips. They hold no
+    /// more values between them than the file has bytes.
+    #[test]
+    fn directories_hold_no_more_values_than_the_file_has_bytes() {
+        let strips = 1u32 << 16;
+        let (first, size) = (8 + strips, 2 + 4 * 12 + 4);
+        let mut b = b"II*\0".to_vec();
+        b.extend(first.to_le_bytes());
+        b.resize(first as usize, 0);
+        for k in 1..=64u32 {
+            b.extend(4u16.to_le_bytes());
+            // Each strip and its length is one byte of the same run of bytes.
+            for (tag, typ, count, value) in
+                [(TAG_IMAGE_WIDTH, 4u16, 1, 4), (TAG_IMAGE_LENGTH, 4, 1, 2), (TAG_STRIP_OFFSETS, 1, strips, 8), (TAG_STRIP_BYTE_COUNTS, 1, strips, 8)]
+            {
+                b.extend([tag.to_le_bytes(), typ.to_le_bytes()].concat());
+                b.extend([u32::to_le_bytes(count), u32::to_le_bytes(value)].concat());
+            }
+            b.extend((if k < 64 { first + k * size } else { 0 }).to_le_bytes());
+        }
+        let values: usize = previews(&b).unwrap().iter().map(|p| 2 * p.strips.len()).sum();
+        assert!(values <= b.len(), "{values} values from {} bytes", b.len());
+        // One directory of that many strips that has them for itself.
+        b.resize(1 << 20, 0);
+        b[first as usize + size as usize - 4..][..4].fill(0);
+        assert_eq!(previews(&b).unwrap()[0].strips.len(), strips as usize);
+    }
 
     /// A minimal one-IFD classic TIFF of 4x2, with one uncompressed 8-bit
     /// strip.
@@ -230,6 +279,23 @@ mod tests {
         let next = 64 + 2 + 5 * 12;
         b[next..next + 4].copy_from_slice(&64u32.to_le_bytes());
         assert_eq!(previews(&b).unwrap().len(), 1);
+    }
+
+    /// An offset past the file is read as nothing, up to the last one that 32
+    /// bits hold.
+    #[test]
+    fn an_offset_past_the_file_ends_the_walk() {
+        for past in [256, u32::MAX - 3, u32::MAX - 1, u32::MAX] {
+            let mut b = tiny_tiff();
+            b[4..8].copy_from_slice(&past.to_le_bytes());
+            assert_eq!(previews(&b).unwrap(), [], "a directory at {past}");
+            // Eight strips, whose offsets are not in their entry.
+            let mut b = tiny_tiff();
+            let strips = 66 + 2 * 12;
+            b[strips + 4..strips + 8].copy_from_slice(&8u32.to_le_bytes());
+            b[strips + 8..strips + 12].copy_from_slice(&past.to_le_bytes());
+            assert_eq!(previews(&b).unwrap(), [], "strip offsets at {past}");
+        }
     }
 
     /// An IFD with no strip is described by nothing this reader can decode, so

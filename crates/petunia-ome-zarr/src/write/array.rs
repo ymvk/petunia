@@ -78,6 +78,9 @@ pub(crate) fn build_level_array(
         }
     }
 
+    // The shard below follows an inner chunk that is cut.
+    let inner = inner.map(|inner| array_inner_chunk(inner, &shape, sample_type));
+
     // Clamping the chunk to the array is only an optimisation - it keeps a
     // 512-chunk request from allocating 512 rows for a 64-row array - so it
     // must not be allowed to break sharding's one hard constraint, that the
@@ -112,6 +115,22 @@ pub(crate) fn build_level_array(
     .map_err(|e| crate::error::Error::InvalidFormat(format!("array {array_path}: {e}")))?;
     let array = ArrayWriter::create(store, array_path, meta, attributes)?;
     Ok((array, shape, chunk_shape))
+}
+
+/// The pixels of one inner chunk that an array is given whatever its size,
+/// 256 MiB, which is a chunk of 8192 x 8192 pixels of four bytes.
+const CHUNK_BYTES: u64 = 256 << 20;
+
+/// The inner chunk shape an array of `shape` is written with. That is the one
+/// `asked` for, and for a chunk over [`CHUNK_BYTES`] each side of it is no
+/// longer than the array. An inner chunk is stored whole, so one far larger than the array
+/// would take the memory of all that lies past it.
+pub(super) fn array_inner_chunk(asked: Vec<u64>, shape: &[u64], sample_type: SampleType) -> Vec<u64> {
+    let bytes = asked.iter().fold(sample_type.bytes() as u64, |n, &side| n.saturating_mul(side));
+    if bytes <= CHUNK_BYTES {
+        return asked;
+    }
+    asked.iter().zip(shape).map(|(&side, &size)| side.min(size).max(1)).collect()
 }
 
 /// Write one Zarr v3 array at `array_path` inside `store`, the whole level in
@@ -149,6 +168,12 @@ pub(super) fn write_array(
     // interleaved level pays one transpose, in `planar`, on the way in.
     let origin = vec![0; shape.len()];
     let threads = petunia_core::concurrency::inner_parallelism();
+    let size = vol.sample_type().bytes();
+    if cfg!(target_endian = "big") && size > 1 {
+        let mut stored = vol.as_slice().to_vec();
+        petunia_kernels::swap::little_endian(&mut stored, size);
+        return array.write_region(&origin, &shape, &stored, threads);
+    }
     array.write_region(&origin, &shape, vol.as_slice(), threads)
 }
 

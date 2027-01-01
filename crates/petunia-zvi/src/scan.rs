@@ -53,6 +53,11 @@
 //! Instead the plane table is keyed by `(z, c, tile)` and a duplicate key is a
 //! hard error, so a file that does carry a fourth axis fails loudly rather than
 //! dropping planes into the same slot.
+//!
+//! Both axes are numbered from zero without gaps, in the order of the positions
+//! the file states. Planes saved at Z positions 0, 2 and 5 are a stack of three
+//! focal planes. A plane that one channel has and another lacks reads as zeros
+//! in the channel that lacks it.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -130,6 +135,9 @@ impl Scan {
     /// The order is the paint order, ascending by tile index, so later entries
     /// win the pixels they share with earlier ones. A non-mosaic file returns
     /// one rect per (z, c) at the origin.
+    ///
+    /// `z` and `c` index the image's axes, which have no gaps where the
+    /// positions the file states do.
     pub fn tile_layout(&self) -> Vec<TileRect> {
         let Some(Series { levels, .. }) = self.series.first() else {
             return Vec::new();
@@ -258,7 +266,7 @@ impl ZviLevel {
             if copy_w == p.header.width as usize && copy_w == out_w {
                 // Full-width slice of both source and destination: the rows
                 // are contiguous on each side, so this is one read.
-                let off = p.header.data_offset + (src_y * src_row_bytes) as u64;
+                let off = p.header.offset_of(src_y, 0);
                 let start = dst_y * out_w * bpp;
                 cfb.read_plan(&p.plan, off, &mut dst[start..start + copy_h * src_row_bytes])?;
                 continue;
@@ -272,7 +280,7 @@ impl ZviLevel {
                 let band = (SPAN_BYTES / src_row_bytes).max(1);
                 for r0 in (0..copy_h).step_by(band) {
                     let rows = band.min(copy_h - r0);
-                    let off = p.header.data_offset + ((src_y + r0) * src_row_bytes + src_x * bpp) as u64;
+                    let off = p.header.offset_of(src_y + r0, src_x);
                     span.resize((rows - 1) * src_row_bytes + row_bytes, 0);
                     cfb.read_plan(&p.plan, off, span)?;
                     for r in 0..rows {
@@ -285,8 +293,7 @@ impl ZviLevel {
             // One read per row of a region much narrower than its rows,
             // straight into the destination.
             for r in 0..copy_h {
-                let off = p.header.data_offset
-                    + ((src_y + r) * src_row_bytes + src_x * bpp) as u64;
+                let off = p.header.offset_of(src_y + r, src_x);
                 let start = ((dst_y + r) * out_w + dst_x) * bpp;
                 cfb.read_plan(&p.plan, off, &mut dst[start..start + row_bytes])?;
             }
@@ -311,6 +318,24 @@ const SPAN_BYTES: usize = 1 << 20;
 /// The fewest bytes a band of a read holds, so a small read stays on one
 /// thread, where handing work to others would cost more than it saves.
 const BAND_BYTES: usize = 1 << 20;
+
+/// The bytes of `planes` planes of `w` by `h` samples of `bytes` bytes each.
+///
+/// # Errors
+///
+/// [`Error::InvalidOperation`] for more bytes than a buffer holds, which on a
+/// 32-bit target is a read of 2 GiB.
+fn read_len(planes: [u32; 3], w: u32, h: u32, bytes: usize) -> Result<usize> {
+    let [t, c, z] = planes;
+    [w, h, t, c, z]
+        .iter()
+        .try_fold(bytes, |n, &k| n.checked_mul(k as usize))
+        .filter(|&n| isize::try_from(n).is_ok())
+        .ok_or_else(|| Error::InvalidOperation {
+            operation: "read",
+            reason: format!("{t} x {c} x {z} planes of {w} x {h} samples are more bytes than a buffer holds"),
+        })
+}
 
 /// The rows of each band that a read of `planes` planes of `rows` rows of
 /// `row_bytes` bytes is cut into, so the bands about fill `budget` threads
@@ -389,8 +414,8 @@ impl LevelBackend for ZviLevel {
         out: &mut [u8],
     ) -> petunia_core::Result<()> {
         let info = self.level_info();
-        let n_c = (sel.c.1 - sel.c.0) as usize;
-        let expected = rect.width() as usize * rect.height() as usize * n_c * info.sample_type.bytes();
+        let n_c = sel.c.1 - sel.c.0;
+        let expected = read_len([1, n_c, 1], rect.width(), rect.height(), info.sample_type.bytes())?;
         if matches!(self, ZviLevel::Planes { .. })
             && (layout == ChannelStorage::Planar || n_c == 1)
             && out.len() == expected
@@ -414,6 +439,9 @@ impl ZviLevel {
     }
 
     /// Paint `[C, Z, Y, X]` planar slabs directly into `data` in parallel bands.
+    ///
+    /// The file's samples are little-endian, and an array's are in the order of
+    /// the machine.
     fn paint_bands(
         &self,
         c: (u32, u32),
@@ -434,7 +462,7 @@ impl ZviLevel {
         let plane_bytes = out_h as usize * out_w as usize * bps;
         let row_bytes = out_w as usize * bps;
         let budget = inner_parallelism();
-        let band = band_rows(out_h as usize, row_bytes, (n_c * n_z) as usize, budget);
+        let band = band_rows(out_h as usize, row_bytes, n_c as usize * n_z as usize, budget);
         let mut bands = Vec::new();
         for (slab, rows) in data.chunks_exact_mut(plane_bytes.max(1)).enumerate() {
             let (ci, zi) = (slab as u32 / n_z, slab as u32 % n_z);
@@ -448,7 +476,11 @@ impl ZviLevel {
             if zero_bands {
                 part.fill(0);
             }
-            self.paint(zz, cc, yy, x, part)
+            self.paint(zz, cc, yy, x, part)?;
+            if cfg!(target_endian = "big") && bps == 2 {
+                part.as_chunks_mut::<2>().0.iter_mut().for_each(|s| s.swap(0, 1));
+            }
+            Ok(())
         })
     }
 
@@ -467,10 +499,10 @@ impl ZviLevel {
         let out_w = x.1 - x.0;
         let (n_t, n_c, n_z) = (t.1 - t.0, c.1 - c.0, z.1 - z.0);
         let bps = info.sample_type.bytes();
-        let plane_bytes = out_h as usize * out_w as usize * bps;
+        let len = read_len([n_t, n_c, n_z], out_w, out_h, bps)?;
         let planes = n_t as usize * n_c as usize * n_z as usize;
         let tiles = info.tiles_under(petunia_core::LevelRect::new(x.0, y.0, x.1, y.1)).saturating_mul(planes);
-        let mut data = petunia_core::array::zeroed_for(planes * plane_bytes, tiles);
+        let mut data = petunia_core::array::zeroed_for(len, tiles);
 
         match self {
             ZviLevel::Static { image, .. } => {
@@ -565,8 +597,11 @@ fn build(cfb: Arc<Cfb>) -> Result<Scan> {
         }
     }
 
-    close_channel_gaps(&mut entries);
-    let (n_z, n_c, n_tiles) = axis_lengths(&entries)?;
+    // The spacing the file states is that of neighbouring Z positions, so a
+    // stack that skips some has no one spacing between its planes.
+    let stack = close_gaps(&mut entries, |e| &mut e.z);
+    let (n_z, n_c) = (stack.count, close_gaps(&mut entries, |e| &mut e.c).count);
+    let n_tiles = tile_count(&entries)?;
 
     // ---- physical scaling ---------------------------------------------
     // Every value is gated on its own unit tag: the mosaic ships a Z spacing
@@ -578,7 +613,7 @@ fn build(cfb: Arc<Cfb>) -> Result<Scan> {
     };
     let mpp_x = micron(tags::MPP_X, tags::UNIT_X);
     let mpp_y = micron(tags::MPP_Y, tags::UNIT_Y);
-    let mpp_z = micron(tags::SPACING_Z, tags::UNIT_Z);
+    let mpp_z = micron(tags::SPACING_Z, tags::UNIT_Z).filter(|_| !stack.gaps);
 
     // ---- placement ------------------------------------------------------
     let mut headers = Vec::with_capacity(entries.len());
@@ -764,35 +799,41 @@ fn build(cfb: Arc<Cfb>) -> Result<Scan> {
     Ok(Scan { series, properties })
 }
 
-/// Number the channels of `entries` from zero, in the order of the positions
-/// the file gives them.
-///
-/// A file whose channel positions skip some then has the channels it holds
-/// and none that is empty. The channel axis is also no longer than the planes
-/// of the file, whatever position a plane states: every channel is described
-/// when the file opens and takes its share of a read.
-fn close_channel_gaps(entries: &mut [PlaneEntry]) {
-    let mut held: Vec<u32> = entries.iter().map(|e| e.c).collect();
-    held.sort_unstable();
-    held.dedup();
-    let place: HashMap<u32, u32> = held.into_iter().zip(0u32..).collect();
-    for e in entries {
-        e.c = place[&e.c];
-    }
+/// The positions the planes of a file hold on one axis.
+struct Held {
+    count: u32,
+    /// Whether some position between the first and the last holds no plane.
+    gaps: bool,
 }
 
-/// The lengths of the Z, channel and tile axes, one more than the largest
-/// position a plane states on each.
+/// Number the positions `at` finds in `entries` from zero, in their order, and
+/// return how many there are.
+///
+/// A file whose positions skip some then has the focal planes and channels it
+/// holds and none that is empty. An axis is also no longer than the planes of
+/// the file, whatever position a plane states, since every channel is described
+/// when the file opens and every plane takes its share of a read.
+fn close_gaps(entries: &mut [PlaneEntry], at: fn(&mut PlaneEntry) -> &mut u32) -> Held {
+    let mut held: Vec<u32> = entries.iter_mut().map(|e| *at(e)).collect();
+    held.sort_unstable();
+    held.dedup();
+    let gaps = held.windows(2).any(|w| w[1] - w[0] > 1);
+    let place: HashMap<u32, u32> = held.into_iter().zip(0u32..).collect();
+    for e in entries {
+        let e = at(e);
+        *e = place[e];
+    }
+    Held { count: place.len() as u32, gaps }
+}
+
+/// The length of the tile axis, one more than the largest index a plane states.
 ///
 /// # Errors
 ///
-/// [`Error::InvalidFormat`] for a position with none after it.
-fn axis_lengths(entries: &[PlaneEntry]) -> Result<(u32, u32, u32)> {
-    let length = |axis: &str, at: fn(&PlaneEntry) -> u32| {
-        let last = entries.iter().map(at).max().unwrap_or(0);
-        last.checked_add(1).ok_or_else(|| Error::InvalidFormat(format!("ZVI: a plane is at {axis} position {last}, past any axis")))
-    };
-    Ok((length("Z", |e| e.z)?, length("channel", |e| e.c)?, length("tile", |e| e.tile)?))
+/// [`Error::InvalidFormat`] for an index with none after it.
+fn tile_count(entries: &[PlaneEntry]) -> Result<u32> {
+    let last = entries.iter().map(|e| e.tile).max().unwrap_or(0);
+    last.checked_add(1).ok_or_else(|| Error::InvalidFormat(format!("ZVI: a plane is at tile {last}, past any mosaic")))
 }
 
 /// The far edge of the planes that start at `at` and are `size` long, each
@@ -893,21 +934,20 @@ mod tests {
 
     /// A file is as many channels as its planes hold, and each channel is
     /// described and takes its share of a read. So the channels are numbered
-    /// from zero in the order of their positions: a file whose positions skip
+    /// from zero in the order of their positions. A file whose positions skip
     /// some opens with the channels it has, and one tag cannot set aside
     /// gigabytes for the channels of a small file.
     #[test]
     fn channels_are_numbered_without_gaps() {
         let lengths = |mut planes: Vec<PlaneEntry>| {
-            close_channel_gaps(&mut planes);
-            (axis_lengths(&planes).unwrap(), planes.iter().map(|e| e.c).collect::<Vec<_>>())
+            let z = close_gaps(&mut planes, |e| &mut e.z).count;
+            let c = close_gaps(&mut planes, |e| &mut e.c).count;
+            ((z, c, tile_count(&planes).unwrap()), planes.iter().map(|e| e.c).collect::<Vec<_>>())
         };
         let dense: Vec<PlaneEntry> = (0..6).map(|i| plane(i / 3, i % 3, 0)).collect();
         assert_eq!(lengths(dense), ((2, 3, 1), vec![0, 1, 2, 0, 1, 2]));
         let mosaic: Vec<PlaneEntry> = (0..6).map(|i| plane(0, i % 2, i / 2)).collect();
         assert_eq!(lengths(mosaic), ((1, 2, 3), vec![0, 1, 0, 1, 0, 1]));
-        // A stack kept from the middle of a longer one still opens.
-        assert_eq!(lengths(vec![plane(7, 0, 0), plane(8, 0, 0)]).0, (9, 1, 1));
         for c in [3, 5, 1_000_000_000, u32::MAX] {
             let gap = vec![plane(0, c, 0), plane(0, 0, 0), plane(0, 1, 0), plane(1, c, 0)];
             assert_eq!(lengths(gap), ((2, 3, 1), vec![2, 0, 1, 2]), "channel {c}");
@@ -915,12 +955,151 @@ mod tests {
         assert_eq!(lengths(vec![plane(0, 7, 0)]), ((1, 1, 1), vec![0]));
     }
 
-    /// A position one short of what an index holds has no axis to be on.
+    /// The bytes of `streams`, each at its path, in a compound file of 512-byte
+    /// sectors.
+    fn compound(streams: &[(String, Vec<u8>)]) -> Vec<u8> {
+        const SECTOR: usize = 512;
+        const NONE: u32 = u32::MAX;
+        const END: u32 = 0xFFFF_FFFE;
+        // The directory holds the root, every storage on a path, and the
+        // streams. An entry names its first child and its next sibling.
+        let mut nodes: Vec<(&str, Option<&[u8]>)> = vec![("", None)];
+        for (path, data) in streams {
+            for (at, _) in path.match_indices('/').skip(1) {
+                if !nodes.iter().any(|n| n.0 == &path[..at]) {
+                    nodes.push((&path[..at], None));
+                }
+            }
+            nodes.push((path, Some(data)));
+        }
+        let parent = |i: usize| nodes[i].0.rsplit_once('/').map(|p| p.0);
+        let after = |from: usize, of: Option<&str>| (from..nodes.len()).find(|&i| parent(i) == of).map_or(NONE, |i| i as u32);
+
+        let dir_sectors = (nodes.len() * 128).div_ceil(SECTOR);
+        let data_sectors: usize = streams.iter().map(|s| s.1.len().div_ceil(SECTOR)).sum();
+        let fat_sectors = (1..).find(|f| f * SECTOR / 4 >= f + dir_sectors + data_sectors).unwrap();
+        let mut fat = vec![0xFFFF_FFFD_u32; fat_sectors];
+        // Adds a chain of `n` sectors to the FAT and returns its first.
+        let mut chain = |n: usize| {
+            let first = fat.len() as u32;
+            fat.extend((1..=n as u32).map(|k| if k == n as u32 { END } else { first + k }));
+            if n == 0 { END } else { first }
+        };
+        let dir_at = chain(dir_sectors);
+        let (mut dir, mut body) = (Vec::new(), Vec::new());
+        for (i, (path, data)) in nodes.iter().enumerate() {
+            let mut e = [0u8; 128];
+            let name: Vec<u8> = path.rsplit('/').next().unwrap().encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+            e[..name.len()].copy_from_slice(&name);
+            e[64..66].copy_from_slice(&(name.len() as u16).to_le_bytes());
+            e[66] = if i == 0 { 5 } else if data.is_some() { 2 } else { 1 };
+            let bytes = data.unwrap_or_default();
+            let next = if i == 0 { NONE } else { after(i + 1, parent(i)) };
+            for (at, v) in [(68, NONE), (72, next), (76, after(1, Some(path))), (116, chain(bytes.len().div_ceil(SECTOR))), (120, bytes.len() as u32)] {
+                e[at..at + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            dir.extend(e);
+            body.extend_from_slice(bytes);
+            body.resize(body.len().next_multiple_of(SECTOR), 0);
+        }
+        dir.resize(dir_sectors * SECTOR, 0);
+        fat.resize(fat_sectors * SECTOR / 4, NONE);
+
+        let mut out = vec![0u8; SECTOR];
+        out[..8].copy_from_slice(&crate::cfb::MAGIC);
+        out[30] = 9;
+        out[32] = 6;
+        let header = [(44, fat_sectors as u32), (48, dir_at), (60, END), (68, END)];
+        let listed = (0..109).map(|i| (76 + 4 * i, if i < fat_sectors { i as u32 } else { NONE }));
+        for (at, v) in header.into_iter().chain(listed) {
+            out[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        out.extend(fat.iter().flat_map(|v| v.to_le_bytes()));
+        out.extend(dir);
+        out.extend(body);
+        out
+    }
+
+    /// A tag table of whole numbers and lengths in microns.
+    fn table(ints: &[(i32, i32)], floats: &[(i32, f64)]) -> Vec<u8> {
+        let int = |v: i32| [&[3, 0], &v.to_le_bytes()[..]].concat();
+        let mut out = [int(0x2000_1000), int((ints.len() + floats.len()) as i32)].concat();
+        for &(id, v) in ints {
+            out.extend([int(v), int(id), int(0)].concat());
+        }
+        for &(id, v) in floats {
+            out.extend([&[5, 0], &v.to_le_bytes()[..]].concat());
+            out.extend([int(id), int(0)].concat());
+        }
+        out
+    }
+
+    /// A ZVI of 4 by 3 pixel planes a quarter of a micron apart, one for each
+    /// `(z, c)` of `planes`, where every sample of plane `i` is `256 * i + 7`.
+    fn made(planes: &[(i32, i32)]) -> petunia_core::Scan {
+        let global = table(&[(tags::WIDTH, 4), (tags::HEIGHT, 3), (tags::UNIT_Z, 76)], &[(tags::SPACING_Z, 0.25)]);
+        let mut streams = vec![("/Image/Tags/Contents".to_string(), global)];
+        for (i, &(z, c)) in planes.iter().enumerate() {
+            let mut plane: Vec<u8> = [0x1000_2000, 4, 3, 1, 2, 4, 16].iter().flat_map(|v: &i32| v.to_le_bytes()).collect();
+            plane.extend([7, i as u8].repeat(12));
+            streams.push((format!("/Image/Item({i})/Contents"), plane));
+            streams.push((format!("/Image/Item({i})/Tags/Contents"), table(&[(tags::INDEX_Z, z), (tags::INDEX_C, c)], &[])));
+        }
+        Scan::from_source(Arc::new(petunia_core::MemSource::new(compound(&streams)))).unwrap().to_scan()
+    }
+
+    /// The first sample of plane `(z, c)`, once every sample is known to be it.
+    fn sample(slide: &petunia_core::Scan, z: u32, c: u32) -> u16 {
+        let sel = petunia_core::Selection { plane: petunia_core::Plane { t: 0, z }, c: (c, c + 1) };
+        let level = slide.default_image().unwrap().backend(0).unwrap();
+        let read = level.decode(petunia_core::LevelRect::new(0, 0, 4, 3), sel, ChannelStorage::Planar).unwrap();
+        let samples: Vec<u16> = read.as_slice().as_chunks::<2>().0.iter().map(|&s| u16::from_ne_bytes(s)).collect();
+        assert_eq!(samples, [samples[0]; 12]);
+        samples[0]
+    }
+
+    /// A stack has the focal planes its file holds, in the order of the
+    /// positions the file gives them. A position without a plane is no empty
+    /// focal plane, and one tag cannot make a stack of three planes a billion
+    /// long. The spacing the file states is that of neighbouring positions, so
+    /// it is left out where planes that are now neighbours are further apart.
     #[test]
-    fn a_position_past_any_axis_is_refused() {
-        assert!(axis_lengths(&[plane(u32::MAX, 0, 0)]).is_err());
-        assert!(axis_lengths(&[plane(0, 0, u32::MAX)]).is_err());
-        assert_eq!(axis_lengths(&[plane(u32::MAX - 1, 0, u32::MAX - 1)]).unwrap(), (u32::MAX, 1, u32::MAX));
+    fn focal_planes_are_numbered_without_gaps() {
+        for (at, spacing) in [
+            ([0, 1, 2], Some(0.25)),
+            ([7, 8, 9], Some(0.25)),
+            ([0, 2, 5], None),
+            ([0, 2, 4], None),
+            ([0, 1, i32::MAX], None),
+        ] {
+            // Two channels, and the file lists the planes from the last to the first.
+            let planes: Vec<(i32, i32)> = at.iter().rev().flat_map(|&z| [(z, 0), (z, 1)]).collect();
+            let slide = made(&planes);
+            let image = slide.default_image().unwrap();
+            assert_eq!((image.axes().z.size, image.axes().c.size), (3, 2), "{at:?}");
+            assert_eq!(image.default_plane().z, 1, "{at:?}");
+            assert_eq!(slide.metadata().mpp_z(), spacing, "{at:?}");
+            for z in 0..3 {
+                for c in 0..2 {
+                    assert_eq!(sample(&slide, z, c), (256 * ((2 - z) * 2 + c) + 7) as u16, "{at:?}: z {z}, channel {c}");
+                }
+            }
+        }
+        // A focal plane that one channel lacks reads as zeros in that channel.
+        let slide = made(&[(0, 0), (0, 1), (4, 1), (6, 0), (6, 1)]);
+        let read = |c| (0..3).map(|z| sample(&slide, z, c)).collect::<Vec<_>>();
+        assert_eq!((read(0), read(1)), (vec![7, 0, 775], vec![263, 519, 1031]));
+        // One focal plane is no stack, wherever the file puts it.
+        let slide = made(&[(3, 0), (3, 1)]);
+        assert!(slide.default_image().unwrap().axes().z.is_absent());
+        assert_eq!((slide.metadata().mpp_z(), sample(&slide, 0, 1)), (None, 263));
+    }
+
+    /// A tile index one short of what an index holds has no mosaic to be in.
+    #[test]
+    fn a_tile_past_any_mosaic_is_refused() {
+        assert!(tile_count(&[plane(0, 0, u32::MAX)]).is_err());
+        assert_eq!(tile_count(&[plane(0, 0, u32::MAX - 1)]).unwrap(), u32::MAX);
     }
 
     /// An image that states no size is as large as its planes reach, and a
@@ -931,6 +1110,22 @@ mod tests {
         assert_eq!(far_edge([(u32::MAX - 100, 100)].into_iter()).unwrap(), u32::MAX);
         assert_eq!(far_edge(std::iter::empty()).unwrap(), 1);
         assert!(far_edge([(0, 100), (u32::MAX, 100)].into_iter()).is_err());
+    }
+
+    /// A read is as many bytes as its samples, and one of more bytes than a
+    /// buffer holds is an error. A product cut to the bits of a count would be
+    /// a short buffer that the rows then run past.
+    #[test]
+    fn a_read_larger_than_a_buffer_is_an_error() {
+        for (planes, w, h, bytes) in [([1, 3, 15], 1388, 1040, 2), ([1, 1, 1], 1 << 16, 1 << 15, 2), ([1, 2, 1], 1 << 16, 1 << 16, 2)] {
+            let samples: u64 = planes.iter().chain([&w, &h]).map(|&n| u64::from(n)).product();
+            let len = usize::try_from(samples * bytes as u64).ok().filter(|&n| isize::try_from(n).is_ok());
+            assert_eq!(read_len(planes, w, h, bytes).ok(), len, "{planes:?} planes of {w} x {h}");
+        }
+        assert_eq!(read_len([1, 2, 0], 5, 5, 2).unwrap(), 0);
+        // 2^64 bytes, and one more channel than 2^63.
+        assert!(read_len([1, 2, 1], 1 << 31, 1 << 31, 2).is_err());
+        assert!(read_len([1, 1, 1], u32::MAX, u32::MAX, 2).is_err());
     }
 
     /// Bands cover the rows, fill the budget where the rows allow, and hold

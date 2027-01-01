@@ -14,15 +14,14 @@
 //! much entropy-coded data each contributes; its body (byte-
 //! aligned) is the concatenated MQ-coded byte streams.
 //!
-//! This module decodes packet headers into a structured
-//! [`PacketHeader`] and tracks the cumulative state each precinct's
-//! code-blocks carry across layers (inclusion tag tree, zero-bit-
-//! plane tag tree, per-block Lblock and coding-pass count).
+//! This module reads what a packet header says of one code-block
+//! ([`read_contribution`]) and tracks the cumulative state a code-block
+//! carries across layers (Lblock, coding-pass count and the segment being
+//! filled). `packet_walk` walks the blocks of a precinct.
 
 x86_v3_items! {
 use crate::bit_reader::BitReader;
 use crate::error::Result;
-use crate::tag_tree::TagTree;
 
 /// Per-code-block state that persists between layers within one precinct.
 ///
@@ -30,14 +29,8 @@ use crate::tag_tree::TagTree;
 /// tracks the sample values the trees emit once a block is first included.
 #[derive(Clone, Debug)]
 pub struct CodeblockLayerState {
-    /// `Some(n)` once the block has been included in a packet; the value is the
-    /// zero-bit-plane count extracted from the tag tree.
-    ///
-    /// `None` means "not yet included".
-    pub first_layer_included: Option<usize>,
-    /// Number of zero bit-planes (from the second tag tree).
-    ///
-    /// Only valid when `first_layer_included.is_some()`.
+    /// Number of zero bit-planes (from the second tag tree), read with the
+    /// first packet that includes the block.
     pub zero_bit_planes: u32,
     /// Per-block Lblock variable (Annex B.10.7), which starts at 3 and grows
     /// monotonically).
@@ -61,7 +54,6 @@ pub struct CodeblockLayerState {
 impl Default for CodeblockLayerState {
     fn default() -> Self {
         Self {
-            first_layer_included: None,
             zero_bit_planes: 0,
             lblock: 3,
             total_passes: 0,
@@ -78,64 +70,16 @@ impl Default for CodeblockLayerState {
 /// several.
 #[derive(Clone, Debug)]
 pub struct SegmentPart {
-    /// How many new coding passes this part contributes (into a
-    /// segment whose MQ / RAW identity is determined by
-    /// `seg_index`).
+    /// How many new coding passes this part contributes.
     pub passes: u32,
     /// Length in bytes of this part's contribution within the
     /// packet body.
     pub byte_length: u32,
-    /// Segment index within the codeblock (0 is the first segment).
-    pub seg_index: u32,
     /// Does this part begin a NEW segment (first chunk of that
     /// segment's bytes, so Tier-1 must re-init the MQ or RAW coder
     /// here)? `false` means it continues a segment started by a
     /// previous packet (more bytes appended, still one MQ stream).
     pub starts_segment: bool,
-    /// `true` if this part is coded with raw byte-aligned bits
-    /// (LAZY bypass), `false` for MQ.
-    pub is_raw: bool,
-}
-
-/// One packet header's contribution for a single code-block.
-#[derive(Clone, Debug)]
-pub struct CodeblockContribution {
-    /// Index of the code-block within its subband (row-major in the
-    /// subband's precinct partition).
-    pub block_index: usize,
-    /// Zero-bit-plane count, carried on the state struct but
-    /// repeated here for callers that want a flat view.
-    pub zero_bit_planes: u32,
-    /// Per-segment byte and pass breakdown, always length 1 for the
-    /// default code-block style, longer only when LAZY / TERMALL
-    /// split passes across multiple MQ / RAW segments.
-    pub parts: Vec<SegmentPart>,
-}
-
-impl CodeblockContribution {
-    /// Total new passes contributed by this packet across all
-    /// segments.
-    pub fn total_new_passes(&self) -> u32 {
-        self.parts.iter().map(|p| p.passes).sum()
-    }
-
-    /// Total byte length contributed by this packet across all
-    /// segments.
-    pub fn total_byte_length(&self) -> u32 {
-        self.parts.iter().map(|p| p.byte_length).sum()
-    }
-}
-
-/// One decoded packet header.
-#[derive(Debug, Default)]
-pub struct PacketHeader {
-    /// Empty packets carry no code-block contributions.
-    ///
-    /// Spec encodes a leading 0-bit to indicate this.
-    pub empty: bool,
-    /// Per-subband (HL, LH, HH for res > 0; LL for res = 0) lists
-    /// of contributions.
-    pub subbands: Vec<Vec<CodeblockContribution>>,
 }
 
 /// Return the `maxpasses` limit for segment index `seg_idx` of a codeblock with
@@ -174,48 +118,16 @@ fn seg_maxpasses(seg_idx: u32, cblksty: u32) -> u32 {
     }
 }
 
-/// `true` when segment `seg_idx` is RAW-coded under the given `cblksty`.
-///
-/// Only LAZY bypass produces RAW segments; TERMALL / default styles are always
-/// MQ.
-fn seg_is_raw(seg_idx: u32, cblksty: u32) -> bool {
-    const LAZY: u32 = 0x01;
-    if cblksty & LAZY == 0 {
-        return false;
-    }
-    // In LAZY mode, odd-indexed segments past seg 0 are RAW
-    // (sigprop + magref). Seg 0 is always MQ.
-    seg_idx > 0 && seg_idx & 1 == 1
-}
-
-/// Decode one included code-block's header contribution directly, updating
-/// `cb` in place and invoking `emit_part` for each decoded [`SegmentPart`].
-#[allow(clippy::too_many_arguments)]
+/// Read the passes a packet adds to a code-block it includes, and their bytes,
+/// from the packet's header. Updates `cb` and hands each decoded
+/// [`SegmentPart`] to `emit_part`.
 #[inline]
-pub(crate) fn decode_block_header_in_place(
+pub(crate) fn read_contribution(
     br: &mut BitReader,
     cb: &mut CodeblockLayerState,
-    inclusion_tree: &mut TagTree,
-    zero_bp_tree: &mut TagTree,
-    bx: u32,
-    by: u32,
-    layer: usize,
     cblksty: u32,
     mut emit_part: impl FnMut(SegmentPart),
 ) -> Result<()> {
-    let was_included = cb.first_layer_included.is_some();
-    let included = if was_included {
-        br.read_bit()? == 1
-    } else {
-        inclusion_tree.decode(br, bx, by, (layer + 1) as u32)?
-    };
-    if !included {
-        return Ok(());
-    }
-    if !was_included {
-        cb.zero_bit_planes = zero_bp_tree.value(br, bx, by)?;
-        cb.first_layer_included = Some(layer);
-    }
     let mut remaining_new = read_pass_count(br)?;
     cb.total_passes += remaining_new;
     if remaining_new == 0 {
@@ -244,143 +156,12 @@ pub(crate) fn decode_block_header_in_place(
         emit_part(SegmentPart {
             passes: taken,
             byte_length,
-            seg_index: cb.cur_seg,
             starts_segment,
-            is_raw: seg_is_raw(cb.cur_seg, cblksty),
         });
         cb.cur_seg_passes += taken;
         remaining_new -= taken;
     }
     Ok(())
-}
-
-/// Decode a packet header starting at the current bit position in `br`.
-///
-/// `subband_blocks` gives the number of code-blocks in each subband (indexed
-/// 0..=2 for HL/LH/HH at res > 0, 0..=0 for LL).
-///
-/// `state[subband][block]` is the persistent per-block state, updated
-/// in-place. `cblksty` comes from COD (or a COC override) and governs LAZY /
-/// TERMALL per-segment byte splitting.
-pub fn decode_packet_header(
-    br: &mut BitReader,
-    state: &mut [Vec<CodeblockLayerState>],
-    inclusion_trees: &mut [TagTree],
-    zero_bp_trees: &mut [TagTree],
-    layer: usize,
-    subband_grid: &[(u32, u32)],
-    cblksty: u32,
-) -> Result<PacketHeader> {
-    let empty_flag = br.read_bit()?;
-    if empty_flag == 0 {
-        br.align_to_byte();
-        return Ok(PacketHeader {
-            empty: true,
-            subbands: Vec::new(),
-        });
-    }
-
-    let mut out = PacketHeader::default();
-    for (sb, &(nx, ny)) in subband_grid.iter().enumerate() {
-        let mut contribs: Vec<CodeblockContribution> = Vec::new();
-        for by in 0..ny {
-            for bx in 0..nx {
-                let bidx = (by * nx + bx) as usize;
-                let cb = &mut state[sb][bidx];
-                let was_included = cb.first_layer_included.is_some();
-
-                let included = if was_included {
-                    // Single bit: is this block included in this
-                    // packet?
-                    br.read_bit()? == 1
-                } else {
-                    inclusion_trees[sb].decode(br, bx, by, (layer + 1) as u32)?
-                };
-
-                if !included {
-                    continue;
-                }
-
-                // Newly-included: decode the zero-bit-plane tag
-                // tree. We interrogate with increasing thresholds
-                // until the tree reports "<= threshold".
-                if !was_included {
-                    let mut z: u32 = 0;
-                    loop {
-                        let got = zero_bp_trees[sb].decode(br, bx, by, z + 1)?;
-                        if got {
-                            break;
-                        }
-                        z += 1;
-                    }
-                    cb.zero_bit_planes = z;
-                    cb.first_layer_included = Some(layer);
-                }
-
-                // Decode coding-pass count for this block within the
-                // current packet (Annex B.10.6). Total across all
-                // segments this packet contributes.
-                let mut remaining_new = read_pass_count(br)?;
-                cb.total_passes += remaining_new;
-
-                // Decode segment byte lengths (Annex B.10.7). For
-                // default style, one (passes, bytes) pair; for LAZY
-                // / TERMALL, we may split across the codeblock's
-                // segments based on per-segment maxpasses.
-                let mut parts: Vec<SegmentPart> = Vec::new();
-                if remaining_new == 0 {
-                    // Pass count of zero - no length to read,
-                    // nothing to append.
-                } else {
-                    // Lblock update precedes the first length-bits
-                    // read of this contribution (Annex B.10.7).
-                    while br.read_bit()? == 1 {
-                        cb.lblock += 1;
-                    }
-                    while remaining_new > 0 {
-                        let mut maxp = seg_maxpasses(cb.cur_seg, cblksty);
-                        // Advance to the next segment if the current
-                        // one was already filled by a previous packet
-                        // (can happen when the prior packet ended
-                        // exactly at the maxpasses boundary).
-                        if cb.cur_seg_passes >= maxp {
-                            cb.cur_seg += 1;
-                            cb.cur_seg_passes = 0;
-                            maxp = seg_maxpasses(cb.cur_seg, cblksty);
-                        }
-                        let can_fit = maxp.saturating_sub(cb.cur_seg_passes);
-                        let taken = remaining_new.min(can_fit);
-                        let nbits = cb.lblock + floor_log2(taken);
-                        // A length of more than 32 bits is no segment of a
-                        // code-block: the header has lost its place.
-                        if nbits > 32 {
-                            return Err(crate::error::DecodeError::OutOfRange(format!("a code-block length field of {nbits} bits")));
-                        }
-                        let byte_length = br.read_bits(nbits as u8)?;
-                        let starts_segment = cb.cur_seg_passes == 0;
-                        parts.push(SegmentPart {
-                            passes: taken,
-                            byte_length,
-                            seg_index: cb.cur_seg,
-                            starts_segment,
-                            is_raw: seg_is_raw(cb.cur_seg, cblksty),
-                        });
-                        cb.cur_seg_passes += taken;
-                        remaining_new -= taken;
-                    }
-                }
-
-                contribs.push(CodeblockContribution {
-                    block_index: bidx,
-                    zero_bit_planes: cb.zero_bit_planes,
-                    parts,
-                });
-            }
-        }
-        out.subbands.push(contribs);
-    }
-    br.align_to_byte();
-    Ok(out)
 }
 
 /// Read the coding-pass count for an included block (Annex B.10.6).
@@ -416,6 +197,149 @@ fn floor_log2(v: u32) -> u32 {
         0
     } else {
         31 - v.leading_zeros()
+    }
+}
+
+/// A packet header read as the standard words it, block by block, which the
+/// reader `packet_walk` has is held to.
+#[cfg(test)]
+pub(crate) mod by_block {
+    use super::*;
+    use crate::tag_tree::TagTree;
+
+    /// One packet header's contribution for a single code-block.
+    #[derive(Debug)]
+    pub(crate) struct CodeblockContribution {
+        /// Index of the code-block within its subband (row-major in the
+        /// subband's precinct partition).
+        pub(crate) block_index: usize,
+        /// Per-segment byte and pass breakdown, always length 1 for the
+        /// default code-block style, longer only when LAZY / TERMALL
+        /// split passes across multiple MQ / RAW segments.
+        pub(crate) parts: Vec<SegmentPart>,
+    }
+
+    /// One decoded packet header.
+    #[derive(Debug, Default)]
+    pub(crate) struct PacketHeader {
+        /// Empty packets carry no code-block contributions.
+        ///
+        /// Spec encodes a leading 0-bit to indicate this.
+        pub(crate) empty: bool,
+        /// Per-subband (HL, LH, HH for res > 0; LL for res = 0) lists
+        /// of contributions.
+        pub(crate) subbands: Vec<Vec<CodeblockContribution>>,
+    }
+
+    /// Decode a packet header starting at the current bit position in `br`.
+    ///
+    /// `subband_grid` gives the code-blocks of each subband across and down
+    /// (HL, LH and HH for res > 0, LL for res = 0).
+    ///
+    /// `state[subband][block]` is the persistent per-block state, updated
+    /// in-place, `None` before a packet includes the block. `cblksty` comes
+    /// from COD (or a COC override) and governs LAZY / TERMALL per-segment
+    /// byte splitting.
+    pub(crate) fn decode_packet_header(
+        br: &mut BitReader,
+        state: &mut [Vec<Option<CodeblockLayerState>>],
+        inclusion_trees: &mut [TagTree],
+        zero_bp_trees: &mut [TagTree],
+        layer: usize,
+        subband_grid: &[(u32, u32)],
+        cblksty: u32,
+    ) -> Result<PacketHeader> {
+        let empty_flag = br.read_bit()?;
+        if empty_flag == 0 {
+            br.align_to_byte();
+            return Ok(PacketHeader { empty: true, subbands: Vec::new() });
+        }
+
+        let mut out = PacketHeader::default();
+        for (sb, &(nx, ny)) in subband_grid.iter().enumerate() {
+            let mut contribs: Vec<CodeblockContribution> = Vec::new();
+            for by in 0..ny {
+                for bx in 0..nx {
+                    let bidx = (by * nx + bx) as usize;
+                    let slot = &mut state[sb][bidx];
+
+                    let included = if slot.is_some() {
+                        // Single bit: is this block included in this
+                        // packet?
+                        br.read_bit()? == 1
+                    } else {
+                        inclusion_trees[sb].decode(br, bx, by, (layer + 1) as u32)?
+                    };
+
+                    if !included {
+                        continue;
+                    }
+
+                    // Newly-included: decode the zero-bit-plane tag
+                    // tree. We interrogate with increasing thresholds
+                    // until the tree reports "<= threshold".
+                    if slot.is_none() {
+                        let mut z: u32 = 0;
+                        loop {
+                            let got = zero_bp_trees[sb].decode(br, bx, by, z + 1)?;
+                            if got {
+                                break;
+                            }
+                            z += 1;
+                        }
+                        *slot = Some(CodeblockLayerState { zero_bit_planes: z, ..CodeblockLayerState::default() });
+                    }
+                    let cb = slot.as_mut().unwrap();
+
+                    // Decode coding-pass count for this block within the
+                    // current packet (Annex B.10.6). Total across all
+                    // segments this packet contributes.
+                    let mut remaining_new = read_pass_count(br)?;
+                    cb.total_passes += remaining_new;
+
+                    // Decode segment byte lengths (Annex B.10.7). For
+                    // default style, one (passes, bytes) pair; for LAZY
+                    // / TERMALL, we may split across the codeblock's
+                    // segments based on per-segment maxpasses.
+                    let mut parts: Vec<SegmentPart> = Vec::new();
+                    // Lblock update precedes the first length-bits
+                    // read of this contribution (Annex B.10.7).
+                    while br.read_bit()? == 1 {
+                        cb.lblock += 1;
+                    }
+                    while remaining_new > 0 {
+                        let mut maxp = seg_maxpasses(cb.cur_seg, cblksty);
+                        // Advance to the next segment if the current
+                        // one was already filled by a previous packet
+                        // (can happen when the prior packet ended
+                        // exactly at the maxpasses boundary).
+                        if cb.cur_seg_passes >= maxp {
+                            cb.cur_seg += 1;
+                            cb.cur_seg_passes = 0;
+                            maxp = seg_maxpasses(cb.cur_seg, cblksty);
+                        }
+                        let can_fit = maxp.saturating_sub(cb.cur_seg_passes);
+                        let taken = remaining_new.min(can_fit);
+                        let nbits = cb.lblock + floor_log2(taken);
+                        // A length of more than 32 bits is no segment of a
+                        // code-block: the header has lost its place.
+                        if nbits > 32 {
+                            return Err(crate::error::DecodeError::OutOfRange(format!("a code-block length field of {nbits} bits")));
+                        }
+                        let byte_length = br.read_bits(nbits as u8)?;
+                        let starts_segment = cb.cur_seg_passes == 0;
+                        parts.push(SegmentPart { passes: taken, byte_length, starts_segment });
+                        cb.cur_seg_passes += taken;
+                        remaining_new -= taken;
+                    }
+
+                    contribs.push(CodeblockContribution { block_index: bidx, parts });
+                }
+            }
+            out.subbands.push(contribs);
+        }
+        br.align_to_byte();
+        Ok(out)
     }
 }
 

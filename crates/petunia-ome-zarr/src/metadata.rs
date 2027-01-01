@@ -200,6 +200,7 @@ pub use crate::model::Axis;
 /// infers them from the array's rank, and 0.6 has three strings in circulation
 /// that name the same model.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum NgffVersion {
     /// 0.1 through 0.4, on Zarr v2, with `.zattrs` and the version inside
     /// each multiscales item.
@@ -446,16 +447,30 @@ fn read_root_attrs(root: &Path) -> Result<Value> {
     // path string then literally contains the scheme (`s3://...`),
     // gets joined with `zarr.json`, and the resulting path doesn't
     // exist. Detect that case and route the user to `open_remote`.
-    let root_str = root.to_string_lossy();
-    if root_str.contains("://") {
-        return Err(Error::InvalidFormat(format!(
-            "{root:?} looks like a URL - use `Scan::open_remote(url)` \
-             (built with `--features remote`) instead of `Scan::open(path)`"
-        )));
+    if names_a_url(&root.to_string_lossy()) {
+        return Err(url_for_a_path(root));
     }
     Err(Error::InvalidFormat(format!(
         "no zarr.json or .zattrs in {root:?}"
     )))
+}
+
+/// Whether the text of a path is a URL's, as in `s3://bucket/a.ome.zarr`.
+///
+/// A drive is one letter and a scheme is more, so `C://slides/a.ome.zarr` is a
+/// path.
+pub(crate) fn names_a_url(path: &str) -> bool {
+    path.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.len() > 1 && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))
+    })
+}
+
+/// The error for a URL given where the path of a local store belongs.
+pub(crate) fn url_for_a_path(root: &Path) -> Error {
+    Error::InvalidFormat(format!(
+        "{root:?} looks like a URL - use `Scan::open_remote(url)` \
+         (built with `--features remote`) instead of `Scan::open(path)`"
+    ))
 }
 
 /// NGFF `image-label` metadata, saying what the integers in a label array

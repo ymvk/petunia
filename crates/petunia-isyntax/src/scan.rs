@@ -47,12 +47,24 @@ pub struct SourceBlocks(Arc<dyn Source>);
 
 impl wsi::Blocks for SourceBlocks {
     fn bytes(&self, offset: u64, len: u64) -> Result<Vec<u8>> {
-        Ok(self.0.range(offset, len as usize)?.into_owned())
+        Ok(self.0.range(offset, addressed(len)?)?.into_owned())
     }
 
     fn with_bytes(&self, offset: u64, len: u64, f: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
-        petunia_core::source::with_range(&*self.0, offset, len as usize, f)
+        petunia_core::source::with_range(&*self.0, offset, addressed(len)?, f)
     }
+}
+
+/// The length of a codeblock of `len` bytes, as the index states it.
+///
+/// # Errors
+///
+/// [`Error::InvalidFormat`] for more bytes than a buffer holds. A length cut
+/// to 32 bits would read as another codeblock's.
+fn addressed(len: u64) -> Result<usize> {
+    isize::try_from(len)
+        .map(isize::unsigned_abs)
+        .map_err(|_| Error::InvalidFormat(format!("iSyntax: a codeblock of {len} bytes")))
 }
 
 /// What every level of one WSI shares, being the block index, the bytes and
@@ -630,10 +642,11 @@ impl LevelBackend for IsyntaxLevel {
             IsyntaxLevel::Wsi { level, geom, order, shared, .. } => {
                 let (w, h) = (x.1 - x.0, y.1 - y.0);
                 let nc = c.1 - c.0;
+                let len = wsi::read_len(w, h, nc)?;
                 // Before the buffer, as the slide's first read parses these:
                 // threads awake for the clearing would only wait through that.
                 let (index, white) = (shared.index()?, shared.white()?);
-                let mut out = petunia_core::array::zeroed_for(w as usize * h as usize * nc as usize, info.tiles_under(rect));
+                let mut out = petunia_core::array::zeroed_for(len, info.tiles_under(rect));
                 wsi::read_region_into(
                     &shared.blocks,
                     &index,
@@ -728,6 +741,19 @@ mod tests {
         assert!(msg.contains("Compressor=Hulsken2"), "{msg}");
         // It must not claim the codec is missing - both compressors decode.
         assert!(msg.contains("block index"), "{msg}");
+    }
+
+    /// The index states a codeblock's length in 64 bits, and one of more
+    /// bytes than the slide holds is an error. Cut to 32 bits it would be the
+    /// four bytes at its start.
+    #[test]
+    fn a_codeblock_past_any_count_is_an_error() {
+        let blocks = SourceBlocks(Arc::new(petunia_core::MemSource::new((0..16).collect::<Vec<u8>>())));
+        assert_eq!(wsi::Blocks::bytes(&blocks, 2, 4).unwrap(), [2, 3, 4, 5]);
+        for len in [15, (1 << 32) + 4, u64::MAX] {
+            assert!(wsi::Blocks::bytes(&blocks, 2, len).is_err(), "{len} bytes");
+            assert!(wsi::Blocks::with_bytes(&blocks, 2, len, &mut |_| Ok(())).is_err(), "{len} bytes");
+        }
     }
 
     /// A slide whose bytes cannot be read while `down` is set.

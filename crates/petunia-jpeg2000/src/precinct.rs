@@ -21,7 +21,7 @@
 //! per-tile state setup.
 
 x86_v3_items! {
-use crate::geometry::{self, ComponentTileBox, Orientation, ResolutionBox};
+use crate::geometry::ResolutionBox;
 
 /// Precinct exponents for one resolution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,16 +126,9 @@ pub fn resolution_precincts(
     }
 }
 
-/// The precinct's extent within a particular band, clipped to the band box.
-///
-/// Returns the inclusive top-left / exclusive bottom-right corner in the band's
-/// coordinate system.
+/// The code-blocks of a band that a precinct holds.
 #[derive(Clone, Copy, Debug)]
 pub struct PrecinctBandExtent {
-    pub x0: u32,
-    pub y0: u32,
-    pub x1: u32,
-    pub y1: u32,
     /// Number of code-blocks in x / y.
     pub cw: u32,
     pub ch: u32,
@@ -145,7 +138,8 @@ pub struct PrecinctBandExtent {
     pub cblk_by_start: u32,
 }
 
-/// Compute the precinct's band-local extent and code-block sub-grid.
+/// The code-block sub-grid of a precinct's extent in a band, clipped to the
+/// band box.
 pub fn precinct_band_extent(
     precincts: ResolutionPrecincts,
     prec_x: u32,
@@ -187,10 +181,6 @@ pub fn precinct_band_extent(
     let cblk_bx_start = first_x - (band_box.trx0 >> precincts.cblk_x_exp);
     let cblk_by_start = first_y - (band_box.try0 >> precincts.cblk_y_exp);
     PrecinctBandExtent {
-        x0,
-        y0,
-        x1,
-        y1,
         cw,
         ch,
         cblk_bx_start,
@@ -268,15 +258,29 @@ pub fn codeblock_size_in_band(
     (real_x1 - real_x0, real_y1 - real_y0)
 }
 
-/// Subband box for (resolution, orientation) in component-tile-local coords.
-///
-/// Thin forward to `geometry::subband_box`.
-pub fn subband_box(
-    ctb: ComponentTileBox,
-    nl: u32,
-    r: u32,
-    o: Orientation,
-) -> ResolutionBox {
-    geometry::subband_box(ctb, nl, r, o)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A band of 132 by 100 samples in code-blocks of 64 by 64.
+    const BAND: ResolutionBox = ResolutionBox { trx0: 0, try0: 0, trx1: 132, try1: 100 };
+
+    #[test]
+    fn codeblock_grid_covers_subband() {
+        // 132 / 64 = 2.06 and 100 / 64 = 1.56.
+        assert_eq!(band_codeblock_grid(BAND, 6, 6), (3, 2));
+    }
+
+    #[test]
+    fn codeblock_size_edges() {
+        // Inner block: full size.
+        assert_eq!(codeblock_size_in_band(BAND, 6, 6, 0, 0), (64, 64));
+        assert_eq!(codeblock_size_in_band(BAND, 6, 6, 1, 0), (64, 64));
+        // Right edge: 132 - 128 = 4 wide.
+        assert_eq!(codeblock_size_in_band(BAND, 6, 6, 2, 0), (4, 64));
+        // Bottom edge: 100 - 64 = 36 high.
+        assert_eq!(codeblock_size_in_band(BAND, 6, 6, 0, 1), (64, 36));
+        assert_eq!(codeblock_size_in_band(BAND, 6, 6, 2, 1), (4, 36));
+    }
 }
 }

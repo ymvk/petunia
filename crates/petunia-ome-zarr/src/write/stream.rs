@@ -49,8 +49,8 @@ use super::{
 ///
 /// Given `(level, t, c, z, y, x)` half-open ranges, it returns the planar `(t,
 /// c, z, y, x)`-order bytes for exactly that region (`len` = product of the
-/// axis extents x `sample_type.bytes()`). Called concurrently from worker
-/// threads, so it must be `Sync`.
+/// axis extents x `sample_type.bytes()`), its samples in the order of the
+/// machine. Called concurrently from worker threads, so it must be `Sync`.
 ///
 /// A `Volume` produced by `Level::read` already *is* this layout, so a source
 /// backed by the reader API just returns `volume.data`.
@@ -425,7 +425,8 @@ pub(crate) fn downsample_prev_region(
     let ranges = collapsed_ranges(prev_ax, t, c, z, sy, sx);
     let start: Vec<u64> = ranges.iter().map(|r| r.start).collect();
     let size: Vec<u64> = ranges.iter().map(|r| r.end - r.start).collect();
-    let raw = prev.reader().read(&start, &size, 1)?;
+    let mut raw = prev.reader().read(&start, &size, 1)?;
+    petunia_kernels::swap::little_endian(&mut raw, sample_type.bytes());
 
     // Downsample each (t, c, z) plane of the retrieved planar box
     // independently. The buffer is planar in that order, so the plane count is
@@ -539,7 +540,8 @@ where
             }
         }
 
-        let bytes = produce(level, t_r, c_r, z_r, y_r, x_r)?;
+        let mut bytes = produce(level, t_r, c_r, z_r, y_r, x_r)?;
+        petunia_kernels::swap::little_endian(&mut bytes, array.meta().element_size());
         array.write_region(&starts, &lens, &bytes, 1)
     };
 

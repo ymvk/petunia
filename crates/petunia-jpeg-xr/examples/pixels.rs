@@ -19,7 +19,7 @@
 //! cargo run -p petunia-jpeg-xr --example pixels -- file.jxr [more.jxr ...]
 //! ```
 
-use petunia_jpeg_xr::reconstruct::Samples;
+use petunia_jpeg_xr::Samples;
 
 fn main() {
     let paths: Vec<String> = std::env::args().skip(1).collect();

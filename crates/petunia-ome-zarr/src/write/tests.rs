@@ -197,3 +197,43 @@ fn a_semantic_finding_fails_the_write() {
     assert!(err.to_string().contains("the root group does not validate"), "{err}");
     assert!(err.to_string().contains("transform-length-matches-axes"), "{err}");
 }
+
+#[test]
+fn an_inner_chunk_of_a_usual_size_is_as_it_was_asked_for() {
+    let fit = |asked: &[u64], sample_type| super::array::array_inner_chunk(asked.to_vec(), &[3, 60, 40], sample_type);
+    // 8192 x 8192 x 4 bytes is the bound itself.
+    for asked in [[1, 256, 256], [1, 4096, 4096], [1, 8192, 8192], [4, 8192, 8192]] {
+        assert_eq!(fit(&asked, SampleType::U8), asked);
+    }
+    assert_eq!(fit(&[1, 8192, 8192], SampleType::F32), [1, 8192, 8192]);
+    assert_eq!(fit(&[1, 8193, 8192], SampleType::F32), [1, 60, 40]);
+    assert_eq!(fit(&[4, 30, u64::MAX], SampleType::U8), [3, 30, 40]);
+}
+
+/// An inner chunk far larger than an array is cut to it, so that a write takes
+/// the memory of the array and not of the size asked for, and the array reads
+/// back as it was.
+#[test]
+fn an_inner_chunk_far_larger_than_the_array_is_cut_to_it() {
+    let dir = std::env::temp_dir().join(format!("petunia-inner-cut-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (w, h) = (40u32, 60u32);
+    let pixels: Vec<u8> = (0..w * h * 3).map(|i| (i * 7 + i / 5) as u8).collect();
+    let image = Array::from_raw(pixels, [1, 1, h, w, 3], petunia_core::ChannelStorage::Interleaved, SampleType::U8).unwrap();
+    for side in [20_000, 100_000, u64::from(u32::MAX)] {
+        let store = dir.join(format!("{side}.ome.zarr"));
+        let shape = Some(vec![side, side]);
+        let opts = EncodeOptions { chunk_shape: shape.clone(), inner_chunk_shape: shape, ..Default::default() };
+        write_ome_zarr(&store, &image, &opts, &MultiscaleOptions::pyramid(2)).unwrap();
+        for (level, want) in [("0", [1, 60, 40]), ("1", [1, 30, 20])] {
+            let meta = std::fs::read_to_string(store.join(level).join("zarr.json")).unwrap();
+            let meta: serde_json::Value = serde_json::from_str(&meta).unwrap();
+            assert_eq!(meta["chunk_grid"]["configuration"]["chunk_shape"], serde_json::json!(want), "{side}");
+            assert_eq!(meta["codecs"][0]["configuration"]["chunk_shape"], serde_json::json!(want), "{side}");
+        }
+        let back = crate::Scan::open(&store).unwrap().to_scan();
+        let got = back.default_image().unwrap().read(petunia_core::Region::all().level(0).interleaved()).unwrap();
+        assert!(got.as_slice() == image.as_slice(), "{side}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

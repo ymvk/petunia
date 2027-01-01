@@ -100,7 +100,8 @@ fn decode_tile_as(bytes: &[u8], wide: bool, ycc: bool, width: u32, height: u32) 
         other => Error::InvalidFormat(format!("jpeg2000 decode failed: {other}")),
     };
     let (got, tile) = if wide {
-        let t = petunia_jpeg2000::with_threads(threads, || petunia_jpeg2000::decode_tile_u16(bytes)).map_err(failed)?;
+        let mut t = petunia_jpeg2000::with_threads(threads, || petunia_jpeg2000::decode_tile_u16(bytes)).map_err(failed)?;
+        petunia_kernels::swap::little_endian(&mut t.data, 2);
         ((t.width, t.height), Tile { data: t.data, components: t.components, mct_applied: t.mct_applied })
     } else {
         let decode = if ycc { petunia_jpeg2000::decode_tile_u8_ycc } else { petunia_jpeg2000::decode_tile_u8 };
@@ -168,6 +169,17 @@ mod tests {
                 assert!(e.contains("jpeg2000 tile 64x64 doesn't match declared 16x16"), "{what}: {e}");
             }
         }
+    }
+
+    /// Samples of 16 bits are numbers of the machine, whatever its byte order.
+    /// Those of a blank 12-bit tile are half the range.
+    #[test]
+    fn wide_samples_are_in_the_order_of_the_machine() {
+        let mut headers = headers(16, 1, &[]);
+        let depth = headers.windows(4).position(|w| w == [1, 7, 1, 1]).expect("the component") + 1;
+        headers[depth] = 11;
+        let tile = decode_tile(&grey(headers), true, 16, 16).unwrap();
+        assert_eq!(tile.data.as_chunks::<2>().0.iter().map(|s| u16::from_ne_bytes(*s)).collect::<Vec<_>>(), [2048; 256]);
     }
 
     /// A JP2 file's size is its first component's, as the decoder gives it.

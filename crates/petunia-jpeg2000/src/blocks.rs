@@ -20,7 +20,7 @@ use crate::ebcot::{self, Subband};
 use crate::error::{DecodeError, Result};
 use crate::geometry::{Orientation, ResolutionBox};
 use crate::image::t1_threads;
-use crate::packet_walk::{BandState, ComponentState, ResolutionState};
+use crate::packet_walk::{BandState, BlockEntry, ComponentState, ResolutionState};
 use crate::precinct;
 use crate::synthesis::level_shape;
 
@@ -60,7 +60,7 @@ pub(crate) fn lazy_levels<'b>(
     // Each resolution's bands, by orientation, as lazy bands.
     let mut by_res: Vec<Vec<(Orientation, dwt::Band<'b>)>> = Vec::with_capacity(resolutions.len());
     for (r, res) in resolutions.into_iter().enumerate() {
-        let ResolutionState { bands, cblk_x_exp, cblk_y_exp, cblksty, .. } = res;
+        let ResolutionState { bands, prec, cblksty, .. } = res;
         let mut lazy = Vec::with_capacity(bands.len());
         for (b, state) in bands.into_iter().enumerate() {
             let p = plan.iter().find(|p| (p.c_idx, p.r, p.b) == (c_idx, r, b))?;
@@ -69,8 +69,8 @@ pub(crate) fn lazy_levels<'b>(
                 narrow: p.sb_mb <= 15,
                 subband: ebcot_subband(orientation),
                 state,
-                cbw_exp: cblk_x_exp,
-                cbh_exp: cblk_y_exp,
+                cbw_exp: prec.cblk_x_exp,
+                cbh_exp: prec.cblk_y_exp,
                 sb_mb: p.sb_mb,
                 roishift: p.roishift,
                 reversible: p.reversible,
@@ -402,6 +402,9 @@ impl Stripe {
 /// The transmitted code-blocks of `band`, as `(block index, bx, by)`.
 fn band_blocks(band: &BandState, cbw_exp: u32, cbh_exp: u32) -> Vec<(usize, u32, u32)> {
     let mut blocks = Vec::new();
+    if band.is_blank() {
+        return blocks;
+    }
     for by in 0..band.nby_total {
         for bx in 0..band.nbx_total {
             let bidx = (by * band.nbx_total + bx) as usize;
@@ -462,8 +465,8 @@ pub(crate) fn decode_tile_blocks(
             let state = &res.bands[p.b];
             Band {
                 state,
-                cbw_exp: res.cblk_x_exp,
-                cbh_exp: res.cblk_y_exp,
+                cbw_exp: res.prec.cblk_x_exp,
+                cbh_exp: res.prec.cblk_y_exp,
                 sb_mb: p.sb_mb,
                 roishift: p.roishift,
                 reversible: p.reversible,
@@ -723,11 +726,10 @@ fn decode_one_block_into_band(
         ));
     }
 
-    let state = &band.blocks[bidx].state;
+    let BlockEntry { state, segs: seg_list } = band.block(bidx);
     let (block_w, block_h) =
         precinct::codeblock_size_in_band(band.sb_box, cbw_exp, cbh_exp, bx, by);
     let block_mb = subband_mb.saturating_sub(state.zero_bit_planes);
-    let seg_list = &band.blocks[bidx].segs;
 
     merge_scratch.clear();
     let mut merge_ranges: smallvec::SmallVec<[(usize, usize); 4]> = smallvec::SmallVec::new();
@@ -756,7 +758,6 @@ fn decode_one_block_into_band(
         segs.push(ebcot::SegmentIn {
             bytes,
             passes: info.passes,
-            is_raw: info.is_raw,
         });
     }
     let (bx0, by0) =
@@ -823,7 +824,7 @@ fn ht_pair_block<'a>(
     body: &'a [u8],
     top: usize,
 ) -> Option<crate::ht_cleanup::PairBlock<'a>> {
-    let segs = &band.blocks[bidx].segs;
+    let BlockEntry { state, segs } = band.block(bidx);
     let passes: u32 = segs.iter().map(|s| s.passes).sum();
     if cblksty & 0xC0 != 0x40 || roishift != 0 || passes >= 2 || segs.iter().any(|s| s.parts.len() > 1) {
         return None;
@@ -835,7 +836,7 @@ fn ht_pair_block<'a>(
     }
     let (w, h) = precinct::codeblock_size_in_band(band.sb_box, cbw_exp, cbh_exp, bx, by);
     let (bx0, by0) = precinct::codeblock_origin_in_band(band.sb_box, cbw_exp, cbh_exp, bx, by);
-    let p_shift = subband_mb.saturating_sub(band.blocks[bidx].state.zero_bit_planes).saturating_sub(1);
+    let p_shift = subband_mb.saturating_sub(state.zero_bit_planes).saturating_sub(1);
     let (bx0, by0, w, h) = (bx0 as usize, by0 as usize - top, w as usize, h as usize);
     Some(crate::ht_cleanup::PairBlock { dcup, p_shift, bx0, by0, w, h })
 }
@@ -861,11 +862,10 @@ fn decode_one_block(
     merge_scratch: &mut Vec<u8>,
     scratch: &mut ebcot::TileScratch,
 ) -> Result<Vec<i32>> {
-    let state = &band.blocks[bidx].state;
+    let BlockEntry { state, segs: seg_list } = band.block(bidx);
     let (block_w, block_h) =
         precinct::codeblock_size_in_band(band.sb_box, cbw_exp, cbh_exp, bx, by);
     let block_mb = subband_mb.saturating_sub(state.zero_bit_planes);
-    let seg_list = &band.blocks[bidx].segs;
 
     // Build segment slices over `body`. Single-part segments (the common case)
     // reference the body bytes directly with zero copy. Multi-part segments -
@@ -898,7 +898,6 @@ fn decode_one_block(
         segs.push(ebcot::SegmentIn {
             bytes,
             passes: info.passes,
-            is_raw: info.is_raw,
         });
     }
     // HT-mixed tile-component (code-block-style bits 6 and 7 both set): each

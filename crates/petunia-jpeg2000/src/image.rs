@@ -99,8 +99,8 @@ pub struct TileU8 {
 /// codestream's bit depth exceeds 8, and collapsing those to u8 erases the
 /// dynamic range that makes the data scientifically useful.
 ///
-/// Native-endian little-endian encoding so consumers can reinterpret as
-/// `&[u16]` without a byte-swap on x86 / ARM.
+/// The bytes are little-endian on every machine, so consumers can reinterpret
+/// them as `&[u16]` without a byte-swap on x86 / ARM.
 #[derive(Debug, Clone)]
 pub struct TileU16 {
     pub width: u32,

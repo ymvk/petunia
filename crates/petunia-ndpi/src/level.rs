@@ -20,6 +20,7 @@
 //! level, and for the width from the index, since the table holds the same
 //! number of intervals for every MCU row.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use petunia_core::cache::OnceValue;
@@ -101,6 +102,36 @@ impl petunia_codec::jpeg::Segments for Starts<'_> {
 /// How many times the bytes a band's runs need its whole span may be for one
 /// read of the span to replace a read per run.
 const SPAN_RATIO: u64 = 4;
+
+/// The bytes of `h` rows of `w` pixels of `bpp` bytes.
+///
+/// # Errors
+///
+/// [`Error::InvalidOperation`] for more bytes than a buffer holds, which on a
+/// 32-bit target is an image of 2 GiB.
+fn image_len(w: u32, h: u32, bpp: usize) -> Result<usize> {
+    (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|n| n.checked_mul(bpp))
+        .filter(|&n| isize::try_from(n).is_ok())
+        .ok_or_else(|| Error::InvalidOperation {
+            operation: "read",
+            reason: format!("{w} x {h} pixels of {bpp} bytes are more bytes than a buffer holds"),
+        })
+}
+
+/// `n` bytes of a strip as the length of a buffer to read them into.
+///
+/// # Errors
+///
+/// [`Error::InvalidOperation`] for more bytes than a buffer holds. A strip can
+/// be gigabytes, which on a 32-bit target only its bands fit.
+fn addressed(n: u64) -> Result<usize> {
+    isize::try_from(n).map(isize::unsigned_abs).map_err(|_| Error::InvalidOperation {
+        operation: "read",
+        reason: format!("{n} bytes of an ndpi strip are more than a buffer holds"),
+    })
+}
 
 /// The most restart intervals a row of MCUs holds for a window's rows of the
 /// table to be read whole in one call, however few of each row's entries the
@@ -219,8 +250,9 @@ impl Level {
         }
         // The headers sit at the front of the strip, so they parse from a
         // prefix grown until it holds them, which over a source that copies
-        // reads kilobytes of a strip that can be gigabytes.
-        let len = self.strip_byte_count as usize;
+        // reads kilobytes of a strip that can be gigabytes, and more of them
+        // than a count of 32 bits holds.
+        let len = usize::try_from(self.strip_byte_count).unwrap_or(usize::MAX);
         let mut n = len.min(4 << 10);
         let parsed = loop {
             match jpeg::parse(&self.source.range(self.strip_offset, n)?) {
@@ -278,7 +310,7 @@ impl Level {
             return self.decode_full_strip();
         }
         let bands = geometry.as_ref().map_or(1, |g| out_h.div_ceil(g.mcu_h * g.info.band_least(0).max(1)));
-        let mut out = petunia_core::array::zeroed_for(out_w as usize * out_h as usize * st.bytes() * n_ch as usize, bands as usize);
+        let mut out = petunia_core::array::zeroed_for(image_len(out_w, out_h, st.bytes() * n_ch as usize)?, bands as usize);
         self.paste_region(geometry.as_ref(), y0, y1, x0, x1, &mut out)?;
         Array::from_raw(out, [1, 1, out_h, out_w, n_ch], ChannelStorage::Interleaved, st)
     }
@@ -321,8 +353,7 @@ impl Level {
             if self.compression == tags::COMP_JPEG && bpp == 3 {
                 // The strip decodes straight into the region, no MCU row
                 // below it and only the blocks it covers.
-                let strip = self.source.range(self.strip_offset, self.strip_byte_count as usize)?;
-                return decode_rect(&strip, job.src, dst);
+                return decode_rect(&self.strip()?, job.src, dst);
             }
             let img = self.decode_full_strip()?;
             copy_rect(img.as_slice(), img.width() as usize * bpp, job.src, bpp, dst);
@@ -438,7 +469,7 @@ impl Level {
         let (w, h) = (self.info.width, self.info.height);
         let (rw, rh) = (w.div_ceil(1 << shift), h.div_ceil(1 << shift));
         let Some(geometry) = self.partial_geometry()? else {
-            let strip = self.source.range(self.strip_offset, self.strip_byte_count as usize)?;
+            let strip = self.strip()?;
             let rgb = petunia_codec::jpeg::Channels::Rgb;
             let img = petunia_codec::jpeg::Jpeg::new(&strip, rgb, JPEG_DIM_LIMIT).reduced(shift).decode()?;
             if (img.width(), img.height()) != (rw, rh) {
@@ -455,7 +486,7 @@ impl Level {
         // are multiples of 8. Otherwise the level is one band.
         let mcu_h = geometry.mcu_h;
         let step = if mcu_h % (1 << shift) == 0 { mcu_h >> shift } else { rh };
-        let mut out = vec![0u8; rw as usize * rh as usize * 3];
+        let mut out = vec![0u8; image_len(rw, rh, 3)?];
         // The least band is counted in MCU rows, as the steps are unless
         // the level is one band.
         schedule::run_bands(Canvas::new(&mut out, rw, rh, 3)?, 0, step, geometry.info.band_least(shift), |rows, dst| {
@@ -486,8 +517,7 @@ impl Level {
     /// allocates none per tile.
     fn with_band<R>(&self, g: &Geometry<'_>, at: LevelRect, shift: u32, f: impl FnOnce(&[u8], &Starts<'_>) -> Result<R>) -> Result<R> {
         if self.source.as_contiguous().is_some() {
-            let strip = self.source.range(self.strip_offset, self.strip_byte_count as usize)?;
-            return f(&strip, &Starts::Level(g.mcu_starts));
+            return f(&self.strip()?, &Starts::Level(g.mcu_starts));
         }
         with_scratch(|bytes| {
             let starts = self.gather_band(g, at, g.info.band_context(shift), bytes)?;
@@ -523,7 +553,7 @@ impl Level {
         match self.head.get() {
             Some(head) if head.len() as u64 == first => bytes.extend_from_slice(head),
             _ => {
-                let head = self.source.range(self.strip_offset, first as usize)?.into_owned();
+                let head = self.source.range(self.strip_offset, addressed(first)?)?.into_owned();
                 bytes.extend_from_slice(&head);
                 self.head.get_or_init(|| head);
             }
@@ -562,7 +592,7 @@ impl Level {
         let (lo, hi) = (rows[0][0], rows[n_rows - 1][n_cols]);
         if ordered && hi <= self.strip_byte_count && hi - lo <= SPAN_RATIO * need {
             let base = bytes.len() as u64;
-            self.source.read_append(self.strip_offset + lo, (hi - lo) as usize, bytes)?;
+            self.source.read_append(self.strip_offset + lo, addressed(hi - lo)?, bytes)?;
             table.extend(rows.iter().flat_map(|v| v[..n_cols].iter().map(|&s| base + (s - lo))));
             let window = Window { count: starts.len(), rpr, rows: row0..row1, cols: col0..col1, starts: table };
             return Ok(Starts::Window(window));
@@ -586,7 +616,7 @@ impl Level {
                 )));
             }
             let base = bytes.len() as u64;
-            self.source.read_append(self.strip_offset + lo, (hi - lo) as usize, bytes)?;
+            self.source.read_append(self.strip_offset + lo, addressed(hi - lo)?, bytes)?;
             for row in &rows[r..=last] {
                 table.extend(row[..n_cols].iter().map(|&s| base + (s - lo)));
             }
@@ -596,16 +626,19 @@ impl Level {
         Ok(Starts::Window(window))
     }
 
+    /// The strip's bytes, all of them.
+    fn strip(&self) -> Result<Cow<'_, [u8]>> {
+        self.source.range(self.strip_offset, addressed(self.strip_byte_count)?)
+    }
+
     fn decode_full_strip(&self) -> Result<Array> {
-        let bytes = self
-            .source
-            .range(self.strip_offset, self.strip_byte_count as usize)?;
+        let bytes = self.strip()?;
         let bytes: &[u8] = &bytes;
         match self.compression {
             tags::COMP_JPEG => decode_jpeg(bytes),
             tags::COMP_NONE => {
                 let bpp = self.info.sample_type.bytes() * self.info.axes.c.size as usize;
-                let expected = self.info.width as usize * self.info.height as usize * bpp;
+                let expected = image_len(self.info.width, self.info.height, bpp)?;
                 if bytes.len() != expected {
                     return Err(Error::InvalidFormat(format!(
                         "uncompressed strip size {} != expected {expected}",
@@ -719,7 +752,6 @@ fn covers(w: u32, h: u32, at: LevelRect) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::borrow::Cow;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use petunia_core::source::OffsetTable;
@@ -812,6 +844,94 @@ mod tests {
             assert_eq!(reading.1.load(Ordering::Relaxed), 0, "{first}: a read before the refusal");
             assert!(level.head.get().is_none());
         }
+    }
+
+    /// An image is as many bytes as its pixels, and one of more bytes than a
+    /// buffer holds is an error, as is a run of a strip. A product or a length
+    /// cut to the bits of a count would be a short buffer.
+    #[test]
+    fn an_image_larger_than_a_buffer_is_an_error() {
+        let fits = |n: u64| isize::try_from(n).ok().map(isize::unsigned_abs);
+        for (w, h, bpp) in [(1000, 700, 3), (0, 9, 3), (1 << 16, 1 << 15, 1), (1 << 16, 1 << 16, 3), (103_680, 51_968, 3)] {
+            let bytes = u64::from(w) * u64::from(h) * bpp as u64;
+            assert_eq!(image_len(w, h, bpp).ok(), fits(bytes), "{w} x {h} pixels of {bpp} bytes");
+        }
+        // 2^64 bytes, which 64 bits wrap to none, and the largest there is.
+        assert!(image_len(1 << 31, 1 << 31, 4).is_err());
+        assert!(image_len(u32::MAX, u32::MAX, 6).is_err());
+        for n in [0, 4096, (1 << 31) + 1, (1 << 32) + 100] {
+            assert_eq!(addressed(n).ok(), fits(n), "{n} bytes");
+        }
+        assert!(addressed(u64::MAX).is_err());
+    }
+
+    /// A strip can be longer than a `usize` counts, and its headers are still
+    /// found in its first bytes. The length cut to 32 bits would end the
+    /// search 40 bytes into them.
+    #[test]
+    fn a_strip_past_four_gib_gives_its_headers() {
+        struct Long(Vec<u8>);
+        impl Source for Long {
+            fn len(&self) -> u64 {
+                1 << 33
+            }
+            fn range(&self, offset: u64, len: usize) -> Result<Cow<'_, [u8]>> {
+                let at = |i: u64| self.0.get(usize::try_from(i).unwrap_or(usize::MAX)).copied().unwrap_or(0);
+                Ok((offset..offset + len as u64).map(at).collect())
+            }
+        }
+        let segment = |marker: u8, body: &[u8]| [&[0xFF, marker], &(body.len() as u16 + 2).to_be_bytes()[..], body].concat();
+        let (mut quant, mut code) = (vec![1u8; 65], vec![0u8; 18]);
+        quant[0] = 0;
+        code[1] = 1;
+        let jpeg = [
+            vec![0xFF, 0xD8],
+            segment(0xDB, &quant),
+            segment(0xC0, &[8, 0, 8, 0, 16, 3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0]),
+            segment(0xC4, &code),
+            segment(0xDD, &[0, 1]),
+            segment(0xDA, &[3, 1, 0, 2, 0, 3, 0, 0, 63, 0]),
+        ]
+        .concat();
+        let (mut level, _) = level(vec![0u8; 64], (1 << 32) + 40, 0, 2, 16, frame(16, 8, 1, 1));
+        level.source = Arc::new(Long(jpeg));
+        level.jpeg_info = OnceValue::new();
+        let info = level.jpeg_info().unwrap().expect("a JPEG level");
+        assert_eq!((info.width, info.height, info.restart_interval), (16, 8, 1));
+    }
+
+    /// The samples of an uncompressed strip are little-endian, as the file is,
+    /// and an array's are in the order of the machine, whichever way the strip
+    /// is read. Samples of one byte have no order.
+    #[test]
+    fn uncompressed_samples_are_in_the_order_of_the_machine() {
+        let (w, h) = (5u32, 3u32);
+        let raw = |sample_type, channels: u32, strip: Vec<u8>| {
+            let (mut level, _) = level(vec![0u8; 64], strip.len() as u64, 0, 2, w, frame(8, 8, 1, 1));
+            level.source = Arc::new(Reading(strip, AtomicUsize::new(0)));
+            level.compression = tags::COMP_NONE;
+            level.mcu_starts = None;
+            level.info.height = h;
+            level.info.sample_type = sample_type;
+            level.info.axes.c = AxisExtent::of(channels);
+            level
+        };
+        let samples: Vec<u16> = (0..(w * h) as u16).map(|i| 0x0100 * i + 0x37).collect();
+        let wide = raw(SampleType::U16, 1, samples.iter().flat_map(|s| s.to_le_bytes()).collect());
+        let read = |bytes: &[u8]| -> Vec<u16> { bytes.as_chunks::<2>().0.iter().map(|&s| u16::from_ne_bytes(s)).collect() };
+        assert_eq!(read(wide.decode_tile(0, 0).unwrap().as_slice()), samples);
+        // Columns 1 to 4 of rows 1 to 3, as an array and into a buffer.
+        let part: Vec<u16> = (1..3).flat_map(|y| (1..4).map(move |x| y * 5 + x)).map(|i: usize| samples[i]).collect();
+        assert_eq!(read(wide.decode_region(1, 3, 1, 4).unwrap().as_slice()), part);
+        let sel = Selection { plane: petunia_core::Plane::default(), c: (0, 1) };
+        for layout in [ChannelStorage::Interleaved, ChannelStorage::Planar] {
+            let mut out = vec![0u8; 2 * part.len()];
+            wide.decode_into(LevelRect::new(1, 1, 4, 3), sel, layout, &mut out).unwrap();
+            assert_eq!(read(&out), part, "{layout:?}");
+        }
+        let bytes: Vec<u8> = (0..(w * h * 3) as u8).collect();
+        let rgb = raw(SampleType::U8, 3, bytes.clone());
+        assert_eq!(rgb.decode_tile(0, 0).unwrap().as_slice(), bytes);
     }
 
     /// A frame header that records no width leaves it to the intervals: as

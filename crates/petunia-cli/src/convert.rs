@@ -10,7 +10,7 @@
 //! common knobs surfaced as flags. Every interesting code path lives in the
 //! library, and this module is the argument surface plus a thin runner.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use clap::ValueEnum;
 use petunia::convert::{
@@ -95,7 +95,8 @@ pub struct ConvertArgs {
     /// Outer chunk shape `WxH`, or the tile size of an OME-TIFF.
     ///
     /// Each chunk holds one channel, focal plane and timepoint. Default lets
-    /// the writer pick `512x512`.
+    /// the writer pick `512x512`. A chunk larger than the image is cut to it,
+    /// as is an OME-TIFF tile over 256 MiB.
     #[arg(long, value_parser = parse_chunk_shape)]
     chunk: Option<ChunkShape>,
     /// Sharding inner-chunk shape `WxH`.
@@ -381,24 +382,23 @@ fn parse_chunk_shape(s: &str) -> Result<ChunkShape, String> {
 /// Split a `--labels` argument into its path and its group name.
 ///
 /// `PATH:NAME` names the group; a bare `PATH` takes the file's stem, so
-/// `--labels nuclei.tif` writes `labels/nuclei`. A Windows drive letter is
-/// what makes this a `rsplit` on a colon that must also be followed by a
-/// non-empty name, since `C:\masks\nuclei.tif` has a colon and no name
-/// after it.
-fn split_label_arg(arg: &str) -> (&str, String) {
+/// `--labels nuclei.tif` writes `labels/nuclei`. A colon that a path follows
+/// splits nothing, as in `C:\masks\nuclei.tif`. Where the system has `drives`,
+/// as Windows does, neither does the colon after one letter at the start, so
+/// `C:nuclei.tif` is a path there.
+fn split_label_arg(arg: &str, drives: bool) -> (&str, String) {
     if let Some((path, name)) = arg.rsplit_once(':')
         && !name.is_empty()
         && !name.contains(['/', '\\'])
         && !path.is_empty()
+        && !(drives && matches!(path.as_bytes(), [letter] if letter.is_ascii_alphabetic()))
     {
         return (path, name.to_string());
     }
-    let stem = Path::new(arg)
-        .file_name()
-        .map(|s| s.to_string_lossy())
-        .map(|s| s.split('.').next().unwrap_or("label").to_string())
-        .unwrap_or_else(|| "label".to_string());
-    (arg, stem)
+    let file = arg.trim_end_matches(|c| c == '/' || (drives && c == '\\'));
+    let file = file.rsplit(|c| c == '/' || (drives && matches!(c, '\\' | ':'))).next().unwrap_or(file);
+    let stem = file.split('.').next().filter(|_| !matches!(file, "" | "." | "..")).unwrap_or("label");
+    (arg, stem.to_string())
 }
 
 /// Open each `--labels` argument as a mask, ready for the writer.
@@ -410,7 +410,7 @@ fn split_label_arg(arg: &str) -> (&str, String) {
 fn open_label_masks(args: &[String]) -> Result<Vec<LabelSpec>, Box<dyn std::error::Error>> {
     args.iter()
         .map(|arg| {
-            let (path, name) = split_label_arg(arg);
+            let (path, name) = split_label_arg(arg, cfg!(windows));
             let source = crate::input::open_input_scan(path)
                 .map_err(|e| format!("--labels {arg}: {e}"))?;
             Ok(LabelSpec {
@@ -584,6 +584,30 @@ pub fn run(args: ConvertArgs) -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The colon of a drive is no separator on a system that has drives, with
+    /// or without a folder after it.
+    #[test]
+    fn a_label_argument_splits_at_a_name_and_not_at_a_drive() {
+        let split = |arg: &'static str, drives| {
+            let (path, name) = split_label_arg(arg, drives);
+            (path, name)
+        };
+        for drives in [false, true] {
+            assert_eq!(split("masks/nuclei.tif", drives), ("masks/nuclei.tif", "nuclei".into()));
+            assert_eq!(split("nuclei.ome.zarr/", drives), ("nuclei.ome.zarr/", "nuclei".into()));
+            assert_eq!(split("masks/n.tif:cells", drives), ("masks/n.tif", "cells".into()));
+            assert_eq!(split("https://example.org/n.tif", drives), ("https://example.org/n.tif", "n".into()));
+            assert_eq!(split(r"C:\masks\n.tif:cells", drives), (r"C:\masks\n.tif", "cells".into()));
+            assert_eq!(split("ab:cells", drives), ("ab", "cells".into()));
+            assert_eq!(split("..", drives).1, "label");
+        }
+        assert_eq!(split(r"C:\masks\nuclei.tif", true), (r"C:\masks\nuclei.tif", "nuclei".into()));
+        assert_eq!(split("C:nuclei.tif", true), ("C:nuclei.tif", "nuclei".into()));
+        assert_eq!(split("C:nuclei.tif:cells", true), ("C:nuclei.tif", "cells".into()));
+        // A name of one letter is a file's where there are no drives.
+        assert_eq!(split("m:cells", false), ("m", "cells".into()));
+    }
 
     /// A chunk is a tile of the same sides while they fit in 32 bits, and an
     /// error naming the flag above that. Cutting a side to its low 32 bits
