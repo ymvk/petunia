@@ -6,8 +6,8 @@ abstract: Performant, self-contained whole-slide digital image I/O in Rust (and 
 authors:
   - alias: ymvk
 version: 0.2.0
-date-released: 2026-12-07
-doi: 10.5281/zenodo.24953864
+date-released: 2027-01-01
+doi: 10.5281/zenodo.25888656
 license: MPL-2.0
 repository-code: https://github.com/ymvk/petunia
 keywords:
