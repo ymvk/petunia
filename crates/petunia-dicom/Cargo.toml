@@ -8,11 +8,11 @@ repository.workspace = true
 description = "Self-contained reader for DICOM Whole Slide Imaging (VL Whole Slide Microscopy Image SOP class)."
 
 [dependencies]
-petunia-core = { path = "../petunia-core", version = "0.1.3" }
-petunia-kernels = { path = "../petunia-kernels", version = "0.1.3" }
+petunia-core = { path = "../petunia-core", version = "0.2" }
+petunia-kernels = { path = "../petunia-kernels", version = "0.2" }
 
 # Shared codec primitives: baseline JPEG (encapsulated frames), JPEG 2000
 # (transfer syntaxes 1.2.840.10008.1.2.4.90 / .91, HTJ2K .201 to .203) +
 # PackBits (the RLE Lossless transfer syntax).
-petunia-codec = { path = "../petunia-codec", version = "0.1.3", features = ["jpeg", "jpeg2000", "packbits"] }
+petunia-codec = { path = "../petunia-codec", version = "0.2", features = ["jpeg", "jpeg2000", "packbits"] }
 

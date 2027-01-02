@@ -10,12 +10,12 @@ description = "Self-contained reader for Leica SCN whole-slide images (single-fi
 [dependencies]
 # `mmap` is stated explicitly: `Scan::open` reads through
 # `petunia_core::MmapSource`, so this reader does not build without it.
-petunia-core = { path = "../petunia-core", version = "0.1.3", features = ["mmap"] }
+petunia-core = { path = "../petunia-core", version = "0.2", features = ["mmap"] }
 
 # SCN is a tiled BigTIFF described by Leica's XML. The generic TIFF reader
 # supplies the tile decoder and region stitcher, for one IFD or for the IFDs of
 # a level's channels.
-petunia-tiff = { path = "../petunia-tiff", version = "0.1.3" }
+petunia-tiff = { path = "../petunia-tiff", version = "0.2" }
 
 # Streaming XML parser for the Leica descriptor in IFD 0's
 # ImageDescription. Same dep petunia-ome-tiff uses for OME-XML;
@@ -31,4 +31,4 @@ quick-xml = "0.39.3"
 base64 = "0.22.1"
 
 [dev-dependencies]
-petunia-codec = { path = "../petunia-codec", version = "0.1.3", features = ["lzw", "deflate"] }
+petunia-codec = { path = "../petunia-codec", version = "0.2", features = ["lzw", "deflate"] }

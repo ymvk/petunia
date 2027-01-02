@@ -17,7 +17,7 @@ Performant, self-contained whole-slide digital image I/O in Rust (and Python)
 ```toml
 [dependencies]
 # Every reader and writer; a smaller build names its formats
-petunia = "0.1.3"
+petunia = "0.2.0"
 ```
 
 #### Command-line tools

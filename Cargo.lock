@@ -3579,7 +3579,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "petunia"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "petunia-codec",
  "petunia-core",
@@ -3608,7 +3608,7 @@ dependencies = [
 
 [[package]]
 name = "petunia-blosc"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "petunia-codec",
  "petunia-kernels",
@@ -3617,7 +3617,7 @@ dependencies = [
 
 [[package]]
 name = "petunia-cli"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "assert_cmd",
  "bytemuck",
@@ -3638,7 +3638,7 @@ dependencies = [
 
 [[package]]
 name = "petunia-codec"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "image-webp",
  "miniz_oxide 0.9.1",
@@ -3652,7 +3652,7 @@ dependencies = [
 
 [[package]]
 name = "petunia-core"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "bytemuck",
  "memmap2",
@@ -3663,7 +3663,7 @@ dependencies = [
 
 [[package]]
 name = "petunia-czi"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "petunia-codec",
  "petunia-core",
@@ -3675,7 +3675,7 @@ dependencies = [
 
 [[package]]
 name = "petunia-dicom"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "petunia-codec",
  "petunia-core",
@@ -3684,7 +3684,7 @@ dependencies = [
 
 [[package]]
 name = "petunia-huron"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "petunia-core",
  "petunia-tiff",
@@ -3692,7 +3692,7 @@ dependencies = [
 
 [[package]]
 name = "petunia-isyntax"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "base64",
  "petunia-codec",
@@ -3704,14 +3704,14 @@ dependencies = [
 
 [[package]]
 name = "petunia-jpeg"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "petunia-kernels",
 ]
 
 [[package]]
 name = "petunia-jpeg-xr"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "petunia-kernels",
  "petunia-macros",
@@ -3719,7 +3719,7 @@ dependencies = [
 
 [[package]]
 name = "petunia-jpeg2000"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "multiversion",
  "petunia-kernels",
@@ -3730,11 +3730,11 @@ dependencies = [
 
 [[package]]
 name = "petunia-kernels"
-version = "0.1.3"
+version = "0.2.0"
 
 [[package]]
 name = "petunia-kfbio"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "petunia-codec",
  "petunia-core",
@@ -3742,7 +3742,7 @@ dependencies = [
 
 [[package]]
 name = "petunia-macros"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3751,7 +3751,7 @@ dependencies = [
 
 [[package]]
 name = "petunia-mrxs"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "petunia-codec",
  "petunia-core",
@@ -3762,7 +3762,7 @@ dependencies = [
 
 [[package]]
 name = "petunia-ndpi"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "petunia-codec",
  "petunia-core",
@@ -3770,7 +3770,7 @@ dependencies = [
 
 [[package]]
 name = "petunia-ome-tiff"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "petunia-codec",
  "petunia-core",
@@ -3781,7 +3781,7 @@ dependencies = [
 
 [[package]]
 name = "petunia-ome-zarr"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "base64",
  "bytemuck",
@@ -3800,7 +3800,7 @@ dependencies = [
 
 [[package]]
 name = "petunia-philips"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "petunia-core",
  "petunia-tiff",
@@ -3808,7 +3808,7 @@ dependencies = [
 
 [[package]]
 name = "petunia-python"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "numpy",
  "petunia",
@@ -3818,7 +3818,7 @@ dependencies = [
 
 [[package]]
 name = "petunia-qptiff"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "petunia-core",
  "petunia-tiff",
@@ -3826,7 +3826,7 @@ dependencies = [
 
 [[package]]
 name = "petunia-raster"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "petunia-codec",
  "petunia-core",
@@ -3836,7 +3836,7 @@ dependencies = [
 
 [[package]]
 name = "petunia-remote"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "http",
  "opendal",
@@ -3849,7 +3849,7 @@ dependencies = [
 
 [[package]]
 name = "petunia-scn"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "base64",
  "petunia-codec",
@@ -3860,7 +3860,7 @@ dependencies = [
 
 [[package]]
 name = "petunia-svs"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "petunia-codec",
  "petunia-core",
@@ -3870,7 +3870,7 @@ dependencies = [
 
 [[package]]
 name = "petunia-tiff"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "petunia-codec",
  "petunia-core",
@@ -3878,7 +3878,7 @@ dependencies = [
 
 [[package]]
 name = "petunia-trestle"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "petunia-codec",
  "petunia-core",
@@ -3887,7 +3887,7 @@ dependencies = [
 
 [[package]]
 name = "petunia-ventana"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "petunia-core",
  "petunia-tiff",
@@ -3895,7 +3895,7 @@ dependencies = [
 
 [[package]]
 name = "petunia-vms"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "memchr",
  "petunia-codec",
@@ -3905,7 +3905,7 @@ dependencies = [
 
 [[package]]
 name = "petunia-vsi"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "petunia-codec",
  "petunia-core",
@@ -3914,7 +3914,7 @@ dependencies = [
 
 [[package]]
 name = "petunia-webp"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "petunia-kernels",
  "petunia-macros",
@@ -3922,7 +3922,7 @@ dependencies = [
 
 [[package]]
 name = "petunia-zarr"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "petunia-blosc",
  "petunia-codec",
@@ -3934,11 +3934,11 @@ dependencies = [
 
 [[package]]
 name = "petunia-zstd"
-version = "0.1.3"
+version = "0.2.0"
 
 [[package]]
 name = "petunia-zvi"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "petunia-core",
  "petunia-kernels",

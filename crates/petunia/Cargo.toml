@@ -14,39 +14,39 @@ description = "Read and write whole-slide histology and microscopy images, in ev
 # the facade pulls it in unconditionally so `use petunia::*` gives users
 # the `Slide` / `Level` / `Image` / `Metadata` surface regardless of
 # which backends they enabled.
-petunia-core = { path = "../petunia-core", version = "0.1.3" }
+petunia-core = { path = "../petunia-core", version = "0.2" }
 
 # The reader backends, each behind the feature of its name. The default
 # features turn on every one.
-petunia-svs = { path = "../petunia-svs", version = "0.1.3", optional = true }
-petunia-ndpi = { path = "../petunia-ndpi", version = "0.1.3", optional = true }
-petunia-ome-tiff = { path = "../petunia-ome-tiff", version = "0.1.3", optional = true }
-petunia-tiff = { path = "../petunia-tiff", version = "0.1.3", optional = true }
-petunia-philips = { path = "../petunia-philips", version = "0.1.3", optional = true }
-petunia-trestle = { path = "../petunia-trestle", version = "0.1.3", optional = true }
-petunia-huron = { path = "../petunia-huron", version = "0.1.3", optional = true }
-petunia-ventana = { path = "../petunia-ventana", version = "0.1.3", optional = true }
-petunia-qptiff = { path = "../petunia-qptiff", version = "0.1.3", optional = true }
-petunia-czi = { path = "../petunia-czi", version = "0.1.3", optional = true }
-petunia-zvi = { path = "../petunia-zvi", version = "0.1.3", optional = true }
-petunia-vsi = { path = "../petunia-vsi", version = "0.1.3", optional = true }
-petunia-kfbio = { path = "../petunia-kfbio", version = "0.1.3", optional = true }
-petunia-isyntax = { path = "../petunia-isyntax", version = "0.1.3", optional = true }
-petunia-ome-zarr = { path = "../petunia-ome-zarr", version = "0.1.3", optional = true }
-petunia-dicom = { path = "../petunia-dicom", version = "0.1.3", optional = true }
-petunia-vms = { path = "../petunia-vms", version = "0.1.3", optional = true }
-petunia-scn = { path = "../petunia-scn", version = "0.1.3", optional = true }
-petunia-mrxs = { path = "../petunia-mrxs", version = "0.1.3", optional = true }
+petunia-svs = { path = "../petunia-svs", version = "0.2", optional = true }
+petunia-ndpi = { path = "../petunia-ndpi", version = "0.2", optional = true }
+petunia-ome-tiff = { path = "../petunia-ome-tiff", version = "0.2", optional = true }
+petunia-tiff = { path = "../petunia-tiff", version = "0.2", optional = true }
+petunia-philips = { path = "../petunia-philips", version = "0.2", optional = true }
+petunia-trestle = { path = "../petunia-trestle", version = "0.2", optional = true }
+petunia-huron = { path = "../petunia-huron", version = "0.2", optional = true }
+petunia-ventana = { path = "../petunia-ventana", version = "0.2", optional = true }
+petunia-qptiff = { path = "../petunia-qptiff", version = "0.2", optional = true }
+petunia-czi = { path = "../petunia-czi", version = "0.2", optional = true }
+petunia-zvi = { path = "../petunia-zvi", version = "0.2", optional = true }
+petunia-vsi = { path = "../petunia-vsi", version = "0.2", optional = true }
+petunia-kfbio = { path = "../petunia-kfbio", version = "0.2", optional = true }
+petunia-isyntax = { path = "../petunia-isyntax", version = "0.2", optional = true }
+petunia-ome-zarr = { path = "../petunia-ome-zarr", version = "0.2", optional = true }
+petunia-dicom = { path = "../petunia-dicom", version = "0.2", optional = true }
+petunia-vms = { path = "../petunia-vms", version = "0.2", optional = true }
+petunia-scn = { path = "../petunia-scn", version = "0.2", optional = true }
+petunia-mrxs = { path = "../petunia-mrxs", version = "0.2", optional = true }
 # Plain JPEG and PNG, one crate with a feature per format.
-petunia-raster = { path = "../petunia-raster", version = "0.1.3", optional = true, default-features = false }
+petunia-raster = { path = "../petunia-raster", version = "0.2", optional = true, default-features = false }
 
 # Encoders for single-picture outputs: PNG and JPEG here, and a plain TIFF in
 # `petunia-tiff`. Pulled in by `image-write`.
-petunia-codec = { path = "../petunia-codec", version = "0.1.3", optional = true }
+petunia-codec = { path = "../petunia-codec", version = "0.2", optional = true }
 
 # Ranged byte-range `Source` over http(s)/s3/gcs/azure/webdav, so the
 # single-file vendor readers open by URL. Pulled in by `remote`.
-petunia-remote = { path = "../petunia-remote", version = "0.1.3", optional = true }
+petunia-remote = { path = "../petunia-remote", version = "0.2", optional = true }
 
 [features]
 # Every format read and written, and colour management: what most callers

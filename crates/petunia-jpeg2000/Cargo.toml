@@ -21,10 +21,10 @@ wide = "1.4.0"
 multiversion = "0.8.0"
 
 # The copy of the decode compiled for x86-64-v3, chosen at run time.
-petunia-macros = { path = "../petunia-macros", version = "0.1.3" }
+petunia-macros = { path = "../petunia-macros", version = "0.2" }
 
 # Threads kept between calls, for the code-blocks a tile decodes side by side.
-petunia-kernels = { path = "../petunia-kernels", version = "0.1.3" }
+petunia-kernels = { path = "../petunia-kernels", version = "0.2" }
 
 # Inline storage for small vectors. Used to hold per-segment packet body
 # ranges without a separate heap allocation in the common 1-part case,

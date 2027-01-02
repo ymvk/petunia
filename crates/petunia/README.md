@@ -125,7 +125,7 @@ Every feature but `remote` is on by default, and `all` names the same set.
 ```toml
 [dependencies]
 # Every format, and remote reads
-petunia = { version = "0.1", features = ["remote"] }
+petunia = { version = "0.2", features = ["remote"] }
 ```
 
 A smaller build turns the default off and names its formats, as in `default-features = false, features = ["svs", "ndpi"]`.

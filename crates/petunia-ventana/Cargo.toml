@@ -8,9 +8,9 @@ repository.workspace = true
 description = "Self-contained reader for Ventana / Roche BIF whole-slide histology images."
 
 [dependencies]
-petunia-core = { path = "../petunia-core", version = "0.1.3" }
+petunia-core = { path = "../petunia-core", version = "0.2" }
 
 # BIF is a pyramidal tiled BigTIFF, so the generic reader supplies the parser
 # and the per-tile JPEG decode; this crate adds the Ventana XMP dialect and the
 # IFD classification.
-petunia-tiff = { path = "../petunia-tiff", version = "0.1.3" }
+petunia-tiff = { path = "../petunia-tiff", version = "0.2" }

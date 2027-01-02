@@ -8,15 +8,15 @@ repository.workspace = true
 description = "Self-contained reader for Aperio SVS (TIFF-based) histology slides."
 
 [dependencies]
-petunia-core = { path = "../petunia-core", version = "0.1.3" }
+petunia-core = { path = "../petunia-core", version = "0.2" }
 
 # SVS is a tiled TIFF with rules and metadata of its own. The generic TIFF
 # reader supplies the tile/strip decoder and region stitcher; this crate sets
 # the rules and reads the metadata.
-petunia-tiff = { path = "../petunia-tiff", version = "0.1.3" }
+petunia-tiff = { path = "../petunia-tiff", version = "0.2" }
 
 # The annotation file kept beside a slide.
 quick-xml = "0.39.3"
 
 [dev-dependencies]
-petunia-codec = { path = "../petunia-codec", version = "0.1.3", features = ["jpeg", "lzw"] }
+petunia-codec = { path = "../petunia-codec", version = "0.2", features = ["jpeg", "lzw"] }

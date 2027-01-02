@@ -9,11 +9,11 @@ description = "Self-contained reader for Hamamatsu VMS whole-slide images (multi
 
 [dependencies]
 memchr = "2"
-petunia-core = { path = "../petunia-core", version = "0.1.3" }
-petunia-kernels = { path = "../petunia-kernels", version = "0.1.3" }
+petunia-core = { path = "../petunia-core", version = "0.2" }
+petunia-kernels = { path = "../petunia-kernels", version = "0.2" }
 
 # Shared codec primitives: baseline JPEG whole + column-crop decode (tile / map
 # / macro images, and the partial-decode path's synthetic rebuilt JPEGs).
-petunia-codec = { path = "../petunia-codec", version = "0.1.3", features = ["jpeg"] }
+petunia-codec = { path = "../petunia-codec", version = "0.2", features = ["jpeg"] }
 
 

@@ -28,12 +28,12 @@ required-features = ["viewer"]
 # Library facade. Its default set reads and writes every format, so
 # `petunia convert in.<any> out.<zarr|ome.zarr|ozx>` works on every supported
 # input format out of the box.
-petunia = { path = "../petunia", version = "0.1.3" }
+petunia = { path = "../petunia", version = "0.2" }
 
 # The viewer pins its decode workers' thread budget through
 # `concurrency::enter_worker`, which the facade does not re-export. Already in
 # the graph through the facade, so this adds no package.
-petunia-core = { path = "../petunia-core", version = "0.1.3", optional = true }
+petunia-core = { path = "../petunia-core", version = "0.2", optional = true }
 
 # `info --json`. Already in the workspace graph through the metadata
 # readers, and hand-rolling JSON string escaping is a bug farm.
